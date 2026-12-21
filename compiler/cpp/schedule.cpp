@@ -2281,21 +2281,6 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
     size_t baselineScore = ScoreSchedule(program, schedule);
     size_t baselineStageCount = GetSchedulePipelineStageCount(schedule);
 
-    // Operations with more local outputs than local inputs are more likely
-    // to benefit from delaying their start state.
-    // Sort operations by the difference between local inputs and local outputs.
-    // Then shrink the list of operations if necessary to stay within the user-specified limit.
-    std::vector<const Operation*> operationsToDelay;
-
-    for (const Operation& op : basicBlock._operations)
-    {
-        // Only allow delay for operations that are not in atomic blocks, to avoid affecting fmax.
-        if (dependencyGraph.operationToAtomicBlockIndex.end() == dependencyGraph.operationToAtomicBlockIndex.find(&op))
-        {
-            operationsToDelay.push_back(&op);
-        }
-    }
-
     const auto scoreOperation = [&](const Operation& op)
     {
         int64_t result = 0;
@@ -2357,9 +2342,47 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
         return result;
     };
 
+    // Operations with more local outputs than local inputs are more likely
+    // to benefit from delaying their start state.
+    // Sort operations by the difference between local inputs and local outputs.
+    // Then shrink the list of operations if necessary to stay within the user-specified limit.
+    struct DelayCandidate
+    {
+        // scoreOperation, computed once
+        int64_t _score;
+        const Operation* _op;
+    };
+
+    std::vector<DelayCandidate> delayCandidates;
+
+    for (const Operation& op : basicBlock._operations)
+    {
+        // Only allow delay for operations that are not in atomic blocks, to avoid affecting fmax.
+        if (dependencyGraph.operationToAtomicBlockIndex.end() == dependencyGraph.operationToAtomicBlockIndex.find(&op))
+        {
+            DelayCandidate delayCandidate = {};
+
+            delayCandidate._score = scoreOperation(op);
+            delayCandidate._op = &op;
+
+            delayCandidates.push_back(delayCandidate);
+        }
+    }
+
+    // std::sort is not stable and the list is truncated below, so the order of operations with equal scores
+    // matters: this must stay std::sort, over the operations in basic block order, with this comparison.
+    std::vector<const DelayCandidate*> operationsToDelay;
+
+    operationsToDelay.reserve(delayCandidates.size());
+
+    for (const DelayCandidate& delayCandidate : delayCandidates)
+    {
+        operationsToDelay.push_back(&delayCandidate);
+    }
+
     std::sort(operationsToDelay.begin(), operationsToDelay.end(),
-              [&](const Operation* const lhs, const Operation* const rhs)
-              { return scoreOperation(*lhs) < scoreOperation(*rhs); });
+              [](const DelayCandidate* const lhs, const DelayCandidate* const rhs)
+              { return lhs->_score < rhs->_score; });
 
     const size_t scheduleLimit = static_cast<size_t>(GetCodeGenConfig()._scheduleLimit);
     if (operationsToDelay.size() > scheduleLimit)
@@ -2375,7 +2398,12 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
     }
     assert(operationsToDelay.size() <= scheduleLimit);
 
-    std::set<const Operation*> setOfOperationsToDelay(operationsToDelay.begin(), operationsToDelay.end());
+    std::set<const Operation*> setOfOperationsToDelay;
+
+    for (const DelayCandidate* const delayCandidate : operationsToDelay)
+    {
+        setOfOperationsToDelay.insert(delayCandidate->_op);
+    }
 
     for (size_t iterationIndex = 0; iterationIndex < outerLoopIterations; ++iterationIndex)
     {
