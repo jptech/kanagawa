@@ -2949,6 +2949,19 @@ void GlobalDataPropagation(IRContext& context, Function& function)
         return;
     }
 
+    // kgrust: the acceptance test below skips a candidate when
+    // registerBits * threshold <= memoryBits. With a finite threshold that is
+    // not positive (the default is 0) the left side is never above zero, so
+    // every candidate is skipped and nothing after the loop runs — but
+    // finding the candidates enumerates backward paths, exponential in
+    // sequential branches (array.k: 2.5 s of 10). The analysis reads and
+    // writes nothing else. A NaN or infinite threshold is left to the test
+    // itself, which they defeat (0 * -inf is NaN, and NaN <= x is false).
+    if (std::isfinite(codeGenConfig._memToRegThreshold) && codeGenConfig._memToRegThreshold <= 0.0f)
+    {
+        return;
+    }
+
     Program& program = *context._program;
 
     // Determine many bits are needed to track thread IDs in the function
