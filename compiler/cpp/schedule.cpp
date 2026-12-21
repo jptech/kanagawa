@@ -334,8 +334,8 @@ class ConstraintScheduler
                 readyNodes.swap(newReadyNodes);
             }
 
-            // All nodes should have been ordered by this point (there are no cycles)
-            assert(_order.size() == nodeCount);
+            // False if the graph has a cycle: FullPass asserts it once the nodes that can be placed are, as
+            // upstream did (assert throws in release builds, ship_assert.h)
             _complete = (_order.size() == nodeCount);
 
             _pos.assign(nodeCount, c_noNode);
@@ -1003,6 +1003,10 @@ class ConstraintScheduler
         // pipeline stage
         const bool canMoveToNextStage = !ignoreRegisterRatio && (allowedRange._end > (srcPipelineStage + 1));
 
+        // The only case where there should be an upper bound on pipeline stage is:
+        // When the destination is in an atomic block
+        assert(canMoveToNextStage || dstOperationInAtomicBlock);
+
         const bool isBeginAtomic = Opcode::BeginAtomic == dstOp->_opcode;
 
         // Data dependency requires that
@@ -1193,6 +1197,9 @@ class ConstraintScheduler
 
         // The schedule is a function of the delays alone if no operation was modified while computing it
         _stateValid = (mutationCountBefore == _mutationCount);
+
+        // All nodes should have been scheduled by this point
+        assert(_complete);
 
         return true;
     }
@@ -2004,7 +2011,8 @@ class ConstraintScheduler
     // For a register that is written and never read: (stage where it is written) * width.  ScoreSchedule assumes
     // such a register is read in the stage after the last one, PureScore accounts for that.
     // Arithmetic is modulo 2^64, as in ScoreSchedule
-    size_t RegCost(const uint32_t reg) const
+    // readBeforeWrite is set if the last read is in an earlier stage than the write, which ScoreSchedule rejects
+    size_t RegCost(const uint32_t reg, bool* const readBeforeWrite = nullptr) const
     {
         const uint32_t writer = _scoreWriter[reg];
 
@@ -2022,6 +2030,11 @@ class ConstraintScheduler
 
             // If a register has no writes, assume it is written in the first stage (will come from input fifo)
             const size_t writePipelineStage = (writer == c_noNode) ? 0 : _stage[writer];
+
+            if (readBeforeWrite && (readPipelineStage < writePipelineStage))
+            {
+                *readBeforeWrite = true;
+            }
 
             return (readPipelineStage - writePipelineStage) * _regWidth[reg];
         }
@@ -2233,10 +2246,12 @@ class ConstraintScheduler
             _maxStage--;
         }
 
+        bool readBeforeWrite = false;
+
         for (const uint32_t reg : _affectedRegs)
         {
             const size_t oldCost = _regCost[reg];
-            const size_t newCost = RegCost(reg);
+            const size_t newCost = RegCost(reg, &readBeforeWrite);
 
             if (oldCost != newCost)
             {
@@ -2258,6 +2273,14 @@ class ConstraintScheduler
                     _neverReadWrite += (newCost - oldCost);
                 }
             }
+        }
+
+        if (readBeforeWrite)
+        {
+            // Left to a complete pass and ScoreSchedule, which asserts that this does not happen
+            UndoPureTrial();
+
+            return false;
         }
 
         return true;
