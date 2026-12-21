@@ -1079,10 +1079,9 @@ template <typename Value> struct GroupedSearchStorage
     GrowBuffer<size_t> _blockHighestLowerBound;
     GrowBuffer<size_t> _blockValueOffset;
 
-    // The vectors being refined, and the bounds of the vectors that refining them creates
+    // The vectors being refined
     std::vector<RefineItem> _refine;
     GrowBuffer<Value> _refineValues;
-    GrowBuffer<ObjectiveFunctionBounds> _childBounds;
 };
 
 // IntegerBranchAndBoundImpl for a GroupedObjective: the same work list, iteration by iteration, represented
@@ -1462,10 +1461,11 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         }
 
         // Refine: define all possible values of one additional position.
-        // First bound the new vectors
-        storage._childBounds.Reserve(childEntryCount, 0);
+        // First bound the new vectors. Their bounds go behind those of the stored vectors,
+        // where the ones that are stored will end up (further down, if others are not stored)
+        storage._bounds.Reserve(entryCount + childEntryCount, entryCount);
 
-        ObjectiveFunctionBounds* const childBounds = storage._childBounds.Data();
+        ObjectiveFunctionBounds* const childBounds = storage._bounds.Data() + entryCount;
 
         size_t childLowestLowerBound = maxValue;
         size_t childLowestUpperBound = maxValue;
@@ -1668,7 +1668,6 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         {
             KG_BNB_TIME(Store);
 
-            storage._bounds.Reserve(entryCount + childEntryCount, entryCount);
             storage._depths.Reserve(entryCount + childEntryCount, entryCount);
             storage._values.Reserve(valueCount + childValueCount, valueCount);
 
@@ -1708,6 +1707,7 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                         continue;
                     }
 
+                    // outBounds is never ahead of the element of childBounds that was just read
                     *outBounds++ = bounds;
                     *outDepths++ = static_cast<uint32_t>(depth + 1);
 
