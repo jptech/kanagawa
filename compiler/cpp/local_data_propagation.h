@@ -28,9 +28,14 @@ void LocalDataPropagation(Program& program, BasicBlock& basicBlock, RegisterSetM
 
 FifoPropagations OptimizePropagations(const Propagations& propagations, const RegToWidth& regToWidth);
 
+#ifndef API
+#define API
+#endif
+
 extern "C"
 {
     // Solves random problems with upstream's search and with the grouped search (scripts/backend-bnb-selftest.py)
     // Returns the number of problems for which they disagree
-    size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count);
+    // (API: the library exports only what is declared so, backend/cpp/CMakeLists.txt)
+    API size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count);
 };

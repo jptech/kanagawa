@@ -163,7 +163,8 @@ else()
   target_link_libraries(kanagawa_lib PRIVATE -Wl,--start-group ${_archives} -Wl,--end-group)
 endif()
 # kgrust: export only the C API (the `API` functions of parse_tree.h and
-# internal_tests.h, which kg-backend-sys binds) instead of every LLVM, MLIR
+# internal_tests.h, which kg-backend-sys binds, and the self-test of
+# local_data_propagation.h, which scripts/backend-bnb-selftest.py calls) instead of every LLVM, MLIR
 # and CIRCT symbol in the archives. dlopen then binds and coalesces a few
 # dozen symbols, not ~28,000: it drops from ~59M to ~14M instructions, about
 # 40% of a trivial program's backend run (docs/backend-notes/ir-generation.md).
@@ -172,7 +173,7 @@ endif()
 if(APPLE)
   set(_exports "${CMAKE_CURRENT_BINARY_DIR}/kanagawa_lib.exports")
   set(_export_names)
-  foreach(_header parse_tree.h internal_tests.h)
+  foreach(_header parse_tree.h internal_tests.h local_data_propagation.h)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}")
     file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}" _decls REGEX "^[ \t]*API [^(]*[A-Za-z_0-9]+\\(")
     foreach(_decl IN LISTS _decls)

@@ -25,10 +25,10 @@ bool IsGlobalRawWawHazard(const Program& program, const Operation& srcOp, const 
 
 // kgrust: debugging switches of the scheduler, read from the environment once. All are off unless set, and
 // none changes what is scheduled.
-//   KG_SCHED_VERIFY=1   check every incremental schedule against a complete scheduling pass, and its score
+//   KG_BACKEND_SCHED_VERIFY=1   check every incremental schedule against a complete scheduling pass, and its score
 //                       against ScoreSchedule; abort on the first difference
-//   KG_SCHED_FULL=1     never schedule incrementally (every trial is a complete pass)
-//   KG_SCHED_INJECT=N   treat every Nth incremental trial as if it had failed, part of the way through or at
+//   KG_BACKEND_SCHED_FULL=1     never schedule incrementally (every trial is a complete pass)
+//   KG_BACKEND_SCHED_INJECT=N   treat every Nth incremental trial as if it had failed, part of the way through or at
 //                       the end (exercises the fallback)
 struct SchedulerSwitches
 {
@@ -48,10 +48,10 @@ struct SchedulerSwitches
     {
         SchedulerSwitches result = {};
 
-        const char* const inject = std::getenv("KG_SCHED_INJECT");
+        const char* const inject = std::getenv("KG_BACKEND_SCHED_INJECT");
 
-        result._verify = kg::EnvSwitch("KG_SCHED_VERIFY");
-        result._full = kg::EnvSwitch("KG_SCHED_FULL");
+        result._verify = kg::EnvSwitch("KG_BACKEND_SCHED_VERIFY");
+        result._full = kg::EnvSwitch("KG_BACKEND_SCHED_FULL");
         result._inject = inject ? static_cast<size_t>(strtoull(inject, nullptr, 10)) : 0;
 
         return result;
@@ -424,7 +424,7 @@ class ConstraintScheduler
 
         if (_pure)
         {
-            // KG_SCHED_INJECT: abandon this trial after some number of nodes, or once it is complete
+            // KG_BACKEND_SCHED_INJECT: abandon this trial after some number of nodes, or once it is complete
             bool inject = false;
             size_t abandonAfter = std::numeric_limits<size_t>::max();
 
@@ -2048,7 +2048,7 @@ class ConstraintScheduler
     // Updates the schedule after the delay of 1 node changed
     // Returns false (and leaves the schedule as it was) if a complete pass with the new delays would fail,
     // or if the new schedule is left to a complete pass for another reason
-    // abandonAfter: return false after this many nodes have been re-evaluated (KG_SCHED_INJECT)
+    // abandonAfter: return false after this many nodes have been re-evaluated (KG_BACKEND_SCHED_INJECT)
     bool PureTrial(const uint32_t changedNode, const size_t abandonAfter)
     {
         assert(_undoNodes.empty());
@@ -2335,7 +2335,7 @@ class ConstraintScheduler
         _neverReadWrite = _savedNeverReadWrite;
     }
 
-    // KG_SCHED_VERIFY: the incremental state must be what a complete pass computes
+    // KG_BACKEND_SCHED_VERIFY: the incremental state must be what a complete pass computes
     void VerifyPureState(const char* const what)
     {
         const size_t pureScore = PureScore();
@@ -2350,7 +2350,7 @@ class ConstraintScheduler
 
         if ((score != pureScore) || (stageCount != pureStageCount))
         {
-            std::cerr << "KG_SCHED_VERIFY(" << what << "): score " << pureScore << " stages " << pureStageCount
+            std::cerr << "KG_BACKEND_SCHED_VERIFY(" << what << "): score " << pureScore << " stages " << pureStageCount
                       << ", complete pass: score " << score << " stages " << stageCount << "\n";
             abort();
         }
@@ -2359,7 +2359,7 @@ class ConstraintScheduler
         {
             if (_regCost[reg] != RegCost(static_cast<uint32_t>(reg)))
             {
-                std::cerr << "KG_SCHED_VERIFY(" << what << "): stale cost of register " << reg << "\n";
+                std::cerr << "KG_BACKEND_SCHED_VERIFY(" << what << "): stale cost of register " << reg << "\n";
                 abort();
             }
         }
@@ -2387,7 +2387,7 @@ class ConstraintScheduler
             if ((_offsetMax[nodeIndex] != ComputeOffsetMax(nodeIndex)) ||
                 (_offsetMax[nodeIndex] != allOffsetMax[nodeIndex]))
             {
-                std::cerr << "KG_SCHED_VERIFY(" << what << "): offset maximum of node " << nodeIndex << " is "
+                std::cerr << "KG_BACKEND_SCHED_VERIFY(" << what << "): offset maximum of node " << nodeIndex << " is "
                           << _offsetMax[nodeIndex] << ", kept constraints: " << ComputeOffsetMax(nodeIndex)
                           << ", all constraints: " << allOffsetMax[nodeIndex] << "\n";
                 abort();
@@ -2395,7 +2395,7 @@ class ConstraintScheduler
         }
     }
 
-    // KG_SCHED_VERIFY: a complete pass with the current delays must reproduce the current schedule
+    // KG_BACKEND_SCHED_VERIFY: a complete pass with the current delays must reproduce the current schedule
     void VerifyFullPass(const char* const what)
     {
         const std::vector<size_t> stage(_stage);
@@ -2409,7 +2409,7 @@ class ConstraintScheduler
 
         if (!didSchedule || (mutationCountBefore != _mutationCount))
         {
-            std::cerr << "KG_SCHED_VERIFY(" << what << "): a complete pass failed or modified an operation\n";
+            std::cerr << "KG_BACKEND_SCHED_VERIFY(" << what << "): a complete pass failed or modified an operation\n";
             abort();
         }
 
@@ -2418,7 +2418,7 @@ class ConstraintScheduler
             if ((stage[nodeIndex] != _stage[nodeIndex]) || (len[nodeIndex] != _len[nodeIndex]) ||
                 (routing[nodeIndex] != _routing[nodeIndex]))
             {
-                std::cerr << "KG_SCHED_VERIFY(" << what << "): node " << nodeIndex << " stage " << stage[nodeIndex]
+                std::cerr << "KG_BACKEND_SCHED_VERIFY(" << what << "): node " << nodeIndex << " stage " << stage[nodeIndex]
                           << " path length " << len[nodeIndex] << ", complete pass: stage " << _stage[nodeIndex]
                           << " path length " << _len[nodeIndex] << "\n";
                 abort();
