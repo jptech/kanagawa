@@ -430,10 +430,12 @@ struct LutSourceDesc
     size_t _srcBitIndex;
 };
 
-std::vector<LutSourceDesc> GetSourceOperandDescriptions(const Program& program, const Operation& op,
-                                                        const size_t srcIdx)
+// result: cleared and filled with one description per source operand
+// (a caller that asks once per destination bit keeps one vector for all of them)
+void GetSourceOperandDescriptions(const Program& program, const Operation& op, const size_t srcIdx,
+                                  std::vector<LutSourceDesc>& result)
 {
-    std::vector<LutSourceDesc> result;
+    result.clear();
 
     for (size_t srcOperandIndex = 0; srcOperandIndex < op._src.size(); ++srcOperandIndex)
     {
@@ -478,8 +480,6 @@ std::vector<LutSourceDesc> GetSourceOperandDescriptions(const Program& program, 
 
         result.push_back(lutSourceDesc);
     }
-
-    return result;
 }
 
 // Used to convert pointwise operators to LUT (output bit "i" is affected by input bit "i")
@@ -494,11 +494,13 @@ void ConvertPointwiseOpToLut(const Program& program, Operation& op, const uint64
 
     Lut lut = allocateLutFn(dstWidth);
 
+    std::vector<LutSourceDesc> sourceDescs;
+
     for (size_t dstIdx = 0; dstIdx < dstWidth; dstIdx++)
     {
         LutEntry& entry = lut._lutEntries[dstIdx];
 
-        const std::vector<LutSourceDesc> sourceDescs = GetSourceOperandDescriptions(program, op, dstIdx);
+        GetSourceOperandDescriptions(program, op, dstIdx, sourceDescs);
 
         // For each source
         size_t numSources = 0;
@@ -842,16 +844,21 @@ void ConvertSelectOpToLut(const Program& program, Operation& op, const AllocateL
 
         Lut lut = allocateLutFn(dstWidth);
 
+        std::vector<LutSourceDesc> sourceDescs;
+
+        // Operand indices and bit indices are written to std::vector first
+        // then copied into only if they fit
+        std::vector<size_t> sourceIndices;
+        std::vector<size_t> sourceBits;
+
         for (size_t dstIdx = 0; dstIdx < dstWidth; ++dstIdx)
         {
-            const std::vector<LutSourceDesc> sourceDescs = GetSourceOperandDescriptions(program, op, dstIdx);
+            GetSourceOperandDescriptions(program, op, dstIdx, sourceDescs);
 
             LutEntry& lutEntry = lut._lutEntries[dstIdx];
 
-            // Operand indices and bit indices are written to std::vector first
-            // then copied into only if they fit
-            std::vector<size_t> sourceIndices;
-            std::vector<size_t> sourceBits;
+            sourceIndices.clear();
+            sourceBits.clear();
 
             // each bit of the index counts as 1 source
             for (size_t i = 0; i < numIndexBits; i++)
@@ -1528,7 +1535,6 @@ bool DetectConstantLut(Operation& op)
     bool didChangeIR = false;
 
     bool allDestinationBitsKnown = true;
-    mp_int knownValue = 0;
 
     for (size_t dstIndex = 0; dstIndex < op._flags._lut._numDestinationBits; dstIndex++)
     {
@@ -1539,7 +1545,6 @@ bool DetectConstantLut(Operation& op)
             if (lutEntry._table != 0)
             {
                 assert(lutEntry._table == 1);
-                knownValue |= (mp_int(1) << dstIndex);
             }
         }
         else
@@ -1550,6 +1555,17 @@ bool DetectConstantLut(Operation& op)
 
     if (allDestinationBitsKnown)
     {
+        // The value is only needed now (most luts are not constant)
+        mp_int knownValue = 0;
+
+        for (size_t dstIndex = 0; dstIndex < op._flags._lut._numDestinationBits; dstIndex++)
+        {
+            if (op._flags._lut._lutEntries[dstIndex]._table != 0)
+            {
+                knownValue |= (mp_int(1) << dstIndex);
+            }
+        }
+
         Operation newOp = {};
 
         newOp._opcode = Opcode::Mov;
@@ -1797,6 +1813,33 @@ bool RemoveUnusedLutSourceRegisters(Operation& op)
         // Loop over each source operand
         for (size_t candidateSrcIndex = 0; candidateSrcIndex < lutEntry._numSources; candidateSrcIndex++)
         {
+            if (lutEntry._numSources <= c_maxLutSources)
+            {
+                // The 2 tables below are the rows where the candidate is 0 and the rows where it is 1,
+                // each in row order: they are equal exactly when every row equals
+                // the row that differs from it in the candidate only
+                static const uint64_t c_sourceIsOne[c_maxLutSources] = {
+                    0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull, 0xF0F0F0F0F0F0F0F0ull,
+                    0xFF00FF00FF00FF00ull, 0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
+
+                const size_t tableSize = 1ull << lutEntry._numSources;
+
+                const uint64_t rowMask = (tableSize == 64) ? std::numeric_limits<uint64_t>::max()
+                                                             : ((1ull << tableSize) - 1);
+
+                const uint64_t rowsWithZero = rowMask & ~c_sourceIsOne[candidateSrcIndex];
+
+                const uint64_t tableWithZero = lutEntry._table & rowsWithZero;
+
+                const uint64_t tableWithOne = (lutEntry._table >> (1ull << candidateSrcIndex)) & rowsWithZero;
+
+                if (tableWithZero != tableWithOne)
+                {
+                    // This source register affects the output
+                    continue;
+                }
+            }
+
             // Generate 2 tables
             // 0: assuming the candidate operand has the value 0
             // 1: assuming the candidate operand has the value 1
@@ -1833,6 +1876,43 @@ bool RemoveUnusedLutSourceOperands(Operation& op)
     assert(1 == op._dst.size());
 
     bool didChangeIR = false;
+
+    // The usual case, decided without building the set: every source operand is referenced
+    // and no lut names an operand that does not exist
+    const size_t numSrc = op._src.size();
+
+    if (numSrc <= 64)
+    {
+        // Bit i: source operand i is referenced
+        uint64_t usedMask = 0;
+
+        bool inRange = true;
+
+        for (size_t dstIndex = 0; inRange && (dstIndex < op._flags._lut._numDestinationBits); dstIndex++)
+        {
+            const LutEntry& lutEntry = op._flags._lut._lutEntries[dstIndex];
+
+            for (size_t i = 0; i < lutEntry._numSources; i++)
+            {
+                const size_t sourceOperandIndex = lutEntry._sourceIndices[i];
+
+                if (sourceOperandIndex >= numSrc)
+                {
+                    inRange = false;
+                    break;
+                }
+
+                usedMask |= (1ull << sourceOperandIndex);
+            }
+        }
+
+        const uint64_t allMask = (numSrc == 64) ? std::numeric_limits<uint64_t>::max() : ((1ull << numSrc) - 1);
+
+        if (inRange && (usedMask == allMask))
+        {
+            return false;
+        }
+    }
 
     std::set<size_t> usedSourceIndices;
 
@@ -1903,6 +1983,31 @@ bool RemoveDuplicateLutSourceRegisters(Operation& op)
     assert(1 == op._dst.size());
     assert(0 == op._signExtendSourceMask); // Sign extension should be baked into the lut
 
+    // The usual case, decided without building the maps: no register appears twice
+    // (for a number of operands small enough that comparing every pair is the cheaper way)
+    if (op._src.size() <= 16)
+    {
+        bool anyDuplicate = false;
+
+        for (size_t i = 0; i < op._src.size(); i++)
+        {
+            const size_t registerIndex = op._src[i].GetAccessedRegister()._registerIndex;
+
+            for (size_t j = 0; j < i; j++)
+            {
+                if (op._src[j].GetAccessedRegister()._registerIndex == registerIndex)
+                {
+                    anyDuplicate = true;
+                }
+            }
+        }
+
+        if (!anyDuplicate)
+        {
+            return false;
+        }
+    }
+
     // Maps register index to new operand index
     std::map<size_t, size_t> regToOperandIndex;
 
@@ -1970,12 +2075,33 @@ bool RemoveDuplicateLutColumns(Operation& op)
 
     bool didChangeIR = false;
 
-    std::set<size_t> usedSourceIndices;
-
     // Iterate over all LUTs, forming the set of all source operands that are referenced
     for (size_t dstIndex = 0; dstIndex < op._flags._lut._numDestinationBits; dstIndex++)
     {
         LutEntry& lutEntry = op._flags._lut._lutEntries[dstIndex];
+
+        // The usual case, decided without building the map: no column appears twice
+        {
+            bool anyDuplicate = false;
+
+            for (size_t i = 0; !anyDuplicate && (i < lutEntry._numSources); i++)
+            {
+                for (size_t j = 0; j < i; j++)
+                {
+                    if ((lutEntry._sourceIndices[i] == lutEntry._sourceIndices[j]) &&
+                        (lutEntry._sourceBit[i] == lutEntry._sourceBit[j]))
+                    {
+                        anyDuplicate = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!anyDuplicate)
+            {
+                continue;
+            }
+        }
 
         using OpIndexAndBit = std::pair<size_t, size_t>;
 
