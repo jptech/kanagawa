@@ -162,6 +162,37 @@ if(APPLE)
 else()
   target_link_libraries(kanagawa_lib PRIVATE -Wl,--start-group ${_archives} -Wl,--end-group)
 endif()
+# kgrust: export only the C API (the `API` functions of parse_tree.h and
+# internal_tests.h, which kg-backend-sys binds) instead of every LLVM, MLIR
+# and CIRCT symbol in the archives. dlopen then binds and coalesces a few
+# dozen symbols, not ~28,000: it drops from ~59M to ~14M instructions, about
+# 40% of a trivial program's backend run (docs/backend-notes/ir-generation.md).
+# Nothing reads the internal symbols from outside; the stack traces in
+# internal-error messages symbolise from the debug info, not the exports.
+if(APPLE)
+  set(_exports "${CMAKE_CURRENT_BINARY_DIR}/kanagawa_lib.exports")
+  set(_export_names)
+  foreach(_header parse_tree.h internal_tests.h)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}" _decls REGEX "^[ \t]*API [^(]*[A-Za-z_0-9]+\\(")
+    foreach(_decl IN LISTS _decls)
+      string(REGEX MATCH "([A-Za-z_0-9]+)\\(" _match "${_decl}")
+      list(APPEND _export_names "_${CMAKE_MATCH_1}")
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES _export_names)
+  # Declared in parse_tree.h and never defined (kg-backend-sys knows it).
+  list(REMOVE_ITEM _export_names _ParseStages)
+  list(LENGTH _export_names _export_count)
+  if(_export_count LESS 80)
+    message(FATAL_ERROR "found only ${_export_count} API functions to export")
+  endif()
+  list(JOIN _export_names "\n" _export_text)
+  file(WRITE "${_exports}" "${_export_text}\n")
+  target_link_options(kanagawa_lib PRIVATE "LINKER:-exported_symbols_list,${_exports}")
+  set_property(TARGET kanagawa_lib APPEND PROPERTY LINK_DEPENDS "${_exports}")
+endif()
+
 if(KG_BACKEND_LINK_FLAGS)
   separate_arguments(_link_flags NATIVE_COMMAND "${KG_BACKEND_LINK_FLAGS}")
   target_link_options(kanagawa_lib PRIVATE ${_link_flags})
