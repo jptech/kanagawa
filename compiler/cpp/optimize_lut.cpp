@@ -4250,12 +4250,14 @@ class BitConstantSolver
 };
 
 // KG_BACKEND_BCP, for comparing this file's two implementations of BitConstantPropagation:
-// "reference" runs upstream's; "check" runs both analyses and fails if any block's map differs.
+// "reference" runs upstream's; "check" runs both analyses and fails if any block's map differs;
+// "coverage" is check, and names on stderr each function the solver leaves to upstream's.
 enum class BitConstantPropagationMode
 {
     Default,
     Reference,
-    Check
+    Check,
+    Coverage
 };
 
 BitConstantPropagationMode GetBitConstantPropagationMode()
@@ -4272,6 +4274,11 @@ BitConstantPropagationMode GetBitConstantPropagationMode()
         if (value && (0 == strcmp(value, "check")))
         {
             return BitConstantPropagationMode::Check;
+        }
+
+        if (value && (0 == strcmp(value, "coverage")))
+        {
+            return BitConstantPropagationMode::Coverage;
         }
 
         return BitConstantPropagationMode::Default;
@@ -4295,7 +4302,7 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
         {
             solver.Solve();
 
-            if (BitConstantPropagationMode::Check == mode)
+            if (BitConstantPropagationMode::Default != mode)
             {
                 BitConstantPropagationReference(
                     program, controlFlowGraph, function, nullptr, false,
@@ -4316,10 +4323,9 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
             return solver.Apply();
         }
 
-        if (BitConstantPropagationMode::Check == mode)
+        if (BitConstantPropagationMode::Coverage == mode)
         {
-            // Not a failure, but not a check either: a sweep must not read this as agreement
-            std::cerr << "KG_BACKEND_BCP=check: function " << function._name
+            std::cerr << "KG_BACKEND_BCP=coverage: function " << function._name
                       << " is left to the reference implementation\n";
         }
     }
