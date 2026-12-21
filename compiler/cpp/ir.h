@@ -1995,7 +1995,10 @@ inline bool operator<(const StackFrame& lhs, const StackFrame& rhs)
            std::tie(rhs._fileIndex, rhs._unmangledFunctionName, rhs._lineNumber, rhs._columnNumber);
 }
 
-using CallStack = std::stack<StackFrame>;
+// kgrust: on a vector rather than upstream's default deque: the same interface and ordering (std::stack compares
+// its containers lexicographically either way), without a 4 KB deque block per stack. Program keeps two copies of
+// every distinct call stack, one per inline function instance.
+using CallStack = std::stack<StackFrame, std::vector<StackFrame>>;
 
 // Map from register index to map from bit index to constant value
 using ConstantBitMap = std::map<size_t, std::map<size_t, bool>>;
