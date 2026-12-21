@@ -2327,7 +2327,10 @@ void GetDefinitionsRecursive(Program& program, ControlFlowGraph& controlFlowGrap
     if (!context._undefinedRegisters.empty())
     {
         // There are more undefined registers, continue searching backwards
-        const std::set<BasicBlock*> predecessors = controlFlowGraph.GetPredecessors(&basicBlock);
+        // kgrust: in creation order, not by address (KG_BACKEND_STABLE_ORDER). The order matters: a back link
+        // visited first is already marked for the siblings after it, which changes the distances found
+        const std::set<BasicBlock*> unordered = controlFlowGraph.GetPredecessors(&basicBlock);
+        const std::set<BasicBlock*, BasicBlockCreationOrder> predecessors(unordered.begin(), unordered.end());
 
         std::unordered_set<BasicBlock*> predecessorsToVisit;
 
