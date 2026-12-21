@@ -2198,6 +2198,9 @@ class FunctionNode : public ParseTreeNode
 
     const std::string GetFlattenedName() const;
 
+    // kgrust: GetFlattenedName without the copy (Compiler::TryLookupFunctionByName scans every function node)
+    const std::string& GetFlattenedNameRef() const { return _flattenedName; }
+
     const Scope GetContainingScope() const;
 
     ParseTreeFunctionModifier GetModifiers() const;

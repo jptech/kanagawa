@@ -1998,7 +1998,7 @@ const FunctionNode* Compiler::TryLookupFunctionByName(const ClassType* const con
     {
         for (const FunctionNode* const fn : _functionNodes)
         {
-            if ((containingClass == fn->GetClassType()) && (fn->GetFlattenedName() == flattenedName))
+            if ((containingClass == fn->GetClassType()) && (fn->GetFlattenedNameRef() == flattenedName))
             {
                 const FunctionByNameKey key(fn->GetClassType(), fn->GetFlattenedName());
 
