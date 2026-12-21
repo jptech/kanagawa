@@ -132,7 +132,7 @@ void ClearAllocatedRegister(IRContext& context, const AllocatedRegister* const r
 
         op._dst.push_back(reg);
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     };
 
     registers->VisitRegisters(clearCallback);
@@ -406,7 +406,7 @@ void Move(IRContext& context, const AllocatedRegister* const dest, const Allocat
 
         SignExtend(op, rhsType, 0);
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     };
 
     dest->VisitRegisters(source, callback);
@@ -502,7 +502,7 @@ const AllocatedRegister* AddDelayStages(IRContext& context, const AllocatedRegis
                 op._src.push_back(lhs);
                 op._dst.push_back(rhs);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             };
 
             result->VisitRegisters(tempReg, callback);
@@ -1221,7 +1221,7 @@ void StructUnionType::InterpolateUnion(IRContext& context, Operation& op, const 
 
             op._dst.push_back(dstReg);
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
 
             offset += dstWidth;
         };
@@ -1412,7 +1412,7 @@ static void AddSemaphore(Program& program, Function& function, BasicBlock& first
         op._flags._semaphoreIndex = semaphoreIndex;
         op.InsertLocation(function._functionNode->GetLocation());
 
-        lastBlock._operations.push_back(op);
+        lastBlock._operations.push_back(std::move(op));
     }
 }
 
@@ -1567,7 +1567,7 @@ void FormatString(IRContext& context, const Location location, const std::functi
             op._src.push_back(SourceOperand(allocatorLeafReg->GetAccessedRegister()));
             op._dst.push_back(relativeStringHandle);
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
 
         // Increment the global ID - note that wrapping is desired
@@ -1583,7 +1583,7 @@ void FormatString(IRContext& context, const Location location, const std::functi
             op._src[1] = SourceOperand(1);
             op._dst.push_back(temporarySum);
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
 
         {
@@ -1596,7 +1596,7 @@ void FormatString(IRContext& context, const Location location, const std::functi
             op._src.push_back(SourceOperand(temporarySum));
             op._dst.push_back(allocatorLeafReg->GetAccessedRegister());
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
     }
 
@@ -1621,7 +1621,7 @@ void FormatString(IRContext& context, const Location location, const std::functi
         op._src[1] = SourceOperand(allocationLocationId << c_stringHandleStringIdBits);
         op._dst.push_back(stringHandleReg->GetAccessedRegister());
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 
     SourceOperand predicateOperand;
@@ -1661,7 +1661,7 @@ void FormatString(IRContext& context, const Location location, const std::functi
         // Callback will fill out the rest of the operation
         cb(op);
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 
     Move(context, context._writtenRegisters, stringHandleReg, Opcode::Mov, location);
@@ -1685,7 +1685,7 @@ void FormatString(IRContext& context, const Location location, const std::functi
 
                 op.PushOperand(c_stringReferenceNegOne, true);
 
-                contextPtr->_basicBlock->_operations.push_back(op);
+                contextPtr->_basicBlock->_operations.push_back(std::move(op));
             });
     }
 }
@@ -1969,7 +1969,7 @@ void DebuggerHintPushPredicate(OperationList& operations)
 
         op._opcode = Opcode::PushPredicate;
 
-        operations.push_back(op);
+        operations.push_back(std::move(op));
     }
 }
 
@@ -1984,7 +1984,7 @@ void DebuggerHintPopPredicate(OperationList& operations)
 
         op._opcode = Opcode::PopPredicate;
 
-        operations.push_back(op);
+        operations.push_back(std::move(op));
     }
 }
 
@@ -2009,7 +2009,7 @@ void IRContext::PushPredicate(const size_t inputPredicateRegisterIndex, const Lo
         op._dst.push_back(predicateCopy);
         op.InsertLocation(location);
 
-        _basicBlock->_operations.push_back(op);
+        _basicBlock->_operations.push_back(std::move(op));
 
         pse._leafRegister = predicateCopy;
     }
@@ -2037,7 +2037,7 @@ void IRContext::PushPredicate(const size_t inputPredicateRegisterIndex, const Lo
         op._src.push_back(topOfStackPredicate);
         op._dst.push_back(combinedPredicate);
 
-        _basicBlock->_operations.push_back(op);
+        _basicBlock->_operations.push_back(std::move(op));
 
         pse._combinedRegister = combinedPredicate;
     }
@@ -2075,7 +2075,7 @@ void IRContext::PushInversePredicate(const size_t inputPredicateRegisterIndex, c
         op._src.push_back(predicate);
         op._dst.push_back(invertedPredicate);
 
-        _basicBlock->_operations.push_back(op);
+        _basicBlock->_operations.push_back(std::move(op));
     }
 
     PushPredicate(invertedPredicate._registerIndex, location);
@@ -2124,7 +2124,7 @@ void IRContext::PredicatedIgnore(const AccessedRegister reg, const Location& loc
         op._src.push_back(pse._leafRegister);
     }
 
-    _basicBlock->_operations.push_back(op);
+    _basicBlock->_operations.push_back(std::move(op));
 }
 
 KnownValue IRContext::LookupKnownValueForSymbol(const Scope& scope, const std::string& name, const Location& location)
@@ -2154,7 +2154,7 @@ void IRContext::Barrier(const Location& location)
 
     op._opcode = Opcode::Stage;
 
-    _basicBlock->_operations.push_back(op);
+    _basicBlock->_operations.push_back(std::move(op));
 }
 
 size_t IRContext::AllocateAtomicChainIndex()
@@ -2419,7 +2419,7 @@ void ImplementMux(IRContext& context, const AllocatedRegister* const destRegiste
             op._src.push_back(predicateRegister->GetAccessedRegister());
             op._dst.push_back(reg);
 
-            operationList.push_back(op);
+            operationList.push_back(std::move(op));
         };
 
         destRegister->VisitRegisters(callback);
@@ -2534,7 +2534,7 @@ const AllocatedLeafRegister* EvaluateAndFlattenExpression(IRContext& context, co
 
     assert(currOffset == srcReg->GetType()->GetBitWidth());
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 
     return resultReg;
 }
@@ -2581,7 +2581,7 @@ void AddAssert(IRContext& context, const AccessedRegister& conditionAccessedRegi
         op._src.push_back(predicate);
     }
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 
     if (context.IsPredicated())
     {
@@ -2637,7 +2637,7 @@ void EnqueueAndWriteParams(Program& program, OperationList& operationList, const
             op._dst.push_back(fifoSubset);
             op.InsertLocation(location);
 
-            operationList.push_back(op);
+            operationList.push_back(std::move(op));
         };
 
         for (size_t i = 0; i < valueRegisterCount; ++i)
@@ -2669,7 +2669,7 @@ void EnqueueAndWriteParams(Program& program, OperationList& operationList, const
         // The compiler writes the entire function in an atomic block
         op._flags._enqueue._allowedInAtomic = true;
 
-        operationList.push_back(op);
+        operationList.push_back(std::move(op));
     }
 }
 
@@ -2706,7 +2706,7 @@ void AppendJump(BasicBlock* const basicBlock, BasicBlock* const next, const size
         // Say where we jumped from
         op._locations.insert(basicBlock->_lastEmittedLineNumber);
 
-        lastStage._operations.push_back(op);
+        lastStage._operations.push_back(std::move(op));
     }
 }
 
@@ -2737,7 +2737,7 @@ void AppendReorderingJump(BasicBlock* const basicBlock, BasicBlock* const next, 
 
         op._flags._enqueue._reorderSlotRegister = slotRegister._registerIndex;
 
-        lastStage._operations.push_back(op);
+        lastStage._operations.push_back(std::move(op));
     }
 }
 
@@ -2773,7 +2773,7 @@ void AppendConditionalJump(BasicBlock* const basicBlock, const size_t conditionR
 
         op._getSuccessorBlock = [lhs]() { return lhs; };
 
-        lastStage._operations.push_back(op);
+        lastStage._operations.push_back(std::move(op));
     }
 
     // Add a jump to rhs (if conditionRegister == 0)
@@ -2809,7 +2809,7 @@ void AppendConditionalJump(BasicBlock* const basicBlock, const size_t conditionR
             op._flags._enqueue._reorderSlotRegister = slotRegister._registerIndex;
         }
 
-        lastStage._operations.push_back(op);
+        lastStage._operations.push_back(std::move(op));
 
         DebuggerHintPopPredicate(lastStage._operations);
     }
@@ -2921,7 +2921,7 @@ void AppendCallHelper(IRContext& context, BasicBlock* const basicBlock, const Ge
             op._dst.push_back(invocationInstanceIdRegister->GetAccessedRegister());
         }
 
-        stage0._operations.push_back(op);
+        stage0._operations.push_back(std::move(op));
     }
 
     Stage* finalStage = &stage0;
@@ -2966,7 +2966,7 @@ void AppendCallHelper(IRContext& context, BasicBlock* const basicBlock, const Ge
 
         op._src.push_back(predicateValue);
 
-        finalStage->_operations.push_back(op);
+        finalStage->_operations.push_back(std::move(op));
     }
 
     {
@@ -2993,7 +2993,7 @@ void AppendCallHelper(IRContext& context, BasicBlock* const basicBlock, const Ge
             op._src.push_back(predicateValue);
         }
 
-        finalStage->_operations.push_back(op);
+        finalStage->_operations.push_back(std::move(op));
     }
 
     if (isPredicated)
@@ -3706,7 +3706,7 @@ void FunctionNode::GenerateIR(IRContext& context) const
 
             op._opcode = Opcode::ExternalPlaceholder;
 
-            bodyBlocks.first->_operations.push_back(op);
+            bodyBlocks.first->_operations.push_back(std::move(op));
         }
 
         if (isFixedLatency)
@@ -3742,7 +3742,7 @@ void FunctionNode::GenerateIR(IRContext& context) const
                 op._opcode = Opcode::EndAtomic;
                 op._flags._atomicBlockDesc = desc;
 
-                basicBlock._operations.push_back(op);
+                basicBlock._operations.push_back(std::move(op));
             }
         }
 
@@ -3795,7 +3795,7 @@ class ThreadCounter
 
             op._dst.push_back(threadCountPlusOneRegister);
 
-            _context._basicBlock->_operations.push_back(op);
+            _context._basicBlock->_operations.push_back(std::move(op));
         }
 
         // Compare the thread count against the target thread count - 1
@@ -3815,7 +3815,7 @@ class ThreadCounter
             op._src.push_back(SourceOperand(_targetThreadCount - 1));
             op._dst.push_back(_threadCountReachedReg);
 
-            _context._basicBlock->_operations.push_back(op);
+            _context._basicBlock->_operations.push_back(std::move(op));
         }
 
         // If the target has been reached, the join count will be reset to 0
@@ -3836,7 +3836,7 @@ class ThreadCounter
 
             op._dst.push_back(_newThreadCountRegister);
 
-            _context._basicBlock->_operations.push_back(op);
+            _context._basicBlock->_operations.push_back(std::move(op));
         }
     }
 
@@ -3866,7 +3866,7 @@ class ThreadCounter
                 op._src.push_back(predicateReg);
             }
 
-            _context._basicBlock->_operations.push_back(op);
+            _context._basicBlock->_operations.push_back(std::move(op));
 
             if (_context.IsPredicated())
             {
@@ -4576,7 +4576,7 @@ void DeclareNode::GenerateIRImpl(IRContext& context, const KnownValue* inlineCal
 
                     op._dst.push_back(reg);
 
-                    context._basicBlock->_operations.push_back(op);
+                    context._basicBlock->_operations.push_back(std::move(op));
                 }
                 else
                 {
@@ -4654,7 +4654,7 @@ void DeclareNode::GenerateIRImpl(IRContext& context, const KnownValue* inlineCal
                         op.PushOperand(c_stringReferenceNegOne, true);
 
                         assert(contextPtr->_basicBlock);
-                        contextPtr->_basicBlock->_operations.push_back(op);
+                        contextPtr->_basicBlock->_operations.push_back(std::move(op));
                     });
             }
         };
@@ -4753,7 +4753,7 @@ void AssignNode::GenerateIR(IRContext& context) const
                     op._src.push_back(predicate);
                 }
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             };
 
             roundTripReg->VisitRegisters(rhsReg, callback);
@@ -4836,7 +4836,7 @@ void LValNode::StoreRegister(IRContext& context, const AllocatedRegister* const 
                 // Ensure sign-extension works correctly
                 SignExtend(op, rhsType, 0);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
             else if (context.IsPredicated())
             {
@@ -4894,7 +4894,7 @@ void LValNode::StoreImpl(IRContext& context, const AllocatedRegister* const dstR
 
                 op.PushOperand((i == 0) ? c_stringReferenceNegOne : Literal({1, 1}), i == 0);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
         };
 
@@ -5105,7 +5105,7 @@ void EmitStoreMemory(IRContext& context, const MemoryType* const memoryType,
 
     op._dst.push_back(memoryRegister->GetAccessedRegister());
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 void ArrayAccessNode::Store(IRContext& context, const StoreCallback& storeCallbackIn) const
@@ -5163,7 +5163,7 @@ void ArrayAccessNode::Store(IRContext& context, const StoreCallback& storeCallba
 
                     op.PushOperand(c_stringReferenceNegOne, true);
 
-                    context._basicBlock->_operations.push_back(op);
+                    context._basicBlock->_operations.push_back(std::move(op));
                 }
             };
 
@@ -5225,7 +5225,7 @@ void ArrayAccessNode::Store(IRContext& context, const StoreCallback& storeCallba
                         // Ensure index is sign-extended if necessary
                         SignExtend(op, _indexNode->GetType(), 0);
 
-                        context._basicBlock->_operations.push_back(op);
+                        context._basicBlock->_operations.push_back(std::move(op));
                     }
 
                     // Do a predicated store to the destination
@@ -5378,7 +5378,7 @@ void EmitLoadMemory(IRContext& context, const AllocatedRegister* const destRegis
     // op._flags._loadMemory._readPort will be set later
     op._flags._loadMemory._bypass = false;
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 
     if (context.IsPredicated() && ParseTreeMemoryTypeNoReplication == memoryType->GetMemoryType())
     {
@@ -5618,7 +5618,7 @@ const AllocatedRegister* ArrayAccessNode::Load_Array(IRContext& context) const
 
             op._dst.push_back(resultRegisters[i].first);
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
     }
 
@@ -5720,7 +5720,7 @@ void UnaryOpNode::GenerateIR(IRContext& context) const
             op._src[0] = childRegister->GetAccessedRegister();
             op._dst.push_back(invertedReg->GetAccessedRegister());
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
 
         // Move from invertedReg to the result
@@ -5750,7 +5750,7 @@ void UnaryOpNode::GenerateIR(IRContext& context) const
                 op._src[1] = SourceOperand(0x80000000);
                 op._dst.push_back(resultRegister->GetAccessedRegister());
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
         }
         else
@@ -5796,7 +5796,7 @@ void UnaryOpNode::GenerateIR(IRContext& context) const
                 // The source is signed.  Indicate this in the operation.
                 SignExtend(op, expressionType, 0);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
 
             // Add an operation to the basic block adds which 1
@@ -5814,7 +5814,7 @@ void UnaryOpNode::GenerateIR(IRContext& context) const
                 // Add flags indicating that negated value should be sign-extended on read
                 op._signExtendSourceMask |= (1ull << 0);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
         }
     }
@@ -6050,7 +6050,7 @@ void AddRegisters(IRContext& context, const std::vector<AccessedRegister>& srcRe
             op._src.push_back(lhs);
             op._src.push_back(rhs);
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
 
         // Get any left-overs
@@ -6081,7 +6081,7 @@ void AddRegisters(IRContext& context, const std::vector<AccessedRegister>& srcRe
 
     op.InsertLocation(location);
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 // Integer multiplication where 1 value is known at compile time
@@ -6123,7 +6123,7 @@ void GenerateIntegerMultConstant(IRContext& context, const mp_int& knownValue, c
                 op._src.push_back(otherValue->GetAccessedRegister());
                 op._src.push_back(bitIndex);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
 
             AccessedRegister finalIntermediateRegister = intermediateRegister;
@@ -6147,7 +6147,7 @@ void GenerateIntegerMultConstant(IRContext& context, const mp_int& knownValue, c
 
                     op.InsertLocation(location);
 
-                    context._basicBlock->_operations.push_back(op);
+                    context._basicBlock->_operations.push_back(std::move(op));
                 };
             }
 
@@ -6185,7 +6185,7 @@ void GenerateIntegerMultConstant(IRContext& context, const mp_int& knownValue, c
 
         op._dst.push_back(outputReg);
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 }
 
@@ -6229,7 +6229,7 @@ std::vector<const AllocatedRegister*> SliceRegister(IRContext& context, const Al
 
             op._dst.push_back(dynamic_cast<const AllocatedLeafRegister*>(sliceReg)->GetAccessedRegister());
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
 
         if (sliceReg->GetType()->GetBitWidth() == targetSliceWidth)
@@ -6258,7 +6258,7 @@ std::vector<const AllocatedRegister*> SliceRegister(IRContext& context, const Al
 
             op.InsertLocation(location);
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
 
             result.push_back(wideReg);
         }
@@ -6298,7 +6298,7 @@ const AllocatedRegister* IntegerMultExtend(IRContext& context, const AllocatedRe
 
     op.InsertLocation(location);
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 
     return resultReg;
 }
@@ -6382,7 +6382,7 @@ void GenerateIntegerMultParameterized(
         op._dst.push_back(falseReg->GetAccessedRegister());
         op.InsertLocation(location);
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     };
 
     for (size_t i = 0; i < lhsTerms.size(); i++)
@@ -6435,7 +6435,7 @@ void GenerateIntegerMultParameterized(
 
                     op.InsertLocation(location);
 
-                    context._basicBlock->_operations.push_back(op);
+                    context._basicBlock->_operations.push_back(std::move(op));
                 };
             }
 
@@ -6458,7 +6458,7 @@ void GenerateIntegerMultParameterized(
                 op._src.push_back(shiftAmount);
                 op._dst.push_back(dynamic_cast<const AllocatedLeafRegister*>(shiftedReg)->GetAccessedRegister());
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
 
             // Store partial product
@@ -6578,7 +6578,7 @@ void GenerateIntegerMult(IRContext& context, const BinaryOpNode* const binaryOpN
                            operandSigned[1]);
             op._dst.push_back(dynamic_cast<const AllocatedLeafRegister*>(resultReg)->GetAccessedRegister());
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         };
 
         const size_t targetSrcWidth = codeGenConfig._maxMulSrcWidth;
@@ -6978,7 +6978,7 @@ void BinaryOpNode::GenerateIR(IRContext& context) const
             op._dst.push_back(
                 dynamic_cast<const AllocatedLeafRegister*>(context._writtenRegisters)->GetAccessedRegister());
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
 
             evaluatedAtCompileTime = true;
         }
@@ -7336,7 +7336,7 @@ void BinaryOpNode::GenerateIR(IRContext& context) const
             }
             }
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
     }
 
@@ -7455,7 +7455,7 @@ void IntegerNode::GenerateIR(IRContext& context) const
     op._dst.push_back(dynamic_cast<const AllocatedLeafRegister*>(context._writtenRegisters)->GetAccessedRegister());
     op.InsertLocation(_location);
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 void FloatNode::GenerateIR(IRContext& context) const
@@ -7475,7 +7475,7 @@ void FloatNode::GenerateIR(IRContext& context) const
     op._dst.push_back(dynamic_cast<const AllocatedLeafRegister*>(context._writtenRegisters)->GetAccessedRegister());
     op.InsertLocation(_location);
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 void BoolNode::GenerateIR(IRContext& context) const
@@ -7492,7 +7492,7 @@ void BoolNode::GenerateIR(IRContext& context) const
     op._dst.push_back(dynamic_cast<const AllocatedLeafRegister*>(context._writtenRegisters)->GetAccessedRegister());
     op.InsertLocation(_location);
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 // Class that emits IR for reordering cases (reorder blocks, ordered loops)
@@ -7570,7 +7570,7 @@ class ReorderHelper
 
                 op.InsertLocation(_location);
 
-                _context._basicBlock->_operations.push_back(op);
+                _context._basicBlock->_operations.push_back(std::move(op));
             }
 
             // Increment the global ID - note that wrapping is desired
@@ -7586,7 +7586,7 @@ class ReorderHelper
                 op._src[1] = SourceOperand(1);
                 op._dst.push_back(temporarySumReg->GetAccessedRegister());
 
-                _context._basicBlock->_operations.push_back(op);
+                _context._basicBlock->_operations.push_back(std::move(op));
             }
 
             {
@@ -7599,7 +7599,7 @@ class ReorderHelper
                 op._src.push_back(SourceOperand(temporarySumReg->GetAccessedRegister()));
                 op._dst.push_back(globalSlotReg->GetAccessedRegister());
 
-                _context._basicBlock->_operations.push_back(op);
+                _context._basicBlock->_operations.push_back(std::move(op));
             }
         }
     }
@@ -7642,7 +7642,7 @@ class ReorderHelper
             }
 
             op._dst.push_back(_bodyValidReg->GetAccessedRegister());
-            _context._basicBlock->_operations.push_back(op);
+            _context._basicBlock->_operations.push_back(std::move(op));
         }
     }
 
@@ -7658,7 +7658,7 @@ class ReorderHelper
             op._src.push_back(_bodyValidReg->GetAccessedRegister());
             op._src.push_back(loopConditionReg);
             op._dst.push_back(_bodyValidReg->GetAccessedRegister());
-            _context._basicBlock->_operations.push_back(op);
+            _context._basicBlock->_operations.push_back(std::move(op));
         }
 
         // Atomic read-modify-write of exit slot id
@@ -7678,7 +7678,7 @@ class ReorderHelper
                 op._src.push_back(_localSlotReg->GetAccessedRegister());
                 op._src.push_back(_exitSlotReg->GetAccessedRegister());
                 op._dst.push_back(notExitSlotReg);
-                _context._basicBlock->_operations.push_back(op);
+                _context._basicBlock->_operations.push_back(std::move(op));
             }
             {
                 Operation op = {};
@@ -7687,7 +7687,7 @@ class ReorderHelper
                 op._src.push_back(_bodyValidReg->GetAccessedRegister());
                 op._src.push_back(notExitSlotReg);
                 op._dst.push_back(loopConditionReg);
-                _context._basicBlock->_operations.push_back(op);
+                _context._basicBlock->_operations.push_back(std::move(op));
             }
 
             // Increment exit slot id if this thread will exit
@@ -7701,7 +7701,7 @@ class ReorderHelper
                 op._flags._unaryOpType = ParseTreeUnaryOpTypeInvert;
                 op._src.push_back(loopConditionReg);
                 op._dst.push_back(notLoopConditionReg);
-                _context._basicBlock->_operations.push_back(op);
+                _context._basicBlock->_operations.push_back(std::move(op));
             }
             assert(_slotBits > 0);
             const AccessedRegister newExitSlotReg = {
@@ -7713,7 +7713,7 @@ class ReorderHelper
                 op._src.push_back(_exitSlotReg->GetAccessedRegister());
                 op._src.push_back(notLoopConditionReg);
                 op._dst.push_back(newExitSlotReg);
-                _context._basicBlock->_operations.push_back(op);
+                _context._basicBlock->_operations.push_back(std::move(op));
             }
             {
                 Operation op = {};
@@ -7721,7 +7721,7 @@ class ReorderHelper
                 op._flags._writeGlobal._isPredicated = false;
                 op._src.push_back(newExitSlotReg);
                 op._dst.push_back(_exitSlotReg->GetAccessedRegister());
-                _context._basicBlock->_operations.push_back(op);
+                _context._basicBlock->_operations.push_back(std::move(op));
             }
         }
     }
@@ -8001,7 +8001,7 @@ void DoWhileLoopNode::GenerateWaitFor(IRContext& context) const
                 op._src.push_back(loopConditionReg);
                 op._dst.push_back(conditionReg);
 
-                waitBlock->_operations.push_back(op);
+                waitBlock->_operations.push_back(std::move(op));
             }
 
             if (context.IsPredicated())
@@ -8022,7 +8022,7 @@ void DoWhileLoopNode::GenerateWaitFor(IRContext& context) const
                     op._src.push_back(predicateReg);
                     op._dst.push_back(inversePredicate);
 
-                    waitBlock->_operations.push_back(op);
+                    waitBlock->_operations.push_back(std::move(op));
                 }
 
                 const AccessedRegister combinedReg = {AllocateRegister(context._program, 1, RegisterType::Local,
@@ -8039,7 +8039,7 @@ void DoWhileLoopNode::GenerateWaitFor(IRContext& context) const
                     op._src.push_back(inversePredicate);
                     op._dst.push_back(combinedReg);
 
-                    waitBlock->_operations.push_back(op);
+                    waitBlock->_operations.push_back(std::move(op));
                 }
 
                 op._src.push_back(combinedReg);
@@ -8053,7 +8053,7 @@ void DoWhileLoopNode::GenerateWaitFor(IRContext& context) const
                 conditionRegIndex = conditionReg._registerIndex;
             }
 
-            waitBlock->_operations.push_back(op);
+            waitBlock->_operations.push_back(std::move(op));
         }
 
         assert(conditionRegIndex != c_invalidAccessedRegisterIndex);
@@ -8436,7 +8436,7 @@ void RangeForLoopNode::GenerateBeforeLoop(IRContext& context, const AllocatedLea
         op._src.push_back(dynamic_cast<const AllocatedLeafRegister*>(boundRegister)->GetAccessedRegister());
         op._dst.push_back(loopConditionRegister->GetAccessedRegister());
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 
     // Compute (bound - 1) - used in the induction variable check
@@ -8451,7 +8451,7 @@ void RangeForLoopNode::GenerateBeforeLoop(IRContext& context, const AllocatedLea
         op._src.push_back(SourceOperand(1));
         op._dst.push_back(_boundMinusOneRegister->GetAccessedRegister());
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 
     // If the bound is 0, then set _boundMinusOneRegister to 0, to cause the nop loop iteration to exit correctly
@@ -8466,7 +8466,7 @@ void RangeForLoopNode::GenerateBeforeLoop(IRContext& context, const AllocatedLea
 
         op._dst.push_back(_boundMinusOneRegister->GetAccessedRegister());
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 }
 
@@ -8529,7 +8529,7 @@ void RangeForLoopNode::GenerateLoop(IRContext& context, const AllocatedLeafRegis
         op._src.push_back(_boundMinusOneRegister->GetAccessedRegister());
         op._dst.push_back(loopConditionRegister->GetAccessedRegister());
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 
     {
@@ -8543,7 +8543,7 @@ void RangeForLoopNode::GenerateLoop(IRContext& context, const AllocatedLeafRegis
         op._src.push_back(1);
         op._dst.push_back(inductionVariable->GetAccessedRegister());
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 
     if (needPredicate)
@@ -8629,7 +8629,7 @@ void UnrolledForLoopNode::GenerateIR(IRContext& context) const
 
             op.InsertLocation(_location);
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
 
         // Emit the body of the loop
@@ -8789,7 +8789,7 @@ void ReturnNode::GenerateConditionalReturns(Program& program) const
 
                     op._dst.push_back(conditionRegister);
 
-                    basicBlock._operations.push_back(op);
+                    basicBlock._operations.push_back(std::move(op));
                 }
 
                 const FunctionNode* const functionNode = function->_functionNode;
@@ -8846,7 +8846,7 @@ void ReturnNode::GenerateConditionalReturns(Program& program) const
                         deferredReturn._returnValueRegisters->VisitRegisters(callback);
                     }
 
-                    returnStage->_operations.push_back(op);
+                    returnStage->_operations.push_back(std::move(op));
 
                     DebuggerHintPopPredicate(returnStage->_operations);
                 }
@@ -8890,7 +8890,7 @@ void ReturnNode::GenerateIR(IRContext& context) const
 
                 op.PushOperand(1, false);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
         };
 
@@ -8936,7 +8936,7 @@ void SizeOfNode::GenerateIR(IRContext& context) const
     op._dst.push_back(dest->GetAccessedRegister());
     op.InsertLocation(_location);
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 std::vector<AccessedRegister> GetAccessedRegisterList(const AllocatedRegister* const reg)
@@ -9083,7 +9083,7 @@ void CastNode::GenerateIR(IRContext& context) const
 
             assert(sourceOffset == sourceType->GetBitWidth());
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
 
             destOffset += destWidth;
         };
@@ -9333,7 +9333,7 @@ void CreateConditionCoverage(IRContext& context, const std::string& conditionStr
             op._opcode = Opcode::Clear;
             op._dst.push_back(combinedNonMaskingReg);
 
-            operationList.push_back(op);
+            operationList.push_back(std::move(op));
         }
 
         for (const auto& nonMaskingCondition : conditionCoverageEntry._nonMaskingConditions)
@@ -10395,7 +10395,7 @@ size_t ArrayAccessNode::GetKnownIndex(KnownValueContext& context) const
 
     op._flags._callInlineExternalModule = callInlineExternalModule;
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 
     // For the purposes of debugging, mark if this basic block has atomic ops inside.
     // That can lead to multiple line numbers for the same stage.
@@ -10475,7 +10475,7 @@ static void GenerateAsyncCall(IRContext& context, const FunctionNode::Instance& 
 
     op._flags._enqueue._isAsyncCall = true;
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 
     if (context.IsPredicated())
     {
@@ -10506,7 +10506,7 @@ static void GenerateSyncCall(IRContext& context, const FunctionDesc& functionDes
         op._dst.push_back(functionInstance.GetCallSiteIndexRegister()->GetAccessedRegister());
         op.InsertLocation(afterCallLocation);
 
-        context._basicBlock->_operations.push_back(op);
+        context._basicBlock->_operations.push_back(std::move(op));
     }
 
     // End the current basic block
@@ -10614,7 +10614,7 @@ static void GenerateSyncCall(IRContext& context, const FunctionDesc& functionDes
                                        IsSignedLeafType(loopCountRegisterForContextSaver->GetType()));
                         op._dst.push_back(conditionReg);
 
-                        context._basicBlock->_operations.push_back(op);
+                        context._basicBlock->_operations.push_back(std::move(op));
                     }
 
                     const AllocatedRegister* const elementReg = arrayReg->_elements[i];
@@ -10637,7 +10637,7 @@ static void GenerateSyncCall(IRContext& context, const FunctionDesc& functionDes
 
                             op._dst.push_back(reg);
 
-                            context._basicBlock->_operations.push_back(op);
+                            context._basicBlock->_operations.push_back(std::move(op));
                         }
                     };
 
@@ -10694,7 +10694,7 @@ class PushPopLoopCountZeroPredicate
             op._src.push_back(0);
             op._dst.push_back(loopCountNotZero);
 
-            context._basicBlock->_operations.push_back(op);
+            context._basicBlock->_operations.push_back(std::move(op));
         }
 
         _context.PushPredicate(loopCountNotZero._registerIndex, location);
@@ -10986,7 +10986,7 @@ void CallNode::GenerateIR(IRContext& context) const
                             op.PushOperand(1, false);
                         }
 
-                        context._basicBlock->_operations.push_back(op);
+                        context._basicBlock->_operations.push_back(std::move(op));
                     }
                 };
 
@@ -11028,7 +11028,7 @@ void CallNode::GenerateIR(IRContext& context) const
                             op._src.push_back(1);
                             op._dst.push_back(functionInstance.GetThreadCountOneRegister()->GetAccessedRegister());
 
-                            context._basicBlock->_operations.push_back(op);
+                            context._basicBlock->_operations.push_back(std::move(op));
                         }
 
                         // Predicate off the call if the loop count is zero
@@ -11048,7 +11048,7 @@ void CallNode::GenerateIR(IRContext& context) const
 
                             op._dst.push_back(loopCountRegister->GetAccessedRegister());
 
-                            context._basicBlock->_operations.push_back(op);
+                            context._basicBlock->_operations.push_back(std::move(op));
                         }
 
                         Move(context, paramRegister, loopCountRegister, Opcode::MovCrossFunction, _location);
@@ -11085,7 +11085,7 @@ void CallNode::GenerateIR(IRContext& context) const
 
                     op.InsertLocation(_location);
 
-                    context._basicBlock->_operations.push_back(op);
+                    context._basicBlock->_operations.push_back(std::move(op));
                 }
 
                 context._basicBlock->_hasInlinedAtomicFunctions |= context.IsInAtomicBlock();
@@ -11217,7 +11217,7 @@ void CallNode::GenerateIR(IRContext& context) const
                                 op._src.push_back(SourceOperand(1));
                             }
 
-                            context._basicBlock->_operations.push_back(op);
+                            context._basicBlock->_operations.push_back(std::move(op));
                         }
 
                         if (loopCountForContextSaver && context.IsPredicated())
@@ -11235,7 +11235,7 @@ void CallNode::GenerateIR(IRContext& context) const
                             // Sign-extend the predicate to clear all bits of the thread count
                             op.PushOperand(AccessedRegister{context.GetPredicate()}, true);
 
-                            context._basicBlock->_operations.push_back(op);
+                            context._basicBlock->_operations.push_back(std::move(op));
                         }
                     }
 
@@ -11287,7 +11287,7 @@ void CallNode::GenerateIR(IRContext& context) const
 
                             op.PushOperand(c_stringReferenceNegOne, true);
 
-                            contextPtr->_basicBlock->_operations.push_back(op);
+                            contextPtr->_basicBlock->_operations.push_back(std::move(op));
                         });
                 }
             };
@@ -11360,7 +11360,7 @@ void CallNode::GenerateCycleCounter(IRContext& context) const
 
     op._dst.push_back(dynamic_cast<const AllocatedLeafRegister*>(context._writtenRegisters)->GetAccessedRegister());
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 void CallNode::GenerateStringCount(IRContext& context) const
@@ -11373,7 +11373,7 @@ void CallNode::GenerateStringCount(IRContext& context) const
 
     op._dst.push_back(dynamic_cast<const AllocatedLeafRegister*>(context._writtenRegisters)->GetAccessedRegister());
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 void CallNode::GenerateAssertStringEqual(IRContext& context) const
@@ -11414,7 +11414,7 @@ void CallNode::GenerateAssertStringEqual(IRContext& context) const
         op._src.push_back(expressionRegisters->GetAccessedRegister());
     }
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 void CallNode::GeneratePrint(IRContext& context) const
@@ -11505,7 +11505,7 @@ void CallNode::GeneratePrint(IRContext& context) const
         }
     }
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 
     if (context.IsPredicated())
     {
@@ -12181,7 +12181,7 @@ void SwitchNode::GenerateIR(IRContext& context) const
 
                 op._dst.push_back(conditionRegister);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             }
         }
         else
@@ -12336,7 +12336,7 @@ void StageNode::GenerateIR(IRContext& context) const
 
     op.InsertLocation(_location);
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 }
 
 void ConcatNode::GenerateIR(IRContext& context) const
@@ -12391,7 +12391,7 @@ void ConcatNode::GenerateIR(IRContext& context) const
 
     assert(currOffset == GetType()->GetBitWidth());
 
-    context._basicBlock->_operations.push_back(op);
+    context._basicBlock->_operations.push_back(std::move(op));
 
     // Move from resultReg to the final result
     Move(context, context._writtenRegisters, resultReg, Opcode::Mov, _location);
@@ -12603,7 +12603,7 @@ void InitializerListNode::GenerateIR(IRContext& context) const
                 op.InsertLocation(_location);
                 op._dst.push_back(reg);
 
-                context._basicBlock->_operations.push_back(op);
+                context._basicBlock->_operations.push_back(std::move(op));
             };
 
             destRegisters[i]->VisitRegisters(clearCallback);
@@ -12733,7 +12733,7 @@ void DesignatedInitializerListNode::GenerateIR(IRContext& context) const
                     op.InsertLocation(_location);
                     op._dst.push_back(reg);
 
-                    context._basicBlock->_operations.push_back(op);
+                    context._basicBlock->_operations.push_back(std::move(op));
                 };
 
                 dstMemberRegister->VisitRegisters(clearCallback);
@@ -14109,7 +14109,7 @@ size_t InsertStallLogic(IRContext& context)
                     op._src.push_back(this_index);
                     cmpReg = {AllocateRegister(program, 1, RegisterType::Local, "stall_compare")};
                     op._dst.push_back(cmpReg);
-                    stallOps.push_back(op);
+                    stallOps.push_back(std::move(op));
                 }
 
                 bool startConditionGlobalsBefore = false;
@@ -14139,7 +14139,7 @@ size_t InsertStallLogic(IRContext& context)
                     op._src.push_back(startConditionOp._src.front());
                     cmpReg = {AllocateRegister(program, 1, RegisterType::Local, "start_condition")};
                     op._dst.push_back(cmpReg);
-                    stallOps.push_back(op);
+                    stallOps.push_back(std::move(op));
                 }
 
                 // Use as start condition
@@ -14148,7 +14148,7 @@ size_t InsertStallLogic(IRContext& context)
                     op._opcode = Opcode::StartCondition;
                     op._flags._startCondition._globalsBefore = startConditionGlobalsBefore;
                     op._src.push_back(cmpReg);
-                    stallOps.push_back(op);
+                    stallOps.push_back(std::move(op));
                 }
             }
 
@@ -14424,7 +14424,7 @@ OperationLocationRecord::OperationLocationRecord(BasicBlock& basicBlock, Program
     op._opcode = Opcode::LocationRecord;
     op._flags._locationRecordIndex = _recordIndex;
 
-    _basicBlock._operations.push_back(op);
+    _basicBlock._operations.push_back(std::move(op));
 }
 
 OperationLocationRecord::~OperationLocationRecord()
