@@ -28,7 +28,8 @@ bool IsGlobalRawWawHazard(const Program& program, const Operation& srcOp, const 
 //   KG_SCHED_VERIFY=1   check every incremental schedule against a complete scheduling pass, and its score
 //                       against ScoreSchedule; abort on the first difference
 //   KG_SCHED_FULL=1     never schedule incrementally (every trial is a complete pass)
-//   KG_SCHED_INJECT=N   treat every Nth incremental trial as if it had failed (exercises the fallback)
+//   KG_SCHED_INJECT=N   treat every Nth incremental trial as if it had failed, part of the way through or at
+//                       the end (exercises the fallback)
 struct SchedulerSwitches
 {
     bool _verify;
@@ -423,9 +424,19 @@ class ConstraintScheduler
 
         if (_pure)
         {
-            bool ok = PureTrial(static_cast<uint32_t>(node));
+            // KG_SCHED_INJECT: abandon this trial after some number of nodes, or once it is complete
+            bool inject = false;
+            size_t abandonAfter = std::numeric_limits<size_t>::max();
 
-            if (ok && (switches._inject > 0) && (0 == (++_injectCounter % switches._inject)))
+            if ((switches._inject > 0) && (0 == (++_injectCounter % switches._inject)))
+            {
+                inject = true;
+                abandonAfter = (_injectCounter / switches._inject) % 8;
+            }
+
+            bool ok = PureTrial(static_cast<uint32_t>(node), abandonAfter);
+
+            if (ok && inject)
             {
                 UndoPureTrial();
                 ok = false;
@@ -473,6 +484,7 @@ class ConstraintScheduler
         {
             _undoNodes.clear();
             _undoCosts.clear();
+            _undoOffsets.clear();
         }
         else
         {
@@ -558,8 +570,38 @@ class ConstraintScheduler
     struct InConstraint
     {
         uint32_t _srcNode;
-        // Index into _out
-        uint32_t _constraint;
+        // DataHazard: index into _dataHazards.  Other kinds: index into _out
+        uint32_t _index;
+        ConstraintKind _kind;
+    };
+
+    // One end of an Offset constraint: the node at the other end, and the offset
+    struct OffsetEdge
+    {
+        uint32_t _node;
+        uint32_t _offset;
+    };
+
+    struct OffsetUndo
+    {
+        uint32_t _node;
+        size_t _max;
+    };
+
+    // What a data hazard constraint reads from the operations and from the atomic block parameters,
+    // which do not change while the schedule is maintained incrementally
+    enum : uint8_t
+    {
+        // The constraint does nothing (it is for a predicate that has been removed)
+        c_hazardNop = 1,
+        // The target runs after the stage of the source, whatever the path lengths are
+        c_hazardNextStage = 2,
+        // The target has input routing delay that is accounted for
+        c_hazardRouting = 4,
+        c_hazardIgnoreRegisterRatio = 8,
+        c_hazardIgnorePathLengthExceeded = 16,
+        // The target is a MovLatencyPlaceholder
+        c_hazardImmediatelyAfter = 32
     };
 
     struct NodeUndo
@@ -579,6 +621,10 @@ class ConstraintScheduler
 
     // Stages at or beyond this are left to complete passes
     static constexpr size_t c_maxPureStage = (1ull << 24);
+
+    // Offset constraints with an offset beyond this are not treated specially by incremental scheduling
+    // (a stage plus an offset must not wrap around)
+    static constexpr size_t c_maxPlainOffset = (1ull << 20);
 
     uint32_t SrcRegEnd(const size_t node) const
     {
@@ -1151,21 +1197,273 @@ class ConstraintScheduler
         return true;
     }
 
+    // An Offset constraint that incremental scheduling folds into _offsetMax
+    static bool IsPlainOffset(const Constraint& constraint)
+    {
+        return (ConstraintKind::Offset == constraint._kind) && (constraint._beginOffset <= c_maxPlainOffset);
+    }
+
+    // ApplyDataHazard, with everything that does not depend on the schedule read from _hazardFlags.
+    // Never modifies an operation: EnterPure does not enter incremental mode if a constraint would.
+    void ApplyDataHazardPure(const uint32_t hazardIndex, const size_t srcPipelineStage, Range& allowedRange,
+                             const uint32_t boundPos) const
+    {
+        const uint8_t flags = _hazardFlags[hazardIndex];
+
+        if (flags & c_hazardNop)
+        {
+            return;
+        }
+
+        const DataHazard& dataHazard = _dataHazards[hazardIndex];
+
+        const size_t relaxedLogicLevels = _hazardLogicLevels[hazardIndex];
+
+        bool hasSlackForRouting = true;
+
+        if (flags & c_hazardRouting)
+        {
+            for (uint32_t i = dataHazard._sharedRegBegin; i < dataHazard._sharedRegEnd; i++)
+            {
+                if ((PathLengthAt(srcPipelineStage, _sharedRegs[i], boundPos) + dataHazard._inputRoutingDelay) >
+                    relaxedLogicLevels)
+                {
+                    hasSlackForRouting = false;
+                }
+            }
+        }
+
+        Range newConstraint = Range::Infinite();
+
+        if (!hasSlackForRouting)
+        {
+            newConstraint._begin = srcPipelineStage + 2;
+        }
+        else if (flags & c_hazardNextStage)
+        {
+            // Whether the path length is exceeded makes no difference here
+            newConstraint._begin = srcPipelineStage + 1;
+        }
+        else
+        {
+            size_t maxSrcPathLength = 0;
+
+            for (uint32_t i = _srcRegBegin[dataHazard._dstNode]; i < _srcRegBegin[dataHazard._dstNode + 1]; i++)
+            {
+                const size_t srcPathLength = PathLengthAt(srcPipelineStage, _srcRegs[i], boundPos);
+
+                maxSrcPathLength = std::max(maxSrcPathLength, srcPathLength);
+            }
+
+            const size_t inputPlusOperationLength = maxSrcPathLength + _pathLength[dataHazard._dstNode];
+
+            const bool pathLengthExceeded = (inputPlusOperationLength > relaxedLogicLevels);
+
+            const bool canMoveToNextStage =
+                (0 == (flags & c_hazardIgnoreRegisterRatio)) && (allowedRange._end > (srcPipelineStage + 1));
+
+            if (pathLengthExceeded && canMoveToNextStage)
+            {
+                newConstraint._begin = srcPipelineStage + 1;
+            }
+            else if (!pathLengthExceeded || (flags & c_hazardIgnorePathLengthExceeded))
+            {
+                newConstraint._begin = srcPipelineStage;
+            }
+            else
+            {
+                // Set impossible constraint to indicate that scheduling failed
+                newConstraint._begin = std::numeric_limits<size_t>::max();
+                newConstraint._end = 0;
+            }
+        }
+
+        if (flags & c_hazardImmediatelyAfter)
+        {
+            newConstraint._end = newConstraint._begin + 1;
+        }
+
+        allowedRange.Intersect(newConstraint);
+    }
+
+    // Computes _hazardFlags and _hazardLogicLevels from the operations and atomic block parameters as they are now.
+    // Returns false if a complete pass would modify an operation.
+    // This mirrors the part of ApplyDataHazard that does not depend on the schedule.
+    bool BuildHazardFlags()
+    {
+        const size_t hazardCount = _dataHazards.size();
+
+        _hazardFlags.assign(hazardCount, 0);
+        _hazardLogicLevels.assign(hazardCount, _logicLevelsPerPipelineStage);
+
+        for (size_t hazardIndex = 0; hazardIndex < hazardCount; hazardIndex++)
+        {
+            const DataHazard& dataHazard = _dataHazards[hazardIndex];
+
+            const Operation* const srcOp = _op[dataHazard._srcNode];
+            const Operation* const dstOp = _op[dataHazard._dstNode];
+
+            uint8_t flags = 0;
+
+            const bool srcOperationInAtomicBlock = (0 != _inAtomicBlock[dataHazard._srcNode]);
+
+            size_t srcAtomicBlockIndex = 0;
+            if (srcOperationInAtomicBlock)
+            {
+                srcAtomicBlockIndex = _innerAtomicBlock[dataHazard._srcNode];
+            }
+
+            if ((Opcode::LoadMemory == srcOp->_opcode) && srcOperationInAtomicBlock)
+            {
+                const size_t srcAtomicBlockPass = _atomicBlockPassIndex[srcAtomicBlockIndex];
+
+                if ((srcAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::ReadLatencyOne)) &&
+                    (srcOp->_flags._loadMemory._readLatency != 1))
+                {
+                    // A complete pass would disable the memory output register
+                    return false;
+                }
+            }
+
+            const bool dstOperationInAtomicBlock = (0 != _inAtomicBlock[dataHazard._dstNode]);
+
+            if (dstOperationInAtomicBlock)
+            {
+                const size_t dstAtomicBlockIndex = _innerAtomicBlock[dataHazard._dstNode];
+
+                if (srcOperationInAtomicBlock && srcAtomicBlockIndex == dstAtomicBlockIndex)
+                {
+                    _hazardLogicLevels[hazardIndex] = _atomicBlockRegisterRatio[dstAtomicBlockIndex];
+                }
+
+                const size_t dstAtomicBlockPass = _atomicBlockPassIndex[dstAtomicBlockIndex];
+
+                if (dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::IgnorePathLengthExceeded))
+                {
+                    flags |= c_hazardIgnorePathLengthExceeded;
+                }
+
+                if (dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::IgnoreRegisterRatio))
+                {
+                    flags |= c_hazardIgnoreRegisterRatio;
+                }
+
+                if (dataHazard._isLoadMemoryPredicateConstraint)
+                {
+                    const RegisterDescription& memoryDesc =
+                        _program._registerTable[dstOp->_src[0].GetAccessedRegister()._registerIndex];
+
+                    if ((dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::RemovePredication)) &&
+                        !memoryDesc.Memory().HasReadArbitration() && dstOp->_flags._loadMemory._isPredicated)
+                    {
+                        // A complete pass would remove the predicate
+                        return false;
+                    }
+
+                    if (!dstOp->_flags._loadMemory._isPredicated)
+                    {
+                        flags |= c_hazardNop;
+                    }
+                }
+                else if (dataHazard._isExternCallPredicateConstraint)
+                {
+                    const bool predicateRemoved = (dstOp->_src[0] == SourceOperand(1));
+
+                    if ((dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::RemovePredication)) &&
+                        !predicateRemoved)
+                    {
+                        // A complete pass would remove the predicate
+                        return false;
+                    }
+
+                    if (predicateRemoved)
+                    {
+                        flags |= c_hazardNop;
+                    }
+                }
+            }
+
+            if (OperationHasRegisteredOutput(*srcOp) || OperationHasRegisteredInput(*dstOp) ||
+                IsGlobalRawWawHazard(_program, *srcOp, *dstOp) || (Opcode::BeginAtomic == dstOp->_opcode))
+            {
+                flags |= c_hazardNextStage;
+            }
+
+            if ((dataHazard._inputRoutingDelay > 0) && !dstOperationInAtomicBlock)
+            {
+                flags |= c_hazardRouting;
+            }
+
+            if (dstOp->_opcode == Opcode::MovLatencyPlaceholder)
+            {
+                flags |= c_hazardImmediatelyAfter;
+            }
+
+            _hazardFlags[hazardIndex] = flags;
+        }
+
+        return true;
+    }
+
+    // The latest start of the range of a node that its plain Offset constraints allow
+    size_t ComputeOffsetMax(const uint32_t nodeIndex) const
+    {
+        size_t result = 0;
+
+        for (uint32_t i = _offsetInBegin[nodeIndex]; i < _offsetInBegin[nodeIndex + 1]; i++)
+        {
+            const OffsetEdge& edge = _offsetIn[i];
+
+            result = std::max(result, _stage[edge._node] + edge._offset);
+        }
+
+        return result;
+    }
+
     // The stage and path length of one node, from the stages and path lengths of the nodes placed before it
-    // Returns false if a complete pass would fail at this node (or modify an operation)
-    bool PureEvalNode(const uint32_t nodeIndex, size_t& stageOut, uint32_t& lenOut)
+    // Returns false if a complete pass would fail at this node
+    //
+    // A complete pass applies the constraints that target a node in the order their sources are placed.
+    // Plain Offset constraints only raise the start of the range, which no constraint reads and which is compared
+    // with the end of the range only once it is final (a range only shrinks, so it is empty at some point iff
+    // it is empty at the end).  So they are applied first, all at once, as _offsetMax.
+    bool PureEvalNode(const uint32_t nodeIndex, size_t& stageOut, uint32_t& lenOut) const
     {
         Range range = Range::Infinite();
-        range._begin = _minStage[nodeIndex];
+        range._begin = std::max(_minStage[nodeIndex], _offsetMax[nodeIndex]);
 
-        // The same constraints, in the same order, as a complete pass applies to this node
+        // The other constraints, in the same order as a complete pass applies them to this node
         for (uint32_t i = _inBegin[nodeIndex]; i < _inBegin[nodeIndex + 1]; i++)
         {
             const InConstraint& in = _in[i];
 
-            if (!ApplyConstraint(_out[in._constraint], _stage[in._srcNode], range, _pos[in._srcNode] + 1, false))
+            const size_t srcPipelineStage = _stage[in._srcNode];
+
+            switch (in._kind)
             {
-                return false;
+            case ConstraintKind::DataHazard:
+                ApplyDataHazardPure(in._index, srcPipelineStage, range, _pos[in._srcNode] + 1);
+                break;
+
+            case ConstraintKind::Offset:
+                range._begin = std::max(range._begin, srcPipelineStage + _out[in._index]._beginOffset);
+                break;
+
+            case ConstraintKind::OffsetWithEnd:
+                range._begin = std::max(range._begin, srcPipelineStage + _out[in._index]._beginOffset);
+                range._end = std::min(range._end, srcPipelineStage + _out[in._index]._endOffset);
+                break;
+
+            case ConstraintKind::HardenedRegister:
+                if (_hardenedActive[_out[in._index]._index])
+                {
+                    range._begin = std::max(range._begin, srcPipelineStage + 2);
+                }
+                break;
+
+            default:
+                assert(false);
+                break;
             }
 
             if (range._begin >= range._end)
@@ -1188,6 +1486,293 @@ class ConstraintScheduler
         return true;
     }
 
+    // Builds, once, the constraint graph as incremental scheduling uses it:
+    // _in (the constraints that are applied one by one), and the plain Offset constraints with those removed
+    // that can never decide the start of a range.
+    void BuildPureGraph()
+    {
+        const size_t nodeCount = _op.size();
+
+        _inBegin.assign(nodeCount + 1, 0);
+
+        // Plain Offset constraints by target, sources in placement order, 1 per (source, target) pair
+        std::vector<uint32_t> fullBegin(nodeCount + 1, 0);
+        std::vector<uint32_t> lastSrc(nodeCount, c_noNode);
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+            {
+                const Constraint& constraint = _out[i];
+
+                if (!IsPlainOffset(constraint))
+                {
+                    _inBegin[constraint._targetNode + 1]++;
+                }
+                else if (lastSrc[constraint._targetNode] != nodeIndex)
+                {
+                    lastSrc[constraint._targetNode] = nodeIndex;
+                    fullBegin[constraint._targetNode + 1]++;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < nodeCount; i++)
+        {
+            _inBegin[i + 1] += _inBegin[i];
+            fullBegin[i + 1] += fullBegin[i];
+        }
+
+        _in.resize(_inBegin[nodeCount]);
+
+        std::vector<OffsetEdge> full(fullBegin[nodeCount]);
+
+        {
+            std::vector<uint32_t> inCursor(_inBegin.begin(), _inBegin.end() - 1);
+            std::vector<uint32_t> fullCursor(fullBegin.begin(), fullBegin.end() - 1);
+
+            std::fill(lastSrc.begin(), lastSrc.end(), c_noNode);
+
+            for (const uint32_t nodeIndex : _order)
+            {
+                for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+                {
+                    const Constraint& constraint = _out[i];
+
+                    const uint32_t targetNode = constraint._targetNode;
+
+                    if (!IsPlainOffset(constraint))
+                    {
+                        InConstraint& in = _in[inCursor[targetNode]++];
+
+                        in._srcNode = nodeIndex;
+                        in._kind = constraint._kind;
+                        in._index = (ConstraintKind::DataHazard == constraint._kind) ? constraint._index : i;
+                    }
+                    else if (lastSrc[targetNode] != nodeIndex)
+                    {
+                        lastSrc[targetNode] = nodeIndex;
+
+                        OffsetEdge& edge = full[fullCursor[targetNode]++];
+
+                        edge._node = nodeIndex;
+                        edge._offset = static_cast<uint32_t>(constraint._beginOffset);
+                    }
+                    else
+                    {
+                        // Several constraints from the same source: the largest offset decides
+                        OffsetEdge& edge = full[fullCursor[targetNode] - 1];
+
+                        assert(edge._node == nodeIndex);
+                        edge._offset = std::max(edge._offset, static_cast<uint32_t>(constraint._beginOffset));
+                    }
+                }
+            }
+        }
+
+        // Remove constraints that are implied by 2 others.
+        //
+        // Take constraints (i -> r, a), (r -> x, b) and (i -> x, c) with a + b >= c.  In a schedule where
+        // no range is empty, stage(r) >= stage(i) + a (a node is placed at or after the start of its range), so
+        // stage(r) + b >= stage(i) + c: (i -> x, c) never raises the start of the range of x above what (r -> x, b)
+        // already requires.  (r -> x, b) may itself be removed because of some r' placed after r, and so on,
+        // the last of those is kept.
+        //
+        // This is what makes a stage barrier affordable: every operation before the barrier constrains it
+        // and it constrains every operation after it, so k barriers make (number of operations * k) constraints,
+        // of which all but 1 or 2 per operation are implied by the barriers in between.
+        //
+        // For each node x, 2 choices of r are tried: the source with the most constraints of its own, and the source
+        // that is placed last.
+        std::vector<uint8_t> removed(full.size(), 0);
+
+        {
+            const uint32_t c_noEdge = std::numeric_limits<uint32_t>::max();
+
+            std::vector<uint32_t> via(nodeCount, c_noEdge);
+            std::vector<uint32_t> previousVia(nodeCount, c_noEdge);
+            std::vector<uint32_t> groupBegin;
+            std::vector<uint32_t> groupNodes;
+            std::vector<uint32_t> groupCursor;
+            std::vector<uint32_t> mark(nodeCount, c_noNode);
+            std::vector<uint32_t> weight(nodeCount, 0);
+
+            for (size_t attempt = 0; attempt < 2; attempt++)
+            {
+                groupBegin.assign(nodeCount + 1, 0);
+
+                for (size_t x = 0; x < nodeCount; x++)
+                {
+                    const uint32_t begin = fullBegin[x];
+                    const uint32_t end = fullBegin[x + 1];
+
+                    uint32_t chosen = c_noEdge;
+
+                    if ((end - begin) >= 2)
+                    {
+                        if (0 == attempt)
+                        {
+                            uint32_t bestCount = 0;
+
+                            for (uint32_t k = begin; k < end; k++)
+                            {
+                                const uint32_t src = full[k]._node;
+                                const uint32_t count = fullBegin[src + 1] - fullBegin[src];
+
+                                if ((chosen == c_noEdge) || (count >= bestCount))
+                                {
+                                    chosen = k;
+                                    bestCount = count;
+                                }
+                            }
+                        }
+                        else if (previousVia[x] != (end - 1))
+                        {
+                            chosen = end - 1;
+                        }
+                    }
+
+                    via[x] = chosen;
+
+                    if (chosen != c_noEdge)
+                    {
+                        groupBegin[full[chosen]._node + 1]++;
+                    }
+                }
+
+                for (size_t i = 0; i < nodeCount; i++)
+                {
+                    groupBegin[i + 1] += groupBegin[i];
+                }
+
+                groupNodes.resize(groupBegin[nodeCount]);
+                groupCursor.assign(groupBegin.begin(), groupBegin.end() - 1);
+
+                for (size_t x = 0; x < nodeCount; x++)
+                {
+                    if (via[x] != c_noEdge)
+                    {
+                        groupNodes[groupCursor[full[via[x]]._node]++] = static_cast<uint32_t>(x);
+                    }
+                }
+
+                for (size_t r = 0; r < nodeCount; r++)
+                {
+                    if (groupBegin[r] == groupBegin[r + 1])
+                    {
+                        continue;
+                    }
+
+                    // (i -> r, a) for all i
+                    for (uint32_t k = fullBegin[r]; k < fullBegin[r + 1]; k++)
+                    {
+                        mark[full[k]._node] = static_cast<uint32_t>(r);
+                        weight[full[k]._node] = full[k]._offset;
+                    }
+
+                    for (uint32_t g = groupBegin[r]; g < groupBegin[r + 1]; g++)
+                    {
+                        const uint32_t x = groupNodes[g];
+
+                        // (r -> x, b)
+                        const uint32_t b = full[via[x]]._offset;
+
+                        for (uint32_t k = fullBegin[x]; k < fullBegin[x + 1]; k++)
+                        {
+                            const OffsetEdge& edge = full[k];
+
+                            if ((k != via[x]) && (mark[edge._node] == r) && ((weight[edge._node] + b) >= edge._offset))
+                            {
+                                removed[k] = 1;
+                            }
+                        }
+                    }
+                }
+
+                previousVia.swap(via);
+            }
+        }
+
+        // What is left, by target and by source
+        _offsetInBegin.assign(nodeCount + 1, 0);
+        _offsetOutBegin.assign(nodeCount + 1, 0);
+
+        for (size_t x = 0; x < nodeCount; x++)
+        {
+            for (uint32_t k = fullBegin[x]; k < fullBegin[x + 1]; k++)
+            {
+                if (!removed[k])
+                {
+                    _offsetInBegin[x + 1]++;
+                    _offsetOutBegin[full[k]._node + 1]++;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < nodeCount; i++)
+        {
+            _offsetInBegin[i + 1] += _offsetInBegin[i];
+            _offsetOutBegin[i + 1] += _offsetOutBegin[i];
+        }
+
+        _offsetIn.resize(_offsetInBegin[nodeCount]);
+        _offsetOut.resize(_offsetOutBegin[nodeCount]);
+
+        {
+            std::vector<uint32_t> outCursor(_offsetOutBegin.begin(), _offsetOutBegin.end() - 1);
+
+            // Targets in placement order
+            for (const uint32_t x : _order)
+            {
+                uint32_t inCursor = _offsetInBegin[x];
+
+                for (uint32_t k = fullBegin[x]; k < fullBegin[x + 1]; k++)
+                {
+                    if (!removed[k])
+                    {
+                        _offsetIn[inCursor++] = full[k];
+
+                        OffsetEdge& out = _offsetOut[outCursor[full[k]._node]++];
+
+                        out._node = x;
+                        out._offset = full[k]._offset;
+                    }
+                }
+            }
+        }
+
+        // The targets of the other constraints of each node, as positions in the placement order
+        _otherOutBegin.assign(nodeCount + 1, 0);
+        _otherOutPos.clear();
+        _otherOutPos.reserve(_in.size());
+
+        for (size_t nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++)
+        {
+            _otherOutBegin[nodeIndex] = static_cast<uint32_t>(_otherOutPos.size());
+
+            for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+            {
+                const Constraint& constraint = _out[i];
+
+                if (!IsPlainOffset(constraint))
+                {
+                    const uint32_t targetPos = _pos[constraint._targetNode];
+
+                    if ((_otherOutPos.size() == _otherOutBegin[nodeIndex]) || (_otherOutPos.back() != targetPos))
+                    {
+                        _otherOutPos.push_back(targetPos);
+                    }
+                }
+            }
+        }
+
+        _otherOutBegin[nodeCount] = static_cast<uint32_t>(_otherOutPos.size());
+
+        _offsetMax.assign(nodeCount, 0);
+
+        _dirty.assign((nodeCount + 63) / 64, 0);
+    }
+
     // Computes the schedule for the current delays without side effects, and the data needed to update it
     // On success, sets _pure
     void EnterPure()
@@ -1204,35 +1789,29 @@ class ConstraintScheduler
 
         if (_inBegin.empty())
         {
-            // For each node, the constraints that target it, in the order a pass applies them
-            _inBegin.assign(nodeCount + 1, 0);
+            BuildPureGraph();
+        }
 
-            for (const Constraint& constraint : _out)
-            {
-                _inBegin[constraint._targetNode + 1]++;
-            }
+        // What the constraints read from the operations, as they are now
+        if (!BuildHazardFlags())
+        {
+            return;
+        }
 
-            for (size_t i = 0; i < nodeCount; i++)
-            {
-                _inBegin[i + 1] += _inBegin[i];
-            }
+        _hardenedActive.resize(_hardenedRegisters.size());
 
-            _in.resize(_out.size());
+        for (size_t i = 0; i < _hardenedRegisters.size(); i++)
+        {
+            const Operation* const srcOp = _hardenedRegisters[i]._srcOp;
+            const Operation* const dstOp = _hardenedRegisters[i]._dstOp;
 
-            std::vector<uint32_t> cursor(_inBegin.begin(), _inBegin.end() - 1);
+            // See ApplyConstraint
+            const bool srcHasHardenedOutput =
+                OperationHasRegisteredOutput(*srcOp) && OpcodeUsesHardenedRegisters(srcOp->_opcode);
+            const bool dstHasHardenedInput =
+                OperationHasRegisteredInput(*dstOp) && OpcodeUsesHardenedRegisters(dstOp->_opcode);
 
-            for (const uint32_t nodeIndex : _order)
-            {
-                for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
-                {
-                    InConstraint& in = _in[cursor[_out[i]._targetNode]++];
-
-                    in._srcNode = nodeIndex;
-                    in._constraint = i;
-                }
-            }
-
-            _dirty.assign((nodeCount + 63) / 64, 0);
+            _hardenedActive[i] = (srcHasHardenedOutput && dstHasHardenedInput) ? 1 : 0;
         }
 
         if (!_stateValid)
@@ -1243,6 +1822,8 @@ class ConstraintScheduler
                 uint32_t len = 0;
 
                 _routing[nodeIndex] = HasOutputRouting(nodeIndex) ? 1 : 0;
+
+                _offsetMax[nodeIndex] = ComputeOffsetMax(nodeIndex);
 
                 if (!PureEvalNode(nodeIndex, stage, len))
                 {
@@ -1261,6 +1842,11 @@ class ConstraintScheduler
                 {
                     return;
                 }
+            }
+
+            for (const uint32_t nodeIndex : _order)
+            {
+                _offsetMax[nodeIndex] = ComputeOffsetMax(nodeIndex);
             }
         }
 
@@ -1307,6 +1893,7 @@ class ConstraintScheduler
 
         _undoNodes.clear();
         _undoCosts.clear();
+        _undoOffsets.clear();
 
         _stateValid = true;
         _pure = true;
@@ -1459,11 +2046,14 @@ class ConstraintScheduler
     }
 
     // Updates the schedule after the delay of 1 node changed
-    // Returns false (and leaves the schedule as it was) if a complete pass with the new delays would fail
-    bool PureTrial(const uint32_t changedNode)
+    // Returns false (and leaves the schedule as it was) if a complete pass with the new delays would fail,
+    // or if the new schedule is left to a complete pass for another reason
+    // abandonAfter: return false after this many nodes have been re-evaluated (KG_SCHED_INJECT)
+    bool PureTrial(const uint32_t changedNode, const size_t abandonAfter)
     {
         assert(_undoNodes.empty());
         assert(_undoCosts.empty());
+        assert(_undoOffsets.empty());
 
         const uint32_t firstPos = _pos[changedNode];
 
@@ -1472,6 +2062,8 @@ class ConstraintScheduler
         MarkDirty(firstPos, lastDirtyPos);
 
         bool ok = true;
+
+        size_t evaluatedCount = 0;
 
         uint32_t pos = firstPos;
 
@@ -1505,12 +2097,14 @@ class ConstraintScheduler
                 break;
             }
 
-            if ((stage != _stage[nodeIndex]) || (len != _len[nodeIndex]))
+            const size_t oldStage = _stage[nodeIndex];
+
+            if ((stage != oldStage) || (len != _len[nodeIndex]))
             {
                 NodeUndo undo = {};
 
                 undo._node = nodeIndex;
-                undo._stage = _stage[nodeIndex];
+                undo._stage = oldStage;
                 undo._len = _len[nodeIndex];
 
                 _undoNodes.push_back(undo);
@@ -1518,10 +2112,36 @@ class ConstraintScheduler
                 _stage[nodeIndex] = stage;
                 _len[nodeIndex] = len;
 
-                // The targets of this node's constraints see its stage
-                for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+                if (stage != oldStage)
                 {
-                    MarkDirty(_pos[_out[i]._targetNode], lastDirtyPos);
+                    // The targets of this node's constraints see its stage
+                    for (uint32_t i = _offsetOutBegin[nodeIndex]; i < _offsetOutBegin[nodeIndex + 1]; i++)
+                    {
+                        const OffsetEdge& edge = _offsetOut[i];
+
+                        const uint32_t targetNode = edge._node;
+
+                        const size_t targetMax = _offsetMax[targetNode];
+
+                        if ((stage + edge._offset) > targetMax)
+                        {
+                            SetOffsetMax(targetNode, stage + edge._offset);
+
+                            MarkDirty(_pos[targetNode], lastDirtyPos);
+                        }
+                        else if ((stage < oldStage) && ((oldStage + edge._offset) == targetMax))
+                        {
+                            // This node moved to an earlier stage and may have been the one that decided the
+                            // maximum, which would have to be computed again.  No program in the test corpus does
+                            // this (2026-12-21), so it is left to a complete pass.
+                            ok = false;
+                        }
+                    }
+
+                    for (uint32_t i = _otherOutBegin[nodeIndex]; i < _otherOutBegin[nodeIndex + 1]; i++)
+                    {
+                        MarkDirty(_otherOutPos[i], lastDirtyPos);
+                    }
                 }
 
                 // Nodes placed later that read a register written by this node see its stage and path length
@@ -1543,6 +2163,12 @@ class ConstraintScheduler
                         MarkDirty(readerPos, lastDirtyPos);
                     }
                 }
+            }
+
+            if (!ok || (++evaluatedCount > abandonAfter))
+            {
+                ok = false;
+                break;
             }
         }
 
@@ -1646,6 +2272,21 @@ class ConstraintScheduler
         }
     }
 
+    void SetOffsetMax(const uint32_t nodeIndex, const size_t newMax)
+    {
+        if (_offsetMax[nodeIndex] != newMax)
+        {
+            OffsetUndo undo = {};
+
+            undo._node = nodeIndex;
+            undo._max = _offsetMax[nodeIndex];
+
+            _undoOffsets.push_back(undo);
+
+            _offsetMax[nodeIndex] = newMax;
+        }
+    }
+
     // Puts back the stage and path length of the nodes changed by PureTrial
     void RestoreNodes()
     {
@@ -1656,6 +2297,14 @@ class ConstraintScheduler
         }
 
         _undoNodes.clear();
+
+        // A node may have been logged more than once, the oldest value is the one to keep
+        for (size_t i = _undoOffsets.size(); i > 0; i--)
+        {
+            _offsetMax[_undoOffsets[i - 1]._node] = _undoOffsets[i - 1]._max;
+        }
+
+        _undoOffsets.clear();
     }
 
     // Reverts a successful PureTrial
@@ -1711,6 +2360,36 @@ class ConstraintScheduler
             if (_regCost[reg] != RegCost(static_cast<uint32_t>(reg)))
             {
                 std::cerr << "KG_SCHED_VERIFY(" << what << "): stale cost of register " << reg << "\n";
+                abort();
+            }
+        }
+
+        // The Offset constraints that incremental scheduling leaves out must not matter:
+        // the maximum over the ones it keeps is the maximum over all of them
+        std::vector<size_t> allOffsetMax(_op.size(), 0);
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+            {
+                const Constraint& constraint = _out[i];
+
+                if (IsPlainOffset(constraint))
+                {
+                    allOffsetMax[constraint._targetNode] =
+                        std::max(allOffsetMax[constraint._targetNode], _stage[nodeIndex] + constraint._beginOffset);
+                }
+            }
+        }
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            if ((_offsetMax[nodeIndex] != ComputeOffsetMax(nodeIndex)) ||
+                (_offsetMax[nodeIndex] != allOffsetMax[nodeIndex]))
+            {
+                std::cerr << "KG_SCHED_VERIFY(" << what << "): offset maximum of node " << nodeIndex << " is "
+                          << _offsetMax[nodeIndex] << ", kept constraints: " << ComputeOffsetMax(nodeIndex)
+                          << ", all constraints: " << allOffsetMax[nodeIndex] << "\n";
                 abort();
             }
         }
@@ -1796,9 +2475,31 @@ class ConstraintScheduler
     std::vector<uint32_t> _outBegin;
     std::vector<Constraint> _out;
 
-    // Constraints, by target node, in the order a pass applies them
+    // Incremental scheduling: the constraints that are not plain Offset constraints, by target node,
+    // in the order a pass applies them
     std::vector<uint32_t> _inBegin;
     std::vector<InConstraint> _in;
+
+    // and the positions of their targets, by source node
+    std::vector<uint32_t> _otherOutBegin;
+    std::vector<uint32_t> _otherOutPos;
+
+    // The plain Offset constraints that can decide the start of a range (see BuildPureGraph),
+    // by target node and by source node
+    std::vector<uint32_t> _offsetInBegin;
+    std::vector<OffsetEdge> _offsetIn;
+    std::vector<uint32_t> _offsetOutBegin;
+    std::vector<OffsetEdge> _offsetOut;
+
+    // For each node: max(stage of source + offset) over _offsetIn
+    std::vector<size_t> _offsetMax;
+    std::vector<OffsetUndo> _undoOffsets;
+
+    // Per data hazard constraint (c_hazard... flags, and the logic levels allowed per stage)
+    // and per hardened register constraint (1 if both registers are enabled), valid in incremental mode
+    std::vector<uint8_t> _hazardFlags;
+    std::vector<size_t> _hazardLogicLevels;
+    std::vector<uint8_t> _hardenedActive;
 
     std::vector<DataHazard> _dataHazards;
     std::vector<uint32_t> _sharedRegs;
