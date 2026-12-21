@@ -2898,6 +2898,14 @@ std::string MlirModule::Generate()
     mlir::PassManager pm(g_compiler->GetMlirContext());
     // pm.enableTiming();
 
+    // The pass manager's verification of every pass's result: upstream's
+    // default, here only with KG_BACKEND_VERIFY. Without it, the result of
+    // the whole pipeline is verified once (below), so that invalid IR from a
+    // pass is still rejected with upstream's message (though with the
+    // diagnostics of the final module rather than those of the first pass
+    // that broke it).
+    pm.enableVerifier(VerifyAllPasses());
+
     // MLIR's per-pass time report, printed to stdout after the pipeline runs
     // (only with KG_BACKEND_TIMING=1). A pass's time includes the pass
     // manager's verification of its result.
@@ -2953,6 +2961,17 @@ std::string MlirModule::Generate()
     }
 
     pipelineTimer.Stop();
+
+    if (!VerifyAllPasses())
+    {
+        OutputStageTimer finalVerifyTimer("Output: verify (after lowering)");
+
+        if (mlir::failed(mlir::verify(_mlirModule, true)))
+        {
+            DumpMlirOperation(_mlirModule);
+            throw std::runtime_error("CIRCT pass execution failed");
+        }
+    }
 
     if (timingManager)
     {
