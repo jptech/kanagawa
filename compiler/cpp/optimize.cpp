@@ -657,15 +657,26 @@ class RegisterMarks
     std::set<size_t> _overflow;
 };
 
+// What a DeadOperationSolver needs only while it visits a block. Its size is
+// that of the whole program's register table, so solvers that live at the same
+// time (RemoveUnusedGlobals has one per function) share one.
+struct DeadOperationScratch
+{
+    // The registers live at the point reached in the block being visited
+    RegisterMarks _marks;
+    std::vector<uint32_t> _liveRegisters;
+};
+
 class DeadOperationSolver
 {
   public:
     DeadOperationSolver(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
                         const OperationEnumerationMode mode,
                         const std::function<bool(const Operation&)>& isLiveOperationCb,
-                        const std::function<void(const Operation&)>& notifyLiveOpCb)
+                        const std::function<void(const Operation&)>& notifyLiveOpCb, DeadOperationScratch& scratch)
         : _program(program), _controlFlowGraph(controlFlowGraph), _function(function), _mode(mode),
-          _isLiveOperationCb(isLiveOperationCb), _notifyLiveOpCb(notifyLiveOpCb)
+          _isLiveOperationCb(isLiveOperationCb), _notifyLiveOpCb(notifyLiveOpCb), _marks(scratch._marks),
+          _liveRegisters(scratch._liveRegisters)
     {
         ComputeVisitOrder();
     }
@@ -1105,9 +1116,9 @@ class DeadOperationSolver
     // Min-heap of the ranks of queued blocks
     std::vector<size_t> _heap;
 
-    // The registers live at the point reached in the block being visited
-    RegisterMarks _marks;
-    std::vector<uint32_t> _liveRegisters;
+    // See DeadOperationScratch: nothing is kept here between two blocks
+    RegisterMarks& _marks;
+    std::vector<uint32_t>& _liveRegisters;
 
     // This is global, once an operation is marked live, it stays that way
     std::unordered_set<const Operation*> _liveOperations;
@@ -1127,7 +1138,9 @@ bool RemoveDeadOperationsImpl(Program& program, ControlFlowGraph& controlFlowGra
                               const std::function<bool(const Operation&)>& isLiveOperationCb,
                               const std::function<void(const Operation&)>& notifyLiveOpCb, const bool allowIRChanges)
 {
-    DeadOperationSolver solver(program, controlFlowGraph, function, mode, isLiveOperationCb, notifyLiveOpCb);
+    DeadOperationScratch scratch;
+
+    DeadOperationSolver solver(program, controlFlowGraph, function, mode, isLiveOperationCb, notifyLiveOpCb, scratch);
 
     solver.QueueAll();
     solver.Solve();
@@ -1251,16 +1264,19 @@ bool RemoveUnusedGlobals(Program& program)
     struct FunctionState
     {
         FunctionState(Program& program, Function& function, const std::function<bool(const Operation&)>& isLive,
-                      const std::function<void(const Operation&)>& notify)
+                      const std::function<void(const Operation&)>& notify, DeadOperationScratch& scratch)
             : _controlFlowGraph(function, program, OperationEnumerationMode::Unscheduled,
                                 ControlFlowGraphPhase::PrePipeline),
-              _solver(program, _controlFlowGraph, function, OperationEnumerationMode::Unscheduled, isLive, notify)
+              _solver(program, _controlFlowGraph, function, OperationEnumerationMode::Unscheduled, isLive, notify,
+                      scratch)
         {
         }
 
         ControlFlowGraph _controlFlowGraph;
         DeadOperationSolver _solver;
     };
+
+    DeadOperationScratch scratch;
 
     std::vector<std::unique_ptr<FunctionState>> functionStates;
 
@@ -1271,7 +1287,8 @@ bool RemoveUnusedGlobals(Program& program)
     {
         const size_t functionIndex = functionStates.size();
 
-        functionStates.push_back(std::make_unique<FunctionState>(program, function, isLiveOperation, notifyLiveOp));
+        functionStates.push_back(
+            std::make_unique<FunctionState>(program, function, isLiveOperation, notifyLiveOp, scratch));
 
         for (BasicBlock& basicBlock : function._basicBlocks)
         {
