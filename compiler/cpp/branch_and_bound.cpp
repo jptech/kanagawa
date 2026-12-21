@@ -136,7 +136,8 @@ const CompressedIntegerVector::CodeBookEntry& CompressedIntegerVector::GetCodeBo
 bool IntegerBranchAndBoundImpl(const std::vector<size_t>& parameterRanges, const BoundObjectiveFunction& boundCallback,
                                const std::set<size_t>& parametersToOptimize,
                                const boost::optional<size_t> maxWorkListSize,
-                               const std::map<size_t, size_t>& fixedParameterValues)
+                               const std::map<size_t, size_t>& fixedParameterValues,
+                               const SearchObserver* const observer = nullptr)
 {
     const size_t parameterCount = parameterRanges.size();
 
@@ -246,6 +247,14 @@ bool IntegerBranchAndBoundImpl(const std::vector<size_t>& parameterRanges, const
         // as it wil be impossible to reduce the work list size by removing vertices
         if (maxWorkListSize && (workList.size() > *maxWorkListSize) && (parametersToOptimize.size() > 1))
         {
+            if (observer)
+            {
+                const ObjectiveFunctionBounds noBounds = {std::numeric_limits<size_t>::max(),
+                                                          std::numeric_limits<size_t>::max()};
+
+                observer->_iteration(workList.size(), noBounds);
+            }
+
             // Optimization could not find optimal value the specified work list size
             return false;
         }
@@ -258,6 +267,13 @@ bool IntegerBranchAndBoundImpl(const std::vector<size_t>& parameterRanges, const
         {
             lowestLowerBound = std::min(lowestLowerBound, wle._bounds._lowerBound);
             lowestUpperBound = std::min(lowestUpperBound, wle._bounds._upperBound);
+        }
+
+        if (observer)
+        {
+            const ObjectiveFunctionBounds lowestBounds = {lowestLowerBound, lowestUpperBound};
+
+            observer->_iteration(workList.size(), lowestBounds);
         }
 
         // If the lowest possible objective function value
@@ -729,12 +745,12 @@ void IntegerBranchAndBoundSparseObserved(const std::vector<size_t>& parameterRan
 
     const auto solve = [&](const std::set<size_t>& parametersToOptimize)
     {
-        const bool optimizeResult = IntegerBranchAndBoundImpl(parameterRanges, boundCallbackWrapper,
-                                                              parametersToOptimize, maxWorkListSize, optimalValues);
+        const bool optimizeResult = IntegerBranchAndBoundImpl(
+            parameterRanges, boundCallbackWrapper, parametersToOptimize, maxWorkListSize, optimalValues, observer);
 
         if (observer)
         {
-            (*observer)(parametersToOptimize, optimizeResult);
+            observer->_search(parametersToOptimize, optimizeResult);
         }
 
         return optimizeResult;
@@ -1111,7 +1127,7 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                    const std::vector<GroupState>& fixedGroups, std::vector<GroupState>& vectorGroups,
                    const ObjectiveFunctionBounds& rootBounds, const size_t maxWorkListSize,
                    GroupedSearchStorage<Value>& storage, std::vector<size_t>& bestValues,
-                   const VerifyBounds* const verify)
+                   const VerifyBounds* const verify, const SearchObserver* const observer)
 {
     const size_t maxValue = std::numeric_limits<size_t>::max();
 
@@ -1230,10 +1246,24 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         {
             KG_BNB_COUNT(SearchesOverWorkListSize, 1);
 
+            if (observer)
+            {
+                const ObjectiveFunctionBounds noBounds = {maxValue, maxValue};
+
+                observer->_iteration(workListSize, noBounds);
+            }
+
             return false;
         }
 
         KG_BNB_COUNT(Iterations, 1);
+
+        if (observer)
+        {
+            const ObjectiveFunctionBounds lowestBounds = {lowestLowerBound, lowestUpperBound};
+
+            observer->_iteration(workListSize, lowestBounds);
+        }
 
         // A vector is filtered if its lower bound is greater than lowestUpperBound
         // or not less than the best objective function value found before this iteration
@@ -1409,6 +1439,14 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         if ((workListSize > maxWorkListSize) && (positionCount > 1))
         {
             KG_BNB_COUNT(SearchesOverWorkListSize, 1);
+
+            if (observer)
+            {
+                // The iteration in which the callback search finds out
+                const ObjectiveFunctionBounds noBounds = {maxValue, maxValue};
+
+                observer->_iteration(workListSize, noBounds);
+            }
 
             return false;
         }
@@ -1912,17 +1950,17 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
         if (maxRange <= 0x100)
         {
             optimizeResult = GroupedSearch<uint8_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                    maxWorkListSize, storage8, bestValues, verifyPtr);
+                                                    maxWorkListSize, storage8, bestValues, verifyPtr, observer);
         }
         else if (maxRange <= 0x10000)
         {
             optimizeResult = GroupedSearch<uint16_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                     maxWorkListSize, storage16, bestValues, verifyPtr);
+                                                     maxWorkListSize, storage16, bestValues, verifyPtr, observer);
         }
         else
         {
             optimizeResult = GroupedSearch<uint32_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                     maxWorkListSize, storage32, bestValues, verifyPtr);
+                                                     maxWorkListSize, storage32, bestValues, verifyPtr, observer);
         }
 
         if (optimizeResult)
@@ -1967,7 +2005,7 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
 
         if (observer)
         {
-            (*observer)(parametersToOptimize, optimizeResult);
+            observer->_search(parametersToOptimize, optimizeResult);
         }
 
         return optimizeResult;

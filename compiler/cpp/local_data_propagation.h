@@ -27,3 +27,10 @@ void LocalDataPropagation(Program& program, BasicBlock& basicBlock, RegisterSetM
                           const std::unordered_set<const BasicBlock*>& returnSites);
 
 FifoPropagations OptimizePropagations(const Propagations& propagations, const RegToWidth& regToWidth);
+
+extern "C"
+{
+    // Solves random problems with upstream's search and with the grouped search (scripts/backend-bnb-selftest.py)
+    // Returns the number of problems for which they disagree
+    size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count);
+};

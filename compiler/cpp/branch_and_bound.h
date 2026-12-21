@@ -243,9 +243,16 @@ struct GroupedObjective
     bool IsSearchable() const;
 };
 
-// Called after each sub-search with the parameters that were optimized jointly
-// and true if the search completed within the work list size
-using SearchObserver = std::function<void(const std::set<size_t>&, const bool)>;
+// What a check compares between the callback search and the grouped search
+struct SearchObserver
+{
+    // Called in each iteration of a search for jointly optimized parameters with the size of the work list
+    // and its lowest bounds (the maximum value for both if that size ends the search)
+    std::function<void(const size_t, const ObjectiveFunctionBounds&)> _iteration;
+
+    // Called after each such search with the parameters, and true if it completed within the work list size
+    std::function<void(const std::set<size_t>&, const bool)> _search;
+};
 
 // IntegerBranchAndBoundSparse for a GroupedObjective: the same decomposition and the same search,
 // reaching the same parameter values, without calling back per vector.
@@ -258,7 +265,7 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
                                         const BoundObjectiveFunction* const verifyCallback = nullptr,
                                         const SearchObserver* const observer = nullptr);
 
-// IntegerBranchAndBoundSparse, reporting each sub-search
+// IntegerBranchAndBoundSparse, reporting each search for jointly optimized parameters and each of its iterations
 void IntegerBranchAndBoundSparseObserved(const std::vector<size_t>& parameterRanges,
                                          const ParameterInteractionGraph& interactions, const size_t maxWorklistSize,
                                          const BoundObjectiveFunction& boundCallback,
