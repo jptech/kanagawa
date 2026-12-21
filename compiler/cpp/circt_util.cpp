@@ -123,7 +123,94 @@ mlir::Location CallStackToCirctLocation(const Program &program, const size_t cal
     return result;
 }
 
+namespace
+{
+// FileAndLineNumberToCirctLocation is a pure function of its argument while
+// one program is being written out: the call-stack table, --max-stack-depth
+// and the source file names do not change, and MLIR uniques every location
+// it builds. A repeated call returns the identical attribute and creates
+// none (every attribute the computation would ask for exists since the
+// first call), so remembering the result changes nothing but the time.
+// Only used inside a LocationMemoScope (CompileVerilog).
+struct LocationMemoKey
+{
+    size_t _fileIndex;
+    size_t _lineNumber;
+    size_t _columnNumber;
+    size_t _callStackIndex; // meaningful only when _hasCallStack
+    bool _hasCallStack;
+
+    bool operator==(const LocationMemoKey &rhs) const
+    {
+        return _fileIndex == rhs._fileIndex && _lineNumber == rhs._lineNumber &&
+               _columnNumber == rhs._columnNumber && _hasCallStack == rhs._hasCallStack &&
+               _callStackIndex == rhs._callStackIndex;
+    }
+};
+
+struct LocationMemoKeyHash
+{
+    size_t operator()(const LocationMemoKey &key) const
+    {
+        return llvm::hash_combine(key._fileIndex, key._lineNumber, key._columnNumber, key._callStackIndex,
+                                  key._hasCallStack);
+    }
+};
+
+struct LocationMemo
+{
+    const Program *_program;
+    mlir::MLIRContext *_context;
+    // Looked up, never iterated: its order reaches nothing.
+    std::unordered_map<LocationMemoKey, mlir::Location, LocationMemoKeyHash> _locations;
+};
+
+LocationMemo *g_locationMemo = nullptr;
+} // namespace
+
+LocationMemoScope::LocationMemoScope(const Program &program)
+{
+    assert(!g_locationMemo);
+
+    g_locationMemo = new LocationMemo{&program, g_compiler->GetMlirContext(), {}};
+}
+
+LocationMemoScope::~LocationMemoScope()
+{
+    delete g_locationMemo;
+
+    g_locationMemo = nullptr;
+}
+
+static mlir::Location FileAndLineNumberToCirctLocationUncached(const Program &program, const FileAndLineNumber &faln);
+
 mlir::Location FileAndLineNumberToCirctLocation(const Program &program, const FileAndLineNumber &faln)
+{
+    if (g_locationMemo && g_locationMemo->_program == &program &&
+        g_locationMemo->_context == g_compiler->GetMlirContext())
+    {
+        const LocationMemoKey key = {faln._fileIndex, faln._lineNumber, faln._columnNumber,
+                                     faln._callStackIndex ? *faln._callStackIndex : 0,
+                                     static_cast<bool>(faln._callStackIndex)};
+
+        const auto it = g_locationMemo->_locations.find(key);
+
+        if (it != g_locationMemo->_locations.end())
+        {
+            return it->second;
+        }
+
+        const mlir::Location result = FileAndLineNumberToCirctLocationUncached(program, faln);
+
+        g_locationMemo->_locations.emplace(key, result);
+
+        return result;
+    }
+
+    return FileAndLineNumberToCirctLocationUncached(program, faln);
+}
+
+static mlir::Location FileAndLineNumberToCirctLocationUncached(const Program &program, const FileAndLineNumber &faln)
 {
     mlir::Location result = mlir::FileLineColLoc::get(g_compiler->GetMlirContext(),
                                                       g_compiler->GetSourceFileNameWithoutLeadingPath(faln._fileIndex),

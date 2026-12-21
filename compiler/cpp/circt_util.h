@@ -55,6 +55,18 @@ mlir::Location LocationToCirctLocation(const Location& locationIn);
 mlir::Location CallStackToCirctLocation(const Program& program, const size_t callStackIndex,
                                         const mlir::Location leafLocation);
 mlir::Location FileAndLineNumberToCirctLocation(const Program& program, const FileAndLineNumber& faln);
+
+// While one exists, FileAndLineNumberToCirctLocation remembers its results
+// for `program` (circt_util.cpp). One at a time.
+class LocationMemoScope
+{
+  public:
+    explicit LocationMemoScope(const Program& program);
+    ~LocationMemoScope();
+
+    LocationMemoScope(const LocationMemoScope&) = delete;
+    LocationMemoScope& operator=(const LocationMemoScope&) = delete;
+};
 mlir::Location OperationToCirctLocation(const Operation& op, const Program& program);
 mlir::Location GetUnknownLocation();
 mlir::Location RegDescToLocation(const RegisterDescription& regDesc);

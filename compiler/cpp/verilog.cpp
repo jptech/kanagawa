@@ -12152,6 +12152,8 @@ void CompileVerilog(const char *const svFileName, const char *const svPackageFil
                     const char *const hwConfigMkFileName, const char *const memFileBase,
                     const char *const rtlMapFileName, const char *const circtAsmFileName, const Program &program)
 {
+    LocationMemoScope locationMemo(program);
+
     std::optional<VerilogCompiler> compiler;
 
     compiler.emplace(svFileName, svPackageFileName, cppFileName, headerFileName, memFileBase, rtlMapFileName,
