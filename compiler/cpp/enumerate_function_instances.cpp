@@ -853,31 +853,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
     // Maps a function instance to the set of function instances
     // topologically before it in the call graph
     // This is used to detect recursion
-    //
-    // kgrust: upstream kept a std::set per entry and copied it twice per call (into the instance being processed,
-    // then into each callee's entry). A set here is the members of an immutable chain: the instance being processed
-    // shares its parents' chain and adds one link. Membership is the set's own (equivalence under operator<), and
-    // every entry is assigned and read at the same moments as before, so recursion is found exactly where it was.
-    struct ParentChain
-    {
-        RecursionDetectionFunctionInstance _instance;
-        std::shared_ptr<const ParentChain> _parents;
-
-        static bool Contains(const ParentChain* chain, const RecursionDetectionFunctionInstance& inst)
-        {
-            for (; chain; chain = chain->_parents.get())
-            {
-                if (!(chain->_instance < inst) && !(inst < chain->_instance))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-    };
-
-    std::map<RecursionDetectionFunctionInstance, std::shared_ptr<const ParentChain>> callGraphParentInstances;
+    std::map<RecursionDetectionFunctionInstance, std::set<RecursionDetectionFunctionInstance>> callGraphParentInstances;
 
     // Traverse the call graph, starting with exported functions and continuing on to functions they call
     for (const auto& p : perFunctionSymbolTable)
@@ -918,7 +894,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
 
                 workList.insert(fi);
                 SafeInsert(callGraphParentInstances, RecursionDetectionFunctionInstance(fi),
-                           std::shared_ptr<const ParentChain>());
+                           std::set<RecursionDetectionFunctionInstance>());
             }
         }
 
@@ -948,8 +924,8 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
         _currentInstance = std::optional<FunctionInstance>(functionInstance);
         ExitScope clearCurrentInstance([this]() { _currentInstance.reset(); });
 
-        const std::shared_ptr<const ParentChain> parentInstances = std::make_shared<const ParentChain>(
-            ParentChain{RecursionDetectionFunctionInstance(functionInstance), callGraphParentInstances[functionInstance]});
+        std::set<RecursionDetectionFunctionInstance> parentInstances = callGraphParentInstances[functionInstance];
+        parentInstances.insert(functionInstance);
 
         _allInstanceMap[functionInstance._functionNode].push_back(functionInstance);
 
@@ -1027,7 +1003,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
                 // No processing needed for inline intrinsics
                 if (calledInstance._functionNode)
                 {
-                    if (ParentChain::Contains(parentInstances.get(), RecursionDetectionFunctionInstance(calledInstance)))
+                    if (parentInstances.end() != parentInstances.find(calledInstance))
                     {
                         std::cout << "Error " << static_cast<uint32_t>(CompileError::RecursionNotSupported)
                                   << " recursion detected in function: "
