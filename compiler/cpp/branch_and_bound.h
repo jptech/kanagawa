@@ -190,6 +190,80 @@ void IntegerBranchAndBoundSparse(const std::vector<size_t>& parameterRanges,
                                  const ParameterInteractionGraph& interactions, const size_t maxWorklistSize,
                                  const BoundObjectiveFunction& boundCallback);
 
+// An objective function given as tables rather than as a callback, for objective functions of this shape:
+//
+// * a defined parameter contributes a cost that depends only on its own value,
+// * an undefined parameter contributes fixed bounds,
+// * a value may place its parameter in a group; a group with at least one member contributes
+//   AlignNonPow2(sum of the members' weights, _weightAlignment) * _groupScales[group] + _groupFixedCost
+//
+// with every sum taken modulo 2^64, exactly as a callback written with size_t would compute it.
+// The search can then bound a vector from the vector it refines in constant time,
+// where the callback visits every parameter (docs/backend-notes/branch-and-bound.md).
+struct GroupedObjective
+{
+    static constexpr uint32_t c_noGroup = 0xffffffffu;
+
+    struct Parameter
+    {
+        // The parameter can take values in [0, _range)
+        size_t _range;
+
+        // Index of value 0 of this parameter in _valueCosts and _valueGroups
+        size_t _firstValue;
+
+        // Added to the weight of the group that the value of the parameter selects (if any)
+        size_t _weight;
+
+        // Contribution to the bounds while the parameter is undefined
+        ObjectiveFunctionBounds _undefinedBounds;
+    };
+
+    std::vector<Parameter> _parameters;
+
+    // Per (parameter, value): contribution to both bounds when the parameter has the value
+    std::vector<size_t> _valueCosts;
+
+    // Per (parameter, value): the group the value places the parameter in, or c_noGroup
+    std::vector<uint32_t> _valueGroups;
+
+    // Per group
+    std::vector<size_t> _groupScales;
+
+    size_t _weightAlignment;
+
+    size_t _groupFixedCost;
+
+    size_t GroupCost(const size_t group, const size_t weight) const;
+
+    // What the tables mean: the bounds for a (partially defined) parameter vector
+    ObjectiveFunctionBounds Evaluate(const IntegerParameterVector& parameters) const;
+
+    // True if IntegerBranchAndBoundSparseGrouped can search this objective function
+    bool IsSearchable() const;
+};
+
+// Called after each sub-search with the parameters that were optimized jointly
+// and true if the search completed within the work list size
+using SearchObserver = std::function<void(const std::set<size_t>&, const bool)>;
+
+// IntegerBranchAndBoundSparse for a GroupedObjective: the same decomposition and the same search,
+// reaching the same parameter values, without calling back per vector.
+// Returns false, having done nothing, if the objective is not searchable (use IntegerBranchAndBoundSparse).
+// On success optimalValues[i] is what the final call of the callback would see for parameter i.
+// verifyCallback (optional, slow) is checked against the tables for every vector bounded.
+bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
+                                        const ParameterInteractionGraph& interactions, const size_t maxWorklistSize,
+                                        std::vector<size_t>& optimalValues,
+                                        const BoundObjectiveFunction* const verifyCallback = nullptr,
+                                        const SearchObserver* const observer = nullptr);
+
+// IntegerBranchAndBoundSparse, reporting each sub-search
+void IntegerBranchAndBoundSparseObserved(const std::vector<size_t>& parameterRanges,
+                                         const ParameterInteractionGraph& interactions, const size_t maxWorklistSize,
+                                         const BoundObjectiveFunction& boundCallback,
+                                         const SearchObserver* const observer);
+
 // boost::vecS means that edges and vertices are stored in random-access vectors
 // it also implies that vertex descriptors have type: size_t
 // The "color" property indicates that each vertex has a size_t property associated with it called "vertex id"

@@ -123,6 +123,48 @@ Propagations GetDataPropagations(const Program& program, BasicBlock& basicBlock,
     return propagations;
 }
 
+// KG_BACKEND_BNB selects how OptimizePropagations searches (docs/backend-notes/branch-and-bound.md):
+//   (unset)    the grouped search (same decisions as the callback search, far less work)
+//   reference  upstream's callback search
+//   check      both, and an exception if they decompose the problem differently or select different values
+//   verify     check, and every bound of the grouped search is compared with the callback
+enum class PropagationSearchMode
+{
+    Grouped,
+    Reference,
+    Check,
+    Verify
+};
+
+static PropagationSearchMode GetPropagationSearchMode()
+{
+    static const PropagationSearchMode mode = []()
+    {
+        const char* const value = getenv("KG_BACKEND_BNB");
+
+        const std::string str = value ? value : "";
+
+        if (str == "reference")
+        {
+            return PropagationSearchMode::Reference;
+        }
+        else if (str == "check")
+        {
+            return PropagationSearchMode::Check;
+        }
+        else if (str == "verify")
+        {
+            return PropagationSearchMode::Verify;
+        }
+        else
+        {
+            return PropagationSearchMode::Grouped;
+        }
+    }();
+
+    return mode;
+}
+
 size_t PropagationRangeDepth(const PropagationRange& range)
 {
     assert(range.second >= range.first);
@@ -417,7 +459,165 @@ FifoPropagations OptimizePropagations(const Propagations& inputPropagations, con
 
     const size_t maxWorkListSize = GetCodeGenConfig().MaximumWorkListSize();
 
-    IntegerBranchAndBoundSparse(parameterRanges, interactions, maxWorkListSize, boundCallback);
+    const PropagationSearchMode searchMode = GetPropagationSearchMode();
+
+    // The grouped search needs at least 1 parameter, and alignments that AlignNonPow2 can divide by
+    const bool tryGroupedSearch = (searchMode != PropagationSearchMode::Reference) &&
+                                  !flatInputPropagations.empty() && (config._fifoWidthAlignment != 0) &&
+                                  (config._fifoDepthAlignment != 0);
+
+    bool searched = false;
+
+    if (tryGroupedSearch)
+    {
+        // boundCallback, as tables
+        GroupedObjective objective = {};
+
+        objective._weightAlignment = config._fifoWidthAlignment;
+        objective._groupFixedCost = config._fifoFixedCost;
+
+        // Each FIFO that a propagation could be placed in is a group
+        std::map<AnchorAndDepth, uint32_t> groupIndices;
+
+        for (size_t i = 0; i < flatInputPropagations.size(); i++)
+        {
+            const RangeAndRegisters& rar = flatInputPropagations[i];
+
+            const PropagationRange& inputRange = rar.first;
+
+            const size_t inputRangeWidth = getRangeWidth(rar);
+
+            const PropagationDescVector& pdv = propagationDescs[i];
+
+            GroupedObjective::Parameter parameter = {};
+
+            parameter._range = pdv.size();
+            parameter._firstValue = objective._valueCosts.size();
+            parameter._weight = inputRangeWidth;
+            parameter._undefinedBounds = precomputedBounds[i];
+
+            objective._parameters.push_back(parameter);
+
+            for (const PropagationDesc& pd : pdv)
+            {
+                if (pd._inFifo)
+                {
+                    const auto insertResult = groupIndices.insert(
+                        std::pair<AnchorAndDepth, uint32_t>(pd._anchorAndDepth, static_cast<uint32_t>(objective._groupScales.size())));
+
+                    if (insertResult.second)
+                    {
+                        // getFifoCost(depth, width) is AlignNonPow2(width, ...) times this, plus the fixed cost
+                        objective._groupScales.push_back(
+                            AlignNonPow2(pd._anchorAndDepth.second, config._fifoDepthAlignment));
+                    }
+
+                    objective._valueCosts.push_back(
+                        getTrailingRegisterCost(inputRange, pd._anchorAndDepth.second, inputRangeWidth));
+                    objective._valueGroups.push_back(insertResult.first->second);
+                }
+                else
+                {
+                    objective._valueCosts.push_back(
+                        getRegisterCost(PropagationRangeDepth(inputRange), inputRangeWidth));
+                    objective._valueGroups.push_back(GroupedObjective::c_noGroup);
+                }
+            }
+        }
+
+        using SearchTrace = std::vector<std::pair<std::set<size_t>, bool>>;
+
+        const bool check =
+            (searchMode == PropagationSearchMode::Check) || (searchMode == PropagationSearchMode::Verify);
+
+        SearchTrace groupedTrace;
+
+        const SearchObserver groupedObserver = [&](const std::set<size_t>& parametersToOptimize, const bool result)
+        { groupedTrace.push_back(std::pair<std::set<size_t>, bool>(parametersToOptimize, result)); };
+
+        const BoundObjectiveFunction verifyCallback =
+            [&](const IntegerParameterVector& paramVec, const bool isOptimalPoint) -> ObjectiveFunctionBounds
+        {
+            const ObjectiveFunctionBounds result = boundCallback(paramVec, isOptimalPoint);
+
+            const ObjectiveFunctionBounds tableResult = objective.Evaluate(paramVec);
+
+            if ((result._lowerBound != tableResult._lowerBound) || (result._upperBound != tableResult._upperBound))
+            {
+                throw std::runtime_error("KG_BACKEND_BNB: the tables do not describe the callback");
+            }
+
+            return result;
+        };
+
+        std::vector<size_t> optimalValues;
+
+        searched = IntegerBranchAndBoundSparseGrouped(
+            objective, interactions, maxWorkListSize, optimalValues,
+            (searchMode == PropagationSearchMode::Verify) ? &verifyCallback : nullptr,
+            check ? &groupedObserver : nullptr);
+
+        if (searched && check)
+        {
+            // Run the callback search too, without the side effect of its final call
+            SearchTrace referenceTrace;
+
+            const SearchObserver referenceObserver =
+                [&](const std::set<size_t>& parametersToOptimize, const bool result)
+            { referenceTrace.push_back(std::pair<std::set<size_t>, bool>(parametersToOptimize, result)); };
+
+            std::vector<size_t> referenceValues;
+
+            const BoundObjectiveFunction referenceCallback =
+                [&](const IntegerParameterVector& paramVec, const bool isOptimalPoint) -> ObjectiveFunctionBounds
+            {
+                if (isOptimalPoint)
+                {
+                    assert(referenceValues.empty());
+
+                    for (size_t i = 0; i < paramVec.GetParameterCount(); i++)
+                    {
+                        referenceValues.push_back(paramVec.GetParameter(i));
+                    }
+                }
+
+                return boundCallback(paramVec, false);
+            };
+
+            IntegerBranchAndBoundSparseObserved(parameterRanges, interactions, maxWorkListSize, referenceCallback,
+                                                &referenceObserver);
+
+            if (referenceTrace != groupedTrace)
+            {
+                throw std::runtime_error("KG_BACKEND_BNB: the grouped search decomposed the problem differently");
+            }
+
+            if (referenceValues != optimalValues)
+            {
+                throw std::runtime_error("KG_BACKEND_BNB: the grouped search selected different values");
+            }
+        }
+
+        if (searched)
+        {
+            // Notify boundCallback of final solution
+            const CompressedIntegerVector::CodeBook codeBook = CompressedIntegerVector::CreateCodeBook(parameterRanges);
+
+            IntegerParameterVector finalVector(codeBook);
+
+            for (size_t i = 0; i < parameterRanges.size(); i++)
+            {
+                finalVector.SetParameter(i, optimalValues[i]);
+            }
+
+            boundCallback(finalVector, true);
+        }
+    }
+
+    if (!searched)
+    {
+        IntegerBranchAndBoundSparse(parameterRanges, interactions, maxWorkListSize, boundCallback);
+    }
 
     return finalResult;
 }
