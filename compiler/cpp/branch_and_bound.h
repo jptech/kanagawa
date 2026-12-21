@@ -264,6 +264,75 @@ void IntegerBranchAndBoundSparseObserved(const std::vector<size_t>& parameterRan
                                          const BoundObjectiveFunction& boundCallback,
                                          const SearchObserver* const observer);
 
+// Counters and timers of OptimizePropagations and the grouped search, printed to stderr when the process exits.
+// Compiled in with -DKG_BNB_STATS (scripts/build-backend-fork.sh --cxx-flags -DKG_BNB_STATS), otherwise no code.
+#ifdef KG_BNB_STATS
+struct GroupedSearchStats
+{
+    enum Counter
+    {
+        OptimizePropagationsCalls,
+        Propagations,
+        Searches,
+        SearchesOverWorkListSize,
+        Iterations,
+        BlocksVisited,
+        BlocksChanged,
+        VectorsVisited,
+        VectorsRefined,
+        VectorsBounded,
+        VectorsStored,
+        LeavesBounded,
+        Compactions,
+        CounterCount
+    };
+
+    enum Timer
+    {
+        LocalDataPropagationTotal,
+        GetDataPropagationsTotal,
+        OptimizePropagationsTotal,
+        Tables,
+        Search,
+        Prepare,
+        Filter,
+        Compact,
+        Bound,
+        Store,
+        TimerCount
+    };
+
+    ~GroupedSearchStats();
+
+    size_t _counters[CounterCount] = {};
+    double _seconds[TimerCount] = {};
+};
+
+extern GroupedSearchStats g_groupedSearchStats;
+
+struct GroupedSearchTimer
+{
+    GroupedSearchTimer(const GroupedSearchStats::Timer timer) : _timer(timer), _begin(std::chrono::steady_clock::now())
+    {
+    }
+
+    ~GroupedSearchTimer()
+    {
+        g_groupedSearchStats._seconds[_timer] +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - _begin).count();
+    }
+
+    GroupedSearchStats::Timer _timer;
+    std::chrono::steady_clock::time_point _begin;
+};
+
+#define KG_BNB_COUNT(counter, amount) (g_groupedSearchStats._counters[GroupedSearchStats::counter] += (amount))
+#define KG_BNB_TIME(timer) const GroupedSearchTimer groupedSearchTimer##timer(GroupedSearchStats::timer)
+#else
+#define KG_BNB_COUNT(counter, amount)
+#define KG_BNB_TIME(timer)
+#endif
+
 // boost::vecS means that edges and vertices are stored in random-access vectors
 // it also implies that vertex descriptors have type: size_t
 // The "color" property indicates that each vertex has a size_t property associated with it called "vertex id"

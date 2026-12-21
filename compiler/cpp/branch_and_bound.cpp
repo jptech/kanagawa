@@ -766,6 +766,35 @@ void IntegerBranchAndBoundSparse(const std::vector<size_t>& parameterRanges,
     IntegerBranchAndBoundSparseObserved(parameterRanges, interactions, maxWorkListSize, boundCallback, nullptr);
 }
 
+#ifdef KG_BNB_STATS
+GroupedSearchStats::~GroupedSearchStats()
+{
+    static const char* const counterNames[CounterCount] = {
+        "optimize-propagations", "propagations",   "searches",        "searches-over-work-list-size",
+        "iterations",            "blocks-visited", "blocks-changed",  "vectors-visited",
+        "vectors-refined",       "vectors-bounded", "vectors-stored", "leaves-bounded",
+        "compactions"};
+
+    static const char* const timerNames[TimerCount] = {"local-data-propagation", "get-data-propagations",
+                                                       "optimize-propagations",  "tables",
+                                                       "search",                 "prepare",
+                                                       "filter",                 "compact",
+                                                       "bound",                  "store"};
+
+    for (size_t i = 0; i < CounterCount; i++)
+    {
+        fprintf(stderr, "KG_BNB_STATS %s %zu\n", counterNames[i], _counters[i]);
+    }
+
+    for (size_t i = 0; i < TimerCount; i++)
+    {
+        fprintf(stderr, "KG_BNB_STATS seconds-%s %.6f\n", timerNames[i], _seconds[i]);
+    }
+}
+
+GroupedSearchStats g_groupedSearchStats;
+#endif
+
 size_t GroupedObjective::GroupCost(const size_t group, const size_t weight) const
 {
     return (AlignNonPow2(weight, _weightAlignment) * _groupScales[group]) + _groupFixedCost;
@@ -992,21 +1021,27 @@ template <typename T> class GrowBuffer
     size_t _capacity;
 };
 
+// The members of a group
+struct GroupState
+{
+    size_t _weight;
+    size_t _count;
+};
+
 // A parameter being searched, in the order in which the search defines parameters
 struct SearchPosition
 {
     size_t _range;
     size_t _weight;
     ObjectiveFunctionBounds _undefinedBounds;
+
+    // Per value: GroupedObjective::_valueCosts and GroupedObjective::_valueGroups
     const size_t* _costs;
     const uint32_t* _groups;
-};
 
-// The members of a group among the defined parameters of a vector
-struct GroupState
-{
-    size_t _weight;
-    size_t _count;
+    // Per value: how much greater the bounds of a vector are with this value than without the parameter,
+    // if no other position of the vector has a value in the same group
+    const size_t* _contributions;
 };
 
 // A vector on the work list that is about to be refined
@@ -1024,37 +1059,59 @@ struct RefineItem
 // Called with the values of the defined positions of a vector and the bounds computed for it
 using VerifyBounds = std::function<void(const size_t*, const size_t, const ObjectiveFunctionBounds&)>;
 
+// Number of consecutive stored vectors that share a summary
+const size_t c_searchBlockSize = 16;
+
 // Memory of a search, kept from one search to the next
 template <typename Value> struct GroupedSearchStorage
 {
-    // The work list.
-    // Element i is a vector with the first _depths[i] positions defined, their values are consecutive in _values.
-    // The lower bound of a vector that has left the work list is std::numeric_limits<size_t>::max()
+    // The stored vectors: those on the work list that are not leaves and were not filtered right after creation.
+    // Vector i has the first _depths[i] positions defined, their values are consecutive in _values.
+    // Both bounds of a vector that has left the work list are std::numeric_limits<size_t>::max()
     GrowBuffer<ObjectiveFunctionBounds> _bounds;
     GrowBuffer<uint32_t> _depths;
     GrowBuffer<Value> _values;
 
+    // Per block of c_searchBlockSize stored vectors, over those that are on the work list:
+    // the lowest bounds, the highest lower bound, and the index of the first value of the block
+    GrowBuffer<size_t> _blockLowestLowerBound;
+    GrowBuffer<size_t> _blockLowestUpperBound;
+    GrowBuffer<size_t> _blockHighestLowerBound;
+    GrowBuffer<size_t> _blockValueOffset;
+
+    // The vectors being refined, and the bounds of the vectors that refining them creates
     std::vector<RefineItem> _refine;
     GrowBuffer<Value> _refineValues;
+    GrowBuffer<ObjectiveFunctionBounds> _childBounds;
 };
 
-// IntegerBranchAndBoundImpl for a GroupedObjective.
+// IntegerBranchAndBoundImpl for a GroupedObjective: the same work list, iteration by iteration, represented
+// differently.
 //
-// The callback search always defines the undefined parameter of smallest range (the lowest index among equals),
-// so every vector on the work list has a prefix of "positions" defined, and is stored as those values.
-// A vector with all positions defined ("leaf") stays on the work list of the callback search
-// for exactly one iteration, where it can only become the best vector, so leaves are not stored:
-// their number, their lowest bounds and the first leaf with the lowest lower bound are all that the next iteration
-// uses.
+// * The callback search always defines the undefined parameter of smallest range (the lowest index among equals),
+//   so every vector on the work list has a prefix of "positions" defined, and is stored as those values.
+// * A vector with all positions defined ("leaf") is on the work list of the callback search
+//   for exactly one iteration, where it can only become the best vector. Leaves are not stored:
+//   their number, their lowest bounds and the first leaf with the lowest lower bound are all that
+//   the next iteration uses.
+// * A vector is filtered in the iteration after its creation if its lower bound is greater than the lowest
+//   upper bound on the work list, or not less than the best objective function value. Both are known once all
+//   vectors of an iteration are bounded, so a vector that will be filtered is counted but not stored.
+// * The work list of the callback search is in order of creation, and so are the stored vectors;
+//   the order matters where the first of several equally good leaves becomes the best vector.
+// * The work list of the callback search can grow far beyond maxWorkListSize before the search finds out,
+//   one iteration later. Creating vectors has no other effect, so this search returns before creating them.
 //
-// groups holds the weights and member counts due to parameters that earlier searches have fixed, and is restored
-// before returning. rootBounds are the bounds of the vector with only those parameters defined.
+// fixedGroups are the members of each group among the parameters that earlier searches fixed,
+// rootBounds the bounds of the vector with only those parameters defined.
+// vectorGroups is scratch memory, one zero element per group, zero again on return.
 //
 // Returns false if maxWorkListSize is exceeded
 template <typename Value>
 bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPosition>& positions,
-                   std::vector<GroupState>& groups, const ObjectiveFunctionBounds& rootBounds,
-                   const size_t maxWorkListSize, GroupedSearchStorage<Value>& storage, std::vector<size_t>& bestValues,
+                   const std::vector<GroupState>& fixedGroups, std::vector<GroupState>& vectorGroups,
+                   const ObjectiveFunctionBounds& rootBounds, const size_t maxWorkListSize,
+                   GroupedSearchStorage<Value>& storage, std::vector<size_t>& bestValues,
                    const VerifyBounds* const verify)
 {
     const size_t maxValue = std::numeric_limits<size_t>::max();
@@ -1063,7 +1120,9 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
     assert(positionCount > 0);
 
-    // Number of vectors stored (on the work list or not)
+    KG_BNB_COUNT(Searches, 1);
+
+    // Number of stored vectors (on the work list or not)
     size_t entryCount = 0;
 
     // Number of values stored for them
@@ -1072,18 +1131,57 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
     // Number of stored vectors that are on the work list
     size_t liveCount = 0;
 
-    // Lowest bounds among them
-    size_t liveLowestLowerBound = maxValue;
-    size_t liveLowestUpperBound = maxValue;
+    // Recompute the summaries of all blocks from the one that starts with the stored vector firstEntry,
+    // whose first value has the index firstValueOffset
+    const auto summarize = [&](const size_t firstEntry, const size_t firstValueOffset)
+    {
+        assert(0 == (firstEntry % c_searchBlockSize));
 
-    // The leaves on the work list
-    size_t leafCount = 0;
-    size_t leafLowestLowerBound = maxValue;
-    size_t leafLowestUpperBound = maxValue;
+        const size_t blockCount = (entryCount + c_searchBlockSize - 1) / c_searchBlockSize;
+        const size_t firstBlock = firstEntry / c_searchBlockSize;
 
-    // The first leaf with the lowest lower bound: an element of storage._refine and the value of the last position
-    size_t leafBestRefineIndex = 0;
-    size_t leafBestValue = 0;
+        storage._blockLowestLowerBound.Reserve(blockCount, firstBlock);
+        storage._blockLowestUpperBound.Reserve(blockCount, firstBlock);
+        storage._blockHighestLowerBound.Reserve(blockCount, firstBlock);
+        storage._blockValueOffset.Reserve(blockCount, firstBlock);
+
+        const ObjectiveFunctionBounds* const allBounds = storage._bounds.Data();
+        const uint32_t* const allDepths = storage._depths.Data();
+
+        size_t valueOffset = firstValueOffset;
+
+        for (size_t block = firstBlock; block < blockCount; block++)
+        {
+            const size_t begin = block * c_searchBlockSize;
+            const size_t end = std::min(begin + c_searchBlockSize, entryCount);
+
+            storage._blockValueOffset.Data()[block] = valueOffset;
+
+            size_t lowestLowerBound = maxValue;
+            size_t lowestUpperBound = maxValue;
+            size_t highestLowerBound = 0;
+
+            for (size_t i = begin; i < end; i++)
+            {
+                const ObjectiveFunctionBounds bounds = allBounds[i];
+
+                valueOffset += allDepths[i];
+
+                if (bounds._lowerBound != maxValue)
+                {
+                    lowestLowerBound = std::min(lowestLowerBound, bounds._lowerBound);
+                    lowestUpperBound = std::min(lowestUpperBound, bounds._upperBound);
+                    highestLowerBound = std::max(highestLowerBound, bounds._lowerBound);
+                }
+            }
+
+            storage._blockLowestLowerBound.Data()[block] = lowestLowerBound;
+            storage._blockLowestUpperBound.Data()[block] = lowestUpperBound;
+            storage._blockHighestLowerBound.Data()[block] = highestLowerBound;
+        }
+
+        assert(valueOffset == valueCount);
+    };
 
     std::vector<size_t> verifyValues(verify ? positionCount : 0);
 
@@ -1098,8 +1196,7 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         entryCount = 1;
         liveCount = 1;
 
-        liveLowestLowerBound = rootBounds._lowerBound;
-        liveLowestUpperBound = rootBounds._upperBound;
+        summarize(0, 0);
 
         if (verify)
         {
@@ -1107,27 +1204,44 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         }
     }
 
+    // The size of the work list of the callback search: stored vectors on the work list,
+    // vectors that were not stored because they are about to be filtered, and leaves
+    size_t workListSize = 1;
+
+    // The lowest bounds on that work list
+    size_t lowestLowerBound = rootBounds._lowerBound;
+    size_t lowestUpperBound = rootBounds._upperBound;
+
+    // The leaves on that work list:
+    // their number, their lowest lower bound and the first leaf that has it
+    // (an element of storage._refine and the value of the last position)
+    size_t leafCount = 0;
+    size_t leafLowestLowerBound = maxValue;
+    size_t leafBestRefineIndex = 0;
+    size_t leafBestValue = 0;
+
     size_t bestObjectiveFunctionValue = maxValue;
     std::vector<Value> bestPrefix(positionCount);
 
-    while ((liveCount + leafCount) != 0)
+    while (workListSize != 0)
     {
         // if positionCount == 1, then ignore the maximum work list size
         // as it wil be impossible to reduce the work list size by removing vertices
-        if (((liveCount + leafCount) > maxWorkListSize) && (positionCount > 1))
+        if ((workListSize > maxWorkListSize) && (positionCount > 1))
         {
+            KG_BNB_COUNT(SearchesOverWorkListSize, 1);
+
             return false;
         }
 
-        const size_t lowestLowerBound = std::min(liveLowestLowerBound, leafLowestLowerBound);
-        const size_t lowestUpperBound = std::min(liveLowestUpperBound, leafLowestUpperBound);
+        KG_BNB_COUNT(Iterations, 1);
 
         // A vector is filtered if its lower bound is greater than lowestUpperBound
         // or not less than the best objective function value found before this iteration
         const size_t bestAtStart = bestObjectiveFunctionValue;
 
         // Of the leaves that are not filtered, the first with the lowest lower bound is the new best vector.
-        // If the leaf with the lowest lower bound is filtered, then all are.
+        // If the leaf with the lowest lower bound is filtered, then all leaves are.
         if ((leafCount != 0) && (leafLowestLowerBound <= lowestUpperBound) && (leafLowestLowerBound < bestAtStart))
         {
             bestObjectiveFunctionValue = leafLowestLowerBound;
@@ -1138,23 +1252,20 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
             const Value* const itemValues = storage._refineValues.Data() + item._valueOffset;
 
-            for (size_t i = 0; i < item._depth; i++)
+            for (size_t j = 0; j < item._depth; j++)
             {
-                bestPrefix[i] = itemValues[i];
+                bestPrefix[j] = itemValues[j];
             }
 
             bestPrefix[item._depth] = static_cast<Value>(leafBestValue);
         }
 
-        leafCount = 0;
-        leafLowestLowerBound = maxValue;
-        leafLowestUpperBound = maxValue;
-
-        // Filter the work list, and move the vectors to refine out of it
+        // Filter the stored vectors, and move the vectors to refine out of them
         storage._refine.clear();
 
         size_t refineValueCount = 0;
 
+        // Lowest bounds of the vectors that stay on the work list
         size_t keptLowestLowerBound = maxValue;
         size_t keptLowestUpperBound = maxValue;
 
@@ -1164,94 +1275,154 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         size_t childLeafCount = 0;
 
         {
+            KG_BNB_TIME(Filter);
+
             ObjectiveFunctionBounds* const allBounds = storage._bounds.Data();
             const uint32_t* const allDepths = storage._depths.Data();
 
-            size_t valueOffset = 0;
+            size_t* const blockLowestLowerBound = storage._blockLowestLowerBound.Data();
+            size_t* const blockLowestUpperBound = storage._blockLowestUpperBound.Data();
+            size_t* const blockHighestLowerBound = storage._blockHighestLowerBound.Data();
+            const size_t* const blockValueOffset = storage._blockValueOffset.Data();
 
-            for (size_t i = 0; i < entryCount; i++)
+            const size_t blockCount = (entryCount + c_searchBlockSize - 1) / c_searchBlockSize;
+
+            KG_BNB_COUNT(BlocksVisited, blockCount);
+
+            for (size_t block = 0; block < blockCount; block++)
             {
-                const ObjectiveFunctionBounds bounds = allBounds[i];
-                const size_t depth = allDepths[i];
+                const size_t blockHighest = blockHighestLowerBound[block];
 
-                const size_t thisValueOffset = valueOffset;
-                valueOffset += depth;
+                // True if any vector of the block is filtered or refined
+                const bool blockChanges = (blockHighest > lowestUpperBound) || (blockHighest >= bestAtStart) ||
+                                          (blockLowestLowerBound[block] == lowestLowerBound) ||
+                                          (blockLowestUpperBound[block] == lowestUpperBound);
 
-                if (bounds._lowerBound == maxValue)
+                if (!blockChanges)
                 {
-                    // Not on the work list
+                    keptLowestLowerBound = std::min(keptLowestLowerBound, blockLowestLowerBound[block]);
+                    keptLowestUpperBound = std::min(keptLowestUpperBound, blockLowestUpperBound[block]);
+
                     continue;
                 }
 
-                if ((bounds._lowerBound > lowestUpperBound) || (bounds._lowerBound >= bestAtStart))
+                const size_t begin = block * c_searchBlockSize;
+                const size_t end = std::min(begin + c_searchBlockSize, entryCount);
+
+                KG_BNB_COUNT(BlocksChanged, 1);
+                KG_BNB_COUNT(VectorsVisited, end - begin);
+
+                size_t valueOffset = blockValueOffset[block];
+
+                size_t newLowestLowerBound = maxValue;
+                size_t newLowestUpperBound = maxValue;
+                size_t newHighestLowerBound = 0;
+
+                for (size_t i = begin; i < end; i++)
                 {
-                    // Don't bother with this portion of the search space
-                    allBounds[i]._lowerBound = maxValue;
-                    liveCount--;
-                }
-                else if ((bounds._lowerBound == lowestLowerBound) || (bounds._upperBound == lowestUpperBound))
-                {
-                    // Refining this vector could affect
-                    // the value of lowestLowerBound or lowestUpperBound
-                    // during the next iteration, which could result in stopping the search
-                    // or filtering more elements, so refine it.
-                    assert(depth < positionCount);
+                    const ObjectiveFunctionBounds bounds = allBounds[i];
+                    const size_t depth = allDepths[i];
 
-                    storage._refineValues.Reserve(refineValueCount + depth, refineValueCount);
+                    const size_t thisValueOffset = valueOffset;
+                    valueOffset += depth;
 
-                    const Value* const srcValues = storage._values.Data() + thisValueOffset;
-                    Value* const dstValues = storage._refineValues.Data() + refineValueCount;
-
-                    for (size_t j = 0; j < depth; j++)
+                    if (bounds._lowerBound == maxValue)
                     {
-                        dstValues[j] = srcValues[j];
+                        // Not on the work list
+                        continue;
                     }
 
-                    RefineItem item = {};
-
-                    item._bounds = bounds;
-                    item._valueOffset = refineValueCount;
-                    item._depth = static_cast<uint32_t>(depth);
-
-                    storage._refine.push_back(item);
-
-                    refineValueCount += depth;
-
-                    const size_t range = positions[depth]._range;
-
-                    if ((depth + 1) == positionCount)
+                    if ((bounds._lowerBound > lowestUpperBound) || (bounds._lowerBound >= bestAtStart))
                     {
-                        childLeafCount += range;
+                        // Don't bother with this portion of the search space
+                        allBounds[i]._lowerBound = maxValue;
+                        allBounds[i]._upperBound = maxValue;
+                        liveCount--;
+                    }
+                    else if ((bounds._lowerBound == lowestLowerBound) || (bounds._upperBound == lowestUpperBound))
+                    {
+                        // Refining this vector could affect
+                        // the value of lowestLowerBound or lowestUpperBound
+                        // during the next iteration, which could result in stopping the search
+                        // or filtering more elements, so refine it.
+                        assert(depth < positionCount);
+
+                        storage._refineValues.Reserve(refineValueCount + depth, refineValueCount);
+
+                        const Value* const srcValues = storage._values.Data() + thisValueOffset;
+                        Value* const dstValues = storage._refineValues.Data() + refineValueCount;
+
+                        for (size_t j = 0; j < depth; j++)
+                        {
+                            dstValues[j] = srcValues[j];
+                        }
+
+                        RefineItem item = {};
+
+                        item._bounds = bounds;
+                        item._valueOffset = refineValueCount;
+                        item._depth = static_cast<uint32_t>(depth);
+
+                        storage._refine.push_back(item);
+
+                        refineValueCount += depth;
+
+                        const size_t range = positions[depth]._range;
+
+                        if ((depth + 1) == positionCount)
+                        {
+                            childLeafCount += range;
+                        }
+                        else
+                        {
+                            childEntryCount += range;
+                            childValueCount += range * (depth + 1);
+                        }
+
+                        allBounds[i]._lowerBound = maxValue;
+                        allBounds[i]._upperBound = maxValue;
+                        liveCount--;
                     }
                     else
                     {
-                        childEntryCount += range;
-                        childValueCount += range * (depth + 1);
+                        newLowestLowerBound = std::min(newLowestLowerBound, bounds._lowerBound);
+                        newLowestUpperBound = std::min(newLowestUpperBound, bounds._upperBound);
+                        newHighestLowerBound = std::max(newHighestLowerBound, bounds._lowerBound);
                     }
+                }
 
-                    allBounds[i]._lowerBound = maxValue;
-                    liveCount--;
-                }
-                else
-                {
-                    keptLowestLowerBound = std::min(keptLowestLowerBound, bounds._lowerBound);
-                    keptLowestUpperBound = std::min(keptLowestUpperBound, bounds._upperBound);
-                }
+                blockLowestLowerBound[block] = newLowestLowerBound;
+                blockLowestUpperBound[block] = newLowestUpperBound;
+                blockHighestLowerBound[block] = newHighestLowerBound;
+
+                keptLowestLowerBound = std::min(keptLowestLowerBound, newLowestLowerBound);
+                keptLowestUpperBound = std::min(keptLowestUpperBound, newLowestUpperBound);
             }
-
-            assert(valueOffset == valueCount);
         }
 
+        // The size of the work list in the next iteration.
         // The callback search creates the new vectors and then finds that there are too many of them.
         // Creating them has no other effect, so stop here.
-        if (((liveCount + childEntryCount + childLeafCount) > maxWorkListSize) && (positionCount > 1))
+        workListSize = liveCount + childEntryCount + childLeafCount;
+
+        KG_BNB_COUNT(VectorsRefined, storage._refine.size());
+
+        if ((workListSize > maxWorkListSize) && (positionCount > 1))
         {
+            KG_BNB_COUNT(SearchesOverWorkListSize, 1);
+
             return false;
         }
 
-        // Drop the vectors that have left the work list once they outnumber the rest
+        KG_BNB_COUNT(VectorsBounded, childEntryCount);
+        KG_BNB_COUNT(LeavesBounded, childLeafCount);
+
+        // Drop the stored vectors that have left the work list once there are enough of them
         if ((entryCount - liveCount) > ((liveCount / 2) + 1024))
         {
+            KG_BNB_TIME(Compact);
+            KG_BNB_COUNT(Compactions, 1);
+
             ObjectiveFunctionBounds* const allBounds = storage._bounds.Data();
             uint32_t* const allDepths = storage._depths.Data();
             Value* const allValues = storage._values.Data();
@@ -1286,106 +1457,256 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
             entryCount = newEntryCount;
             valueCount = newValueCount;
+
+            summarize(0, 0);
         }
 
-        // Refine: define all possible values of one additional position
-        storage._bounds.Reserve(entryCount + childEntryCount, entryCount);
-        storage._depths.Reserve(entryCount + childEntryCount, entryCount);
-        storage._values.Reserve(valueCount + childValueCount, valueCount);
+        // Refine: define all possible values of one additional position.
+        // First bound the new vectors
+        storage._childBounds.Reserve(childEntryCount, 0);
 
-        ObjectiveFunctionBounds* outBounds = storage._bounds.Data() + entryCount;
-        uint32_t* outDepths = storage._depths.Data() + entryCount;
-        Value* outValues = storage._values.Data() + valueCount;
+        ObjectiveFunctionBounds* const childBounds = storage._childBounds.Data();
 
         size_t childLowestLowerBound = maxValue;
         size_t childLowestUpperBound = maxValue;
 
-        for (size_t refineIndex = 0; refineIndex < storage._refine.size(); refineIndex++)
+        leafCount = childLeafCount;
+        leafLowestLowerBound = maxValue;
+
+        size_t leafLowestUpperBound = maxValue;
+
         {
-            const RefineItem& item = storage._refine[refineIndex];
+            KG_BNB_TIME(Bound);
 
-            const size_t depth = item._depth;
+            size_t childIndex = 0;
 
-            const Value* const itemValues = storage._refineValues.Data() + item._valueOffset;
+            // vectorGroups holds the members of each group among the defined positions of this vector
+            const Value* groupedValues = nullptr;
+            size_t groupedDepth = 0;
 
-            // Add the groups of the defined positions
-            for (size_t j = 0; j < depth; j++)
+            const auto addToGroups = [&](const Value* const values, const size_t begin, const size_t end)
             {
-                const uint32_t group = positions[j]._groups[itemValues[j]];
-
-                if (group != GroupedObjective::c_noGroup)
+                for (size_t j = begin; j < end; j++)
                 {
-                    GroupState& groupState = groups[group];
+                    const uint32_t group = positions[j]._groups[values[j]];
 
-                    groupState._weight += positions[j]._weight;
-                    groupState._count++;
-                }
-            }
-
-            const SearchPosition& position = positions[depth];
-
-            // The bounds without the contribution of the position that becomes defined
-            const size_t restLowerBound = item._bounds._lowerBound - position._undefinedBounds._lowerBound;
-            const size_t restUpperBound = item._bounds._upperBound - position._undefinedBounds._upperBound;
-
-            const bool isLeaf = ((depth + 1) == positionCount);
-
-            for (size_t value = 0; value < position._range; value++)
-            {
-                size_t cost = position._costs[value];
-
-                const uint32_t group = position._groups[value];
-
-                if (group != GroupedObjective::c_noGroup)
-                {
-                    // The group gains a member
-                    const GroupState& groupState = groups[group];
-
-                    cost += objective.GroupCost(group, groupState._weight + position._weight);
-
-                    if (groupState._count != 0)
+                    if (group != GroupedObjective::c_noGroup)
                     {
-                        cost -= objective.GroupCost(group, groupState._weight);
+                        GroupState& groupState = vectorGroups[group];
+
+                        groupState._weight += positions[j]._weight;
+                        groupState._count++;
                     }
                 }
+            };
 
-                ObjectiveFunctionBounds bounds = {};
-
-                bounds._lowerBound = restLowerBound + cost;
-                bounds._upperBound = restUpperBound + cost;
-
-                // What the callback search asserts.  Cannot fail (GroupedObjective::IsSearchable)
-                assert(bounds._lowerBound <= bounds._upperBound);
-                assert(bounds._lowerBound >= item._bounds._lowerBound);
-
-                if (verify)
+            const auto removeFromGroups = [&](const Value* const values, const size_t begin, const size_t end)
+            {
+                for (size_t j = begin; j < end; j++)
                 {
-                    for (size_t j = 0; j < depth; j++)
+                    const uint32_t group = positions[j]._groups[values[j]];
+
+                    if (group != GroupedObjective::c_noGroup)
                     {
-                        verifyValues[j] = itemValues[j];
+                        GroupState& groupState = vectorGroups[group];
+
+                        groupState._weight -= positions[j]._weight;
+                        groupState._count--;
+                    }
+                }
+            };
+
+            for (size_t refineIndex = 0; refineIndex < storage._refine.size(); refineIndex++)
+            {
+                const RefineItem& item = storage._refine[refineIndex];
+
+                const size_t depth = item._depth;
+
+                const Value* const itemValues = storage._refineValues.Data() + item._valueOffset;
+
+                // Consecutive vectors tend to share a prefix: only update the groups for the positions that differ
+                {
+                    const size_t minDepth = std::min(depth, groupedDepth);
+
+                    size_t commonDepth = 0;
+
+                    while ((commonDepth < minDepth) && (groupedValues[commonDepth] == itemValues[commonDepth]))
+                    {
+                        commonDepth++;
                     }
 
-                    verifyValues[depth] = value;
+                    removeFromGroups(groupedValues, commonDepth, groupedDepth);
+                    addToGroups(itemValues, commonDepth, depth);
 
-                    (*verify)(verifyValues.data(), depth + 1, bounds);
+                    groupedValues = itemValues;
+                    groupedDepth = depth;
                 }
 
-                if (isLeaf)
+                const SearchPosition& position = positions[depth];
+
+                // The bounds without the contribution of the position that becomes defined
+                const size_t restLowerBound = item._bounds._lowerBound - position._undefinedBounds._lowerBound;
+                const size_t restUpperBound = item._bounds._upperBound - position._undefinedBounds._upperBound;
+
+                const size_t parentLowerBound = item._bounds._lowerBound;
+
+                const size_t range = position._range;
+                const size_t positionWeight = position._weight;
+                const size_t* const positionCosts = position._costs;
+                const uint32_t* const positionGroups = position._groups;
+                const size_t* const positionContributions = position._contributions;
+
+                const auto boundValue = [&](const size_t value)
                 {
-                    if (bounds._lowerBound < leafLowestLowerBound)
+                    size_t contribution = positionContributions[value];
+
+                    const uint32_t group = positionGroups[value];
+
+                    if (group != GroupedObjective::c_noGroup)
                     {
-                        leafLowestLowerBound = bounds._lowerBound;
+                        const GroupState& groupState = vectorGroups[group];
+
+                        if (groupState._count != 0)
+                        {
+                            // Another position of this vector is a member of the group, which gains a member
+                            const size_t weight = fixedGroups[group]._weight + groupState._weight;
+
+                            contribution = positionCosts[value] +
+                                           objective.GroupCost(group, weight + positionWeight) -
+                                           objective.GroupCost(group, weight);
+                        }
+                    }
+
+                    ObjectiveFunctionBounds bounds = {};
+
+                    bounds._lowerBound = restLowerBound + contribution;
+                    bounds._upperBound = restUpperBound + contribution;
+
+                    // What the callback search asserts.  Cannot fail (GroupedObjective::IsSearchable)
+                    assert(bounds._lowerBound <= bounds._upperBound);
+                    assert(bounds._lowerBound >= parentLowerBound);
+
+                    if (verify)
+                    {
+                        for (size_t j = 0; j < depth; j++)
+                        {
+                            verifyValues[j] = itemValues[j];
+                        }
+
+                        verifyValues[depth] = value;
+
+                        (*verify)(verifyValues.data(), depth + 1, bounds);
+                    }
+
+                    return bounds;
+                };
+
+                if ((depth + 1) == positionCount)
+                {
+                    // Leaves
+                    size_t itemLowestLowerBound = leafLowestLowerBound;
+                    size_t itemLowestUpperBound = leafLowestUpperBound;
+                    size_t itemBestValue = range;
+
+                    for (size_t value = 0; value < range; value++)
+                    {
+                        const ObjectiveFunctionBounds bounds = boundValue(value);
+
+                        if (bounds._lowerBound < itemLowestLowerBound)
+                        {
+                            itemLowestLowerBound = bounds._lowerBound;
+                            itemBestValue = value;
+                        }
+
+                        itemLowestUpperBound = std::min(itemLowestUpperBound, bounds._upperBound);
+                    }
+
+                    if (itemBestValue != range)
+                    {
+                        leafLowestLowerBound = itemLowestLowerBound;
 
                         leafBestRefineIndex = refineIndex;
-                        leafBestValue = value;
+                        leafBestValue = itemBestValue;
                     }
 
-                    leafLowestUpperBound = std::min(leafLowestUpperBound, bounds._upperBound);
+                    leafLowestUpperBound = itemLowestUpperBound;
                 }
                 else
                 {
-                    childLowestLowerBound = std::min(childLowestLowerBound, bounds._lowerBound);
-                    childLowestUpperBound = std::min(childLowestUpperBound, bounds._upperBound);
+                    size_t itemLowestLowerBound = childLowestLowerBound;
+                    size_t itemLowestUpperBound = childLowestUpperBound;
+
+                    ObjectiveFunctionBounds* const itemChildBounds = childBounds + childIndex;
+
+                    for (size_t value = 0; value < range; value++)
+                    {
+                        const ObjectiveFunctionBounds bounds = boundValue(value);
+
+                        itemLowestLowerBound = std::min(itemLowestLowerBound, bounds._lowerBound);
+                        itemLowestUpperBound = std::min(itemLowestUpperBound, bounds._upperBound);
+
+                        itemChildBounds[value] = bounds;
+                    }
+
+                    childLowestLowerBound = itemLowestLowerBound;
+                    childLowestUpperBound = itemLowestUpperBound;
+
+                    childIndex += range;
+                }
+            }
+
+            removeFromGroups(groupedValues, 0, groupedDepth);
+
+            assert(childIndex == childEntryCount);
+        }
+
+        // The lowest bounds on the work list in the next iteration
+        lowestLowerBound = std::min(std::min(keptLowestLowerBound, childLowestLowerBound), leafLowestLowerBound);
+        lowestUpperBound = std::min(std::min(keptLowestUpperBound, childLowestUpperBound), leafLowestUpperBound);
+
+        // Then store the new vectors that the next iteration will not filter
+        {
+            KG_BNB_TIME(Store);
+
+            storage._bounds.Reserve(entryCount + childEntryCount, entryCount);
+            storage._depths.Reserve(entryCount + childEntryCount, entryCount);
+            storage._values.Reserve(valueCount + childValueCount, valueCount);
+
+            const size_t firstNewBlockEntry = (entryCount / c_searchBlockSize) * c_searchBlockSize;
+            const size_t firstNewBlockValueOffset =
+                (firstNewBlockEntry < entryCount)
+                    ? storage._blockValueOffset.Data()[firstNewBlockEntry / c_searchBlockSize]
+                    : valueCount;
+
+            ObjectiveFunctionBounds* outBounds = storage._bounds.Data() + entryCount;
+            uint32_t* outDepths = storage._depths.Data() + entryCount;
+            Value* outValues = storage._values.Data() + valueCount;
+
+            size_t childIndex = 0;
+
+            for (const RefineItem& item : storage._refine)
+            {
+                const size_t depth = item._depth;
+
+                if ((depth + 1) == positionCount)
+                {
+                    continue;
+                }
+
+                const Value* const itemValues = storage._refineValues.Data() + item._valueOffset;
+
+                const size_t range = positions[depth]._range;
+
+                for (size_t value = 0; value < range; value++)
+                {
+                    const ObjectiveFunctionBounds bounds = childBounds[childIndex];
+                    childIndex++;
+
+                    if ((bounds._lowerBound > lowestUpperBound) || (bounds._lowerBound >= bestObjectiveFunctionValue))
+                    {
+                        // The next iteration would not bother with this portion of the search space
+                        continue;
+                    }
 
                     *outBounds++ = bounds;
                     *outDepths++ = static_cast<uint32_t>(depth + 1);
@@ -1400,32 +1721,19 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                 }
             }
 
-            // Remove the groups of the defined positions
-            for (size_t j = 0; j < depth; j++)
-            {
-                const uint32_t group = positions[j]._groups[itemValues[j]];
+            assert(childIndex == childEntryCount);
 
-                if (group != GroupedObjective::c_noGroup)
-                {
-                    GroupState& groupState = groups[group];
+            const size_t newEntryCount = static_cast<size_t>(outBounds - storage._bounds.Data());
 
-                    groupState._weight -= positions[j]._weight;
-                    groupState._count--;
-                }
-            }
+            liveCount += (newEntryCount - entryCount);
+
+            KG_BNB_COUNT(VectorsStored, newEntryCount - entryCount);
+
+            entryCount = newEntryCount;
+            valueCount = static_cast<size_t>(outValues - storage._values.Data());
+
+            summarize(firstNewBlockEntry, firstNewBlockValueOffset);
         }
-
-        assert(outBounds == (storage._bounds.Data() + entryCount + childEntryCount));
-        assert(outValues == (storage._values.Data() + valueCount + childValueCount));
-
-        entryCount += childEntryCount;
-        valueCount += childValueCount;
-        liveCount += childEntryCount;
-
-        liveLowestLowerBound = std::min(keptLowestLowerBound, childLowestLowerBound);
-        liveLowestUpperBound = std::min(keptLowestUpperBound, childLowestUpperBound);
-
-        leafCount = childLeafCount;
     }
 
     assert(bestObjectiveFunctionValue != maxValue);
@@ -1442,6 +1750,8 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
                                         const BoundObjectiveFunction* const verifyCallback,
                                         const SearchObserver* const observer)
 {
+    KG_BNB_TIME(Search);
+
     if (!objective.IsSearchable())
     {
         return false;
@@ -1471,8 +1781,11 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
         rootBounds._upperBound += parameter._undefinedBounds._upperBound;
     }
 
-    // The groups of that vector
-    std::vector<GroupState> groups(objective._groupScales.size());
+    // The members of each group in that vector
+    std::vector<GroupState> fixedGroups(objective._groupScales.size());
+
+    // Scratch memory for a search
+    std::vector<GroupState> vectorGroups(objective._groupScales.size());
 
     // True for the parameters that have an optimal value
     std::vector<bool> solved(parameterCount, false);
@@ -1484,6 +1797,7 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
     // Parameters to optimize, in the order in which the search defines them
     std::vector<size_t> order;
     std::vector<SearchPosition> positions;
+    std::vector<size_t> contributions;
     std::vector<size_t> bestValues;
 
     // Only to verify the tables against a callback
@@ -1525,30 +1839,69 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
         // The callback search defines the undefined parameter with minimal range first, lowest index among equals
         order.assign(parametersToOptimize.begin(), parametersToOptimize.end());
 
-        std::stable_sort(order.begin(), order.end(), [&](const size_t lhs, const size_t rhs)
-                         { return parameterRanges[lhs] < parameterRanges[rhs]; });
-
         positions.clear();
+        contributions.clear();
 
         size_t maxRange = 0;
 
-        for (const size_t parameterIndex : order)
         {
-            const GroupedObjective::Parameter& parameter = objective._parameters[parameterIndex];
+            KG_BNB_TIME(Prepare);
 
-            assert(!solved[parameterIndex]);
+            std::stable_sort(order.begin(), order.end(), [&](const size_t lhs, const size_t rhs)
+                             { return parameterRanges[lhs] < parameterRanges[rhs]; });
 
-            SearchPosition position = {};
+            for (const size_t parameterIndex : order)
+            {
+                const GroupedObjective::Parameter& parameter = objective._parameters[parameterIndex];
 
-            position._range = parameter._range;
-            position._weight = parameter._weight;
-            position._undefinedBounds = parameter._undefinedBounds;
-            position._costs = objective._valueCosts.data() + parameter._firstValue;
-            position._groups = objective._valueGroups.data() + parameter._firstValue;
+                assert(!solved[parameterIndex]);
 
-            positions.push_back(position);
+                SearchPosition position = {};
 
-            maxRange = std::max(maxRange, parameter._range);
+                position._range = parameter._range;
+                position._weight = parameter._weight;
+                position._undefinedBounds = parameter._undefinedBounds;
+                position._costs = objective._valueCosts.data() + parameter._firstValue;
+                position._groups = objective._valueGroups.data() + parameter._firstValue;
+
+                positions.push_back(position);
+
+                maxRange = std::max(maxRange, parameter._range);
+
+                // The contribution of each value, given the members that the groups have before the search
+                for (size_t value = 0; value < parameter._range; value++)
+                {
+                    size_t contribution = position._costs[value];
+
+                    const uint32_t group = position._groups[value];
+
+                    if (group != GroupedObjective::c_noGroup)
+                    {
+                        const GroupState& groupState = fixedGroups[group];
+
+                        contribution += objective.GroupCost(group, groupState._weight + parameter._weight);
+
+                        if (groupState._count != 0)
+                        {
+                            contribution -= objective.GroupCost(group, groupState._weight);
+                        }
+                    }
+
+                    contributions.push_back(contribution);
+                }
+            }
+
+            // contributions does not grow any more
+            {
+                size_t firstContribution = 0;
+
+                for (SearchPosition& position : positions)
+                {
+                    position._contributions = contributions.data() + firstContribution;
+
+                    firstContribution += position._range;
+                }
+            }
         }
 
         const VerifyBounds* const verifyPtr = verifyCallback ? &verify : nullptr;
@@ -1558,18 +1911,18 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
         // Values are stored in the smallest type that holds them
         if (maxRange <= 0x100)
         {
-            optimizeResult = GroupedSearch<uint8_t>(objective, positions, groups, rootBounds, maxWorkListSize,
-                                                    storage8, bestValues, verifyPtr);
+            optimizeResult = GroupedSearch<uint8_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
+                                                    maxWorkListSize, storage8, bestValues, verifyPtr);
         }
         else if (maxRange <= 0x10000)
         {
-            optimizeResult = GroupedSearch<uint16_t>(objective, positions, groups, rootBounds, maxWorkListSize,
-                                                     storage16, bestValues, verifyPtr);
+            optimizeResult = GroupedSearch<uint16_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
+                                                     maxWorkListSize, storage16, bestValues, verifyPtr);
         }
         else
         {
-            optimizeResult = GroupedSearch<uint32_t>(objective, positions, groups, rootBounds, maxWorkListSize,
-                                                     storage32, bestValues, verifyPtr);
+            optimizeResult = GroupedSearch<uint32_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
+                                                     maxWorkListSize, storage32, bestValues, verifyPtr);
         }
 
         if (optimizeResult)
@@ -1593,7 +1946,7 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
 
                 if (group != GroupedObjective::c_noGroup)
                 {
-                    GroupState& groupState = groups[group];
+                    GroupState& groupState = fixedGroups[group];
 
                     const size_t costBefore =
                         (groupState._count != 0) ? objective.GroupCost(group, groupState._weight) : 0;

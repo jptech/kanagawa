@@ -174,6 +174,10 @@ size_t PropagationRangeDepth(const PropagationRange& range)
 
 FifoPropagations OptimizePropagations(const Propagations& inputPropagations, const RegToWidth& regToWidth)
 {
+    KG_BNB_TIME(OptimizePropagationsTotal);
+    KG_BNB_COUNT(OptimizePropagationsCalls, 1);
+    KG_BNB_COUNT(Propagations, inputPropagations.size());
+
     // (PropagationRange, std::set<size_t>)
     using RangeAndRegisters = Propagations::value_type;
 
@@ -479,48 +483,52 @@ FifoPropagations OptimizePropagations(const Propagations& inputPropagations, con
         // Each FIFO that a propagation could be placed in is a group
         std::map<AnchorAndDepth, uint32_t> groupIndices;
 
-        for (size_t i = 0; i < flatInputPropagations.size(); i++)
         {
-            const RangeAndRegisters& rar = flatInputPropagations[i];
+            KG_BNB_TIME(Tables);
 
-            const PropagationRange& inputRange = rar.first;
-
-            const size_t inputRangeWidth = getRangeWidth(rar);
-
-            const PropagationDescVector& pdv = propagationDescs[i];
-
-            GroupedObjective::Parameter parameter = {};
-
-            parameter._range = pdv.size();
-            parameter._firstValue = objective._valueCosts.size();
-            parameter._weight = inputRangeWidth;
-            parameter._undefinedBounds = precomputedBounds[i];
-
-            objective._parameters.push_back(parameter);
-
-            for (const PropagationDesc& pd : pdv)
+            for (size_t i = 0; i < flatInputPropagations.size(); i++)
             {
-                if (pd._inFifo)
-                {
-                    const auto insertResult = groupIndices.insert(
-                        std::pair<AnchorAndDepth, uint32_t>(pd._anchorAndDepth, static_cast<uint32_t>(objective._groupScales.size())));
+                const RangeAndRegisters& rar = flatInputPropagations[i];
 
-                    if (insertResult.second)
+                const PropagationRange& inputRange = rar.first;
+
+                const size_t inputRangeWidth = getRangeWidth(rar);
+
+                const PropagationDescVector& pdv = propagationDescs[i];
+
+                GroupedObjective::Parameter parameter = {};
+
+                parameter._range = pdv.size();
+                parameter._firstValue = objective._valueCosts.size();
+                parameter._weight = inputRangeWidth;
+                parameter._undefinedBounds = precomputedBounds[i];
+
+                objective._parameters.push_back(parameter);
+
+                for (const PropagationDesc& pd : pdv)
+                {
+                    if (pd._inFifo)
                     {
-                        // getFifoCost(depth, width) is AlignNonPow2(width, ...) times this, plus the fixed cost
-                        objective._groupScales.push_back(
-                            AlignNonPow2(pd._anchorAndDepth.second, config._fifoDepthAlignment));
-                    }
+                        const auto insertResult = groupIndices.insert(
+                            std::pair<AnchorAndDepth, uint32_t>(pd._anchorAndDepth, static_cast<uint32_t>(objective._groupScales.size())));
 
-                    objective._valueCosts.push_back(
-                        getTrailingRegisterCost(inputRange, pd._anchorAndDepth.second, inputRangeWidth));
-                    objective._valueGroups.push_back(insertResult.first->second);
-                }
-                else
-                {
-                    objective._valueCosts.push_back(
-                        getRegisterCost(PropagationRangeDepth(inputRange), inputRangeWidth));
-                    objective._valueGroups.push_back(GroupedObjective::c_noGroup);
+                        if (insertResult.second)
+                        {
+                            // getFifoCost(depth, width) is AlignNonPow2(width, ...) times this, plus the fixed cost
+                            objective._groupScales.push_back(
+                                AlignNonPow2(pd._anchorAndDepth.second, config._fifoDepthAlignment));
+                        }
+
+                        objective._valueCosts.push_back(
+                            getTrailingRegisterCost(inputRange, pd._anchorAndDepth.second, inputRangeWidth));
+                        objective._valueGroups.push_back(insertResult.first->second);
+                    }
+                    else
+                    {
+                        objective._valueCosts.push_back(
+                            getRegisterCost(PropagationRangeDepth(inputRange), inputRangeWidth));
+                        objective._valueGroups.push_back(GroupedObjective::c_noGroup);
+                    }
                 }
             }
         }
@@ -841,7 +849,14 @@ void LocalDataPropagation(Program& program, BasicBlock& basicBlock, RegisterSetM
         return;
     }
 
-    const Propagations propagationCandidates = GetDataPropagations(program, basicBlock, liveInMap, returnSites);
+    KG_BNB_TIME(LocalDataPropagationTotal);
+
+    const Propagations propagationCandidates = [&]()
+    {
+        KG_BNB_TIME(GetDataPropagationsTotal);
+
+        return GetDataPropagations(program, basicBlock, liveInMap, returnSites);
+    }();
 
     const auto regToWidth = [&](const size_t registerIndex)
     {
