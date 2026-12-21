@@ -33,7 +33,10 @@
 #include <mlir/IR/Verifier.h>
 #include <mlir/Parser/Parser.h>
 #include <mlir/Pass/PassManager.h>
+#include <mlir/Support/Timing.h>
 #include <mlir/Transforms/Passes.h>
+
+#include "output_timing.h"
 
 // Redirect assertions to a function that will throw an exception on release builds
 #include "ship_assert.h"
@@ -301,6 +304,8 @@ void addPipelineSrcs(circt::pipeline::ScheduledPipelineOp pipeline)
                 }
             });
     }
+
+    OutputStageTimer verifyTimer("Output: verify (pipelines)");
 
     if (mlir::failed(mlir::verify(pipeline, true)))
     {
@@ -2871,19 +2876,46 @@ void MlirModule::VerifyRoundTrip()
 // Lower IR and export to SystemVerilog in a string
 std::string MlirModule::Generate()
 {
+    OutputStageTimer verifyTimer("Output: verify (before lowering)");
+
     if (mlir::failed(mlir::verify(_mlirModule, true)))
     {
         DumpMlirOperation(_mlirModule);
         throw std::runtime_error("CIRCT verification failed");
     }
 
+    verifyTimer.Stop();
+
+    OutputStageTimer setupTimer("Output: lowering options and two-state check");
+
     SetLoweringOperations(_mlirModule);
 
     // Verify that TwoState=true for all operations that have a TwoState attribute
     AssertTwoState(_mlirModule);
 
+    setupTimer.Stop();
+
     mlir::PassManager pm(g_compiler->GetMlirContext());
     // pm.enableTiming();
+
+    // MLIR's per-pass time report, printed to stdout after the pipeline runs
+    // (only with KG_BACKEND_TIMING=1). A pass's time includes the pass
+    // manager's verification of its result.
+    std::string passTimingReport;
+    llvm::raw_string_ostream passTimingReportStream(passTimingReport);
+    std::optional<mlir::DefaultTimingManager> timingManager;
+    std::optional<mlir::TimingScope> timingScope;
+
+    if (BackendTimingEnabled())
+    {
+        timingManager.emplace();
+        timingManager->setEnabled(true);
+        timingManager->setDisplayMode(mlir::DefaultTimingManager::DisplayMode::Tree);
+        timingManager->setOutput(
+            mlir::createOutputStrategy(mlir::DefaultTimingManager::OutputFormat::Text, passTimingReportStream));
+        timingScope.emplace(timingManager->getRootScope());
+        pm.enableTiming(*timingScope);
+    }
 
     // Passes needed to lower basic blocks
     pm.addPass(circt::createSimpleCanonicalizerPass());
@@ -2912,10 +2944,21 @@ std::string MlirModule::Generate()
     llvm::raw_string_ostream generatedModuleStr(generatedModule);
     pm.addPass(circt::createExportVerilogPass(generatedModuleStr));
 
+    OutputStageTimer pipelineTimer("Output: lowering and ExportVerilog (inclusive)");
+
     if (mlir::failed(pm.run(_mlirModule)))
     {
         DumpMlirOperation(_mlirModule);
         throw std::runtime_error("CIRCT pass execution failed");
+    }
+
+    pipelineTimer.Stop();
+
+    if (timingManager)
+    {
+        timingScope.reset();
+        timingManager->print();
+        std::cout << "CIRCT pass pipeline times:\n" << passTimingReport << std::flush;
     }
 
     return generatedModule;

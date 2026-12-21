@@ -4,6 +4,7 @@
 #pragma once
 
 #include "json_value.h"
+#include "output_timing.h"
 
 class JsonWriter
 {
@@ -16,6 +17,8 @@ class JsonWriter
 
     ~JsonWriter()
     {
+        OutputStageTimer timer("Output: JSON serialise and write");
+
         std::string jsonString = _document.ToString(true);
         _outputStream.write(jsonString.c_str(), jsonString.length());
     }

@@ -6,6 +6,8 @@
 // Included separately to avoid rapidsjon overriding assert definition globally
 #include "report.h"
 
+#include "output_timing.h"
+
 enum class ClockGatingPathElement
 {
     Object,
@@ -26,6 +28,8 @@ enum class ClockGatingTupleElement
 
 void WriteClockGatingReport(const std::string& fileName, const Program& program)
 {
+    OutputStageTimer timer("Output report: clock gating (inclusive)");
+
     const size_t ColumnCount = static_cast<size_t>(ClockGatingTupleElement::Count);
     const size_t PathElementCount = static_cast<size_t>(ClockGatingPathElement::Count);
 

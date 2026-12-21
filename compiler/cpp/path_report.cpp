@@ -6,6 +6,8 @@
 // Included separately to avoid rapidsjon overriding assert definition globally
 #include "report.h"
 
+#include "output_timing.h"
+
 enum class PathLengthPathElement
 {
     Object,
@@ -27,6 +29,8 @@ enum class PathLengthTupleElement
 
 void WritePathLengthReport(const std::string& fileName, const Program& program)
 {
+    OutputStageTimer timer("Output report: path length (inclusive)");
+
     const size_t ColumnCount = static_cast<size_t>(PathLengthTupleElement::Count);
     const size_t PathElementCount = static_cast<size_t>(PathLengthPathElement::Count);
 

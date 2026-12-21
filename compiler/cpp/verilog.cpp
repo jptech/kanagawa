@@ -12,6 +12,7 @@
 #include <circt/Dialect/SV/SVOps.h>
 #include <circt/Dialect/Seq/SeqOps.h>
 #include <circt/Support/BackedgeBuilder.h>
+#include "output_timing.h"
 
 // Redirect assertions to a function that will throw an exception on release builds
 #include "ship_assert.h"
@@ -7379,10 +7380,16 @@ public:
 
         _writer.Str() << "`default_nettype wire";
 
+        OutputStageTimer packageTimer("Output: package file");
+
         // Write package
         FileSourceWriter writer(_svPackageFileName.c_str());
 
         WritePackage(writer);
+
+        packageTimer.Stop();
+
+        OutputStageTimer basicBlocksTimer("Output: build MLIR (debug views and basic blocks)");
 
         // Global functions
 
@@ -7433,6 +7440,10 @@ public:
 
         _rtlMap.AddMember("basic_blocks", jsonBasicBlocks);
 
+        basicBlocksTimer.Stop();
+
+        OutputStageTimer coreTimer("Output: build MLIR (core)");
+
         {
             mlir::OpBuilder opb = mlir::OpBuilder::atBlockEnd(mlirModule->Module().getBody());
             mlir::Location loc = GetUnknownLocation();
@@ -7454,8 +7465,14 @@ public:
         // Declare a module which has interfaces for all extern/export methods
         DeclareCore(resetReplicas, globalsRequiringNext, mlirModule.get() ? &mlirModule->Module() : nullptr);
 
+        coreTimer.Stop();
+
         {
+            OutputStageTimer pipelineSrcsTimer("Output: add pipeline sources (inclusive)");
+
             addPipelineSrcs(mlirModule->Module());
+
+            pipelineSrcsTimer.Stop();
 
             // Write out the CIRCT IR.
             // When --skip-circt-lowering is requested the CIRCT MLIR file is always emitted,
@@ -7463,6 +7480,8 @@ public:
             // and *_types.sv may still be written separately).
             if (GetCodeGenConfig()._serializeCIRCTIR || GetCodeGenConfig()._skipCirctLowering)
             {
+                OutputStageTimer mlirFileTimer("Output: write .mlir");
+
                 std::error_code ec;
                 llvm::raw_fd_ostream circtIRFile(_circtAsmFileName, ec);
                 if (ec)
@@ -7485,7 +7504,14 @@ public:
             if (!GetCodeGenConfig()._skipCirctLowering)
             {
                 // Convert MLIR to a SystemVerilog string
-                _writer.Str() << mlirModule->Generate();
+                // (Str() first: it writes the line break before the generated text even when Generate throws)
+                std::ostream &svStream = _writer.Str();
+
+                const std::string generated = mlirModule->Generate();
+
+                OutputStageTimer svWriteTimer("Output: write SV");
+
+                svStream << generated;
             }
         }
 
@@ -12126,10 +12152,16 @@ void CompileVerilog(const char *const svFileName, const char *const svPackageFil
                     const char *const hwConfigMkFileName, const char *const memFileBase,
                     const char *const rtlMapFileName, const char *const circtAsmFileName, const Program &program)
 {
-    VerilogCompiler compiler(svFileName, svPackageFileName, cppFileName, headerFileName, memFileBase, rtlMapFileName,
-                             circtAsmFileName, program);
+    std::optional<VerilogCompiler> compiler;
 
-    compiler.Compile();
+    compiler.emplace(svFileName, svPackageFileName, cppFileName, headerFileName, memFileBase, rtlMapFileName,
+                     circtAsmFileName, program);
+
+    compiler->Compile();
+
+    OutputStageTimer finishTimer("Output: RtlMap.json and closing files");
+
+    compiler.reset();
 }
 
 ModuleInstanceHelper::ModuleInstanceHelper(VerilogCompiler &compiler, const mlir::Location &location)

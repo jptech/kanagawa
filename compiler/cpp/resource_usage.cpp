@@ -16,6 +16,8 @@ static std::ostream& operator<<(std::ostream& str, const FifoResourceUsage& fifo
 // Write text file that contains estimates of resource usages
 void WriteResourceUsage(const char* const fileName, const Program& program)
 {
+    OutputStageTimer timer("Output report: resource usage");
+
     std::ofstream str;
     OpenOutputFileStream(str, fileName);
 
@@ -596,6 +598,8 @@ static std::string ToString(const uint16_t width, const size_t index)
 
 void WriteResourceReport(const std::string& fileName, const Program& program)
 {
+    OutputStageTimer timer("Output report: resource report (inclusive)");
+
     const CodeGenConfig& codeGenConfig = GetCodeGenConfig();
     const CodeGenDeviceConfig& deviceConfig = GetCodeGenDeviceConfig();
 
