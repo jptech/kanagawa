@@ -4514,7 +4514,9 @@ bool ParallelConditionalIgnore(const Program& program, Function& function)
 
     for (BasicBlock& bb : function._basicBlocks)
     {
-        const RegisterReadCountMap registerReads = ComputeRegisterReadCountMap(program, bb);
+        // kgrust: counted at the block's first ConditionalIgnore, before which nothing here changes the block.
+        // Most blocks have none
+        std::optional<RegisterReadCountMap> registerReads;
 
         ForEachOperationForward(bb,
                                 [&](Operation& op)
@@ -4523,15 +4525,20 @@ bool ParallelConditionalIgnore(const Program& program, Function& function)
                                     {
                                         assert(!op._src.empty());
 
+                                        if (!registerReads)
+                                        {
+                                            registerReads = ComputeRegisterReadCountMap(program, bb);
+                                        }
+
                                         const SourceOperand& srcOp = op._src[0];
 
                                         if (SourceOperandType::Register == srcOp.Type())
                                         {
                                             const size_t registerIndex = srcOp.GetAccessedRegister()._registerIndex;
 
-                                            const auto it = registerReads.find(registerIndex);
+                                            const auto it = registerReads->find(registerIndex);
 
-                                            const size_t numReads = (it == registerReads.end()) ? 0 : it->second;
+                                            const size_t numReads = (it == registerReads->end()) ? 0 : it->second;
 
                                             if (numReads > 1)
                                             {
