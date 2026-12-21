@@ -4315,6 +4315,13 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
 
             return solver.Apply();
         }
+
+        if (BitConstantPropagationMode::Check == mode)
+        {
+            // Not a failure, but not a check either: a sweep must not read this as agreement
+            std::cerr << "KG_BACKEND_BCP=check: function " << function._name
+                      << " is left to the reference implementation\n";
+        }
     }
 
     return BitConstantPropagationReference(program, controlFlowGraph, function, constantBitMap, true,
