@@ -21,6 +21,11 @@ struct TimingSnapshot
 
     static double ProcessCpuSeconds()
     {
+        if (kg::CountInstructions())
+        {
+            return 1e-9 * static_cast<double>(kg::ProcessInstructions());
+        }
+
         rusage ru = {};
         getrusage(RUSAGE_SELF, &ru);
 
@@ -56,7 +61,8 @@ void ReportTiming(const Compiler& compiler, const std::string& what, const Timin
 
     std::ostringstream str;
     str << std::fixed << std::setprecision(4) << "kg-timing: " << what << " wall "
-        << std::chrono::duration<double>(end._wall - begin._wall).count() << " cpu " << (end._cpu - begin._cpu);
+        << std::chrono::duration<double>(end._wall - begin._wall).count()
+        << (kg::CountInstructions() ? " ginstr " : " cpu ") << (end._cpu - begin._cpu);
 
     for (const auto& m : moved)
     {
@@ -154,7 +160,8 @@ API BOOL Codegen(const char* backend, const char* output, const char* res, const
         if (reportTiming)
         {
             std::cerr << std::fixed << std::setprecision(4)
-                      << "kg-timing: before Codegen cpu " << TimingSnapshot::ProcessCpuSeconds() << "\n";
+                      << "kg-timing: before Codegen " << (kg::CountInstructions() ? "ginstr " : "cpu ")
+                      << TimingSnapshot::ProcessCpuSeconds() << "\n";
         }
 
         std::optional<ModuleTimingReport> frontTiming;

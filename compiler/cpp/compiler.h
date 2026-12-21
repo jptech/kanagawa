@@ -333,7 +333,17 @@ class CompileTimer
     Compiler& _compiler;
     std::string _name;
     std::chrono::steady_clock::time_point _beginTime;
+    uint64_t _beginInstructions;
 };
+
+namespace kg
+{
+// KG_BACKEND_TIMING=instructions: every CompileTimer (the -v "Compilation times" table, and KG_BACKEND_TIMING's
+// per-module report) counts the process's retired instructions, in billions, instead of seconds. On a shared machine
+// wall time is noise; instruction counts are nearly reproducible. macOS only (elsewhere it counts nothing).
+bool CountInstructions();
+uint64_t ProcessInstructions();
+} // namespace kg
 
 extern Compiler* g_compiler;
 

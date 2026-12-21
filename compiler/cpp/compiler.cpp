@@ -3,6 +3,11 @@
 
 #include "pch.h"
 
+#ifdef __APPLE__
+#include <libproc.h>
+#include <unistd.h>
+#endif
+
 Compiler* g_compiler = nullptr;
 
 #include <circt/Support/LLVM.h>
@@ -1577,13 +1582,44 @@ void OnAssertionFailure(const char* const fileName, const size_t lineNumber)
     }
 }
 
+bool kg::CountInstructions()
+{
+    static const bool value = []()
+    {
+        const char* const v = std::getenv("KG_BACKEND_TIMING");
+        return v && std::string(v) == "instructions";
+    }();
+
+    return value;
+}
+
+uint64_t kg::ProcessInstructions()
+{
+#ifdef __APPLE__
+    rusage_info_v4 ri = {};
+    if (0 == proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&ri)))
+    {
+        return ri.ri_instructions;
+    }
+#endif
+    return 0;
+}
+
 CompileTimer::CompileTimer(Compiler& compiler, const std::string& name)
-    : _compiler(compiler), _name(name), _beginTime(std::chrono::steady_clock::now())
+    : _compiler(compiler), _name(name), _beginTime(std::chrono::steady_clock::now()),
+      _beginInstructions(kg::CountInstructions() ? kg::ProcessInstructions() : 0)
 {
 }
 
 CompileTimer::~CompileTimer()
 {
+    if (kg::CountInstructions())
+    {
+        _compiler.IncrementCompileStageTime(_name, 1e-9 * static_cast<double>(kg::ProcessInstructions() -
+                                                                              _beginInstructions));
+        return;
+    }
+
     const double time =
         std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - _beginTime)
             .count();
