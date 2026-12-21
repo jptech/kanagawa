@@ -1193,11 +1193,40 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
     // Callers must ensure this
     assert(OperationUsesOnlyLocalSrcReg(program, prevOpIn));
 
-    // Make copies of both operations, and convert them into LUT operations
-    Operation op = opInOut;
-    Operation prevOp = prevOpIn;
+    // Make copies of both operations, and convert them into LUT operations.
+    // Only what LowerToLut and this function read is copied: the opcode, the flags,
+    // the sign extension mask and the operands (not the locations or the renaming tables).
+    // The LUTs of the copies, and the merged LUT until the merge is known to succeed, are scratch:
+    // most attempts fail, and a LUT from AllocateLut lives as long as the compiler object.
+    std::vector<std::vector<LutEntry>> scratchLuts;
 
-    if (!LowerToLut(program, op, AllocateLut) || !LowerToLut(program, prevOp, AllocateLut))
+    // Each of the 3 LUTs is allocated at most once
+    scratchLuts.reserve(3);
+
+    const AllocateLutFn allocateScratchLut = [&scratchLuts](const size_t numDstBits)
+    {
+        scratchLuts.emplace_back(numDstBits);
+
+        return InitializeLut(scratchLuts.back());
+    };
+
+    const auto copyForLowering = [](const Operation& src)
+    {
+        Operation result;
+
+        result._opcode = src._opcode;
+        result._flags = src._flags;
+        result._signExtendSourceMask = src._signExtendSourceMask;
+        result._src = src._src;
+        result._dst = src._dst;
+
+        return result;
+    };
+
+    Operation op = copyForLowering(opInOut);
+    Operation prevOp = copyForLowering(prevOpIn);
+
+    if (!LowerToLut(program, op, allocateScratchLut) || !LowerToLut(program, prevOp, allocateScratchLut))
     {
         return false;
     }
@@ -1209,7 +1238,7 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
 
     assert(dstWidth == op._flags._lut._numDestinationBits);
 
-    Lut lut = AllocateLut(dstWidth);
+    Lut lut = allocateScratchLut(dstWidth);
 
     // Maps a register index into the index of a source operand in the new operation
     std::map<size_t, size_t> regIndexToSrcOpIndexMap;
@@ -1480,6 +1509,9 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
             return false;
         }
     }
+
+    // The merge stands: now the merged LUT gets storage that outlives this function
+    newOp._flags._lut = DeepCopyLut(newOp._flags._lut, AllocateLut);
 
     opInOut = newOp;
 
