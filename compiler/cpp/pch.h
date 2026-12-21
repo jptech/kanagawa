@@ -89,6 +89,8 @@ template <class CharT> class SaveIosFmt
 // Redirect assertions to a function that will throw an exception on release builds
 #include "ship_assert.h"
 
+#include "kg_switches.h"
+
 typedef boost::multiprecision::cpp_int mp_int;
 
 inline size_t GetMpWidth(const mp_int& input) { return (input == 0) ? 1 : msb(input) + 1; }

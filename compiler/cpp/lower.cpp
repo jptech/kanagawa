@@ -2117,6 +2117,30 @@ void InsertGlobalViews(Program& program)
 // Maps register index to # of levels of logic before the use of that register
 using RegisterDistanceMap = std::map<size_t, size_t>;
 
+// kgrust: the order GlobalDataPropagation visits basic blocks in, which
+// reaches the output: memories and their registers are allocated in it
+// (--mem-to-reg). Upstream's is the order of the blocks' addresses — the
+// allocator's, and with a thread pool having run before it, not quite the
+// same every run. Under KG_BACKEND_STABLE_ORDER it is the order the blocks
+// were created in (docs/backend-journal.md, 2026-12-21 section 8).
+static bool BasicBlockCreatedBefore(const BasicBlock* const lhs, const BasicBlock* const rhs)
+{
+    if (kg::StableOrder() && (lhs->_indexWithinFunction != rhs->_indexWithinFunction))
+    {
+        return lhs->_indexWithinFunction < rhs->_indexWithinFunction;
+    }
+
+    return lhs < rhs;
+}
+
+struct BasicBlockCreationOrder
+{
+    bool operator()(const BasicBlock* const lhs, const BasicBlock* const rhs) const
+    {
+        return BasicBlockCreatedBefore(lhs, rhs);
+    }
+};
+
 struct DefinitionMapRecord
 {
     // Basic block that provides a definition for a register
@@ -2131,13 +2155,9 @@ struct DefinitionMapRecord
 
     bool operator<(const DefinitionMapRecord& rhs) const
     {
-        if (_basicBlock < rhs._basicBlock)
+        if (_basicBlock != rhs._basicBlock)
         {
-            return true;
-        }
-        else if (_basicBlock > rhs._basicBlock)
-        {
-            return false;
+            return BasicBlockCreatedBefore(_basicBlock, rhs._basicBlock);
         }
         else
         {
@@ -2150,7 +2170,7 @@ struct DefinitionMapRecord
 using DefinitionMap = std::map<size_t, std::set<DefinitionMapRecord>>;
 
 // Maps basic block to DefinitionMap
-using BasicBlockToDefinitionMap = std::map<BasicBlock*, DefinitionMap>;
+using BasicBlockToDefinitionMap = std::map<BasicBlock*, DefinitionMap, BasicBlockCreationOrder>;
 
 struct GetDefinitionsContext
 {
