@@ -2703,7 +2703,11 @@ public:
                                                                                               location, opb.getIntegerAttr(GetIntegerType(clog2NumReadPorts), portOffset));
                             const mlir::Value readDataValue =
                                 circt::hw::ArrayGetOp::create(opb, location, lramDataModuleReadData, portOffsetValue);
-                            memoryDataReadDataArray[portOffset] = readDataValue;
+                            // kgrust: a write-only port has no element to fill. Upstream stored past the end
+                            if (portOffset < memoryDataReadDataArray.size())
+                            {
+                                memoryDataReadDataArray[portOffset] = readDataValue;
+                            }
                         }
                     }
                     else if (isQuadPort)
