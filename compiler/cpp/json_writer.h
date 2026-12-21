@@ -58,6 +58,12 @@ class JsonWriter
         _document.AddMember(name, value);
     }
 
+    // kgrust: the same, without copying a value the caller is done with
+    template <typename NameT> void AddMember(const NameT& name, JsonValue&& value)
+    {
+        _document.AddMember(name, std::move(value));
+    }
+
   protected:
     JsonValue _document;
 

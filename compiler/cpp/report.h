@@ -72,10 +72,10 @@ template <size_t ColumnCount, size_t PathElementCount> class ReportBuilder : pub
                 column.AddMember("name", SerializeString(cd._name));
                 column.AddMember("unitOfMeasurement", SerializeString(cd._units));
 
-                availableResources.PushBack(column);
+                availableResources.PushBack(std::move(column));
             }
 
-            _document.AddMember("availableResources", availableResources);
+            _document.AddMember("availableResources", std::move(availableResources));
         }
 
         // projections
@@ -118,7 +118,7 @@ template <size_t ColumnCount, size_t PathElementCount> class ReportBuilder : pub
                         columnNames.PushBack(SerializeString(cd._name));
                     }
 
-                    jsonProjection.AddMember("includeColumns", columnNames);
+                    jsonProjection.AddMember("includeColumns", std::move(columnNames));
                 }
 
                 jsonProjection.AddMember("name", SerializeString(projection._name));
@@ -131,13 +131,13 @@ template <size_t ColumnCount, size_t PathElementCount> class ReportBuilder : pub
                         aggregationRules.AddMember(columns[i]._name, SerializeAggreationRule(projection._aggregationRules[i]));
                     }
 
-                    jsonProjection.AddMember("aggregationRules", aggregationRules);
+                    jsonProjection.AddMember("aggregationRules", std::move(aggregationRules));
                 }
 
-                jsonProjections.PushBack(jsonProjection);
+                jsonProjections.PushBack(std::move(jsonProjection));
             }
 
-            _document.AddMember("projections", jsonProjections);
+            _document.AddMember("projections", std::move(jsonProjections));
         }
 
         // First element in the data array is a scheme for the remaining elements
@@ -160,11 +160,11 @@ template <size_t ColumnCount, size_t PathElementCount> class ReportBuilder : pub
                 dataSchema.PushBack(SerializeString(cd._name));
             }
 
-            _dataArray.PushBack(dataSchema);
+            _dataArray.PushBack(std::move(dataSchema));
         }
     }
 
-    ~ReportBuilder() { _document.AddMember("data", _dataArray); }
+    ~ReportBuilder() { _document.AddMember("data", std::move(_dataArray)); }
 
     void AppendRow(const Path& path, const Location& location, const Tuple& columnValues)
     {
@@ -180,10 +180,10 @@ template <size_t ColumnCount, size_t PathElementCount> class ReportBuilder : pub
                 jsonPathElement.AddMember("name", SerializeString(s));
                 jsonPathElement.AddMember("type", SerializeString(_pathElementNames[i]));
 
-                jsonPathElementArray.PushBack(jsonPathElement);
+                jsonPathElementArray.PushBack(std::move(jsonPathElement));
             }
 
-            row.PushBack(jsonPathElementArray);
+            row.PushBack(std::move(jsonPathElementArray));
         }
 
         const std::string filePath = LocationToString(location, false, "", false);
@@ -200,7 +200,7 @@ template <size_t ColumnCount, size_t PathElementCount> class ReportBuilder : pub
             row.PushBack(JsonValue(value));
         }
 
-        _dataArray.PushBack(row);
+        _dataArray.PushBack(std::move(row));
     }
 
   private:

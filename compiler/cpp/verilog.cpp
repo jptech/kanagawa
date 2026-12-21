@@ -637,7 +637,7 @@ class VerilogCompiler
                 constantBit.AddMember("offset", rtlMap.SerializeSizeT(offset));
                 constantBit.AddMember("value", rtlMap.SerializeSizeT(valueInt));
 
-                _jsonArray.PushBack(constantBit);
+                _jsonArray.PushBack(std::move(constantBit));
             }
 
             {
@@ -724,11 +724,11 @@ public:
 
     ~VerilogCompiler()
     {
-        _rtlMap.AddMember("debug_signals", _jsonDebugSignals);
-        _rtlMap.AddMember("constant_signals", _jsonConstantSignals);
-        _rtlMap.AddMember("global_variables", _jsonGlobalVariables);
-        _rtlMap.AddMember("fifos", _jsonFifos);
-        _rtlMap.AddMember("loop_generators", _jsonLoopGenerators);
+        _rtlMap.AddMember("debug_signals", std::move(_jsonDebugSignals));
+        _rtlMap.AddMember("constant_signals", std::move(_jsonConstantSignals));
+        _rtlMap.AddMember("global_variables", std::move(_jsonGlobalVariables));
+        _rtlMap.AddMember("fifos", std::move(_jsonFifos));
+        _rtlMap.AddMember("loop_generators", std::move(_jsonLoopGenerators));
     }
 
     // RAII class to emit // coverage {off,on}
@@ -1380,7 +1380,7 @@ public:
         JsonValue jsonNet = JsonValue::CreateObject();
         jsonNet.AddMember("name", _rtlMap.SerializeString(varName));
         jsonNet.AddMember("width", _rtlMap.SerializeSizeT(varWidth));
-        jsonNets.PushBack(jsonNet);
+        jsonNets.PushBack(std::move(jsonNet));
     }
 
     // Uniquely describes the module for a single global register
@@ -4305,7 +4305,7 @@ public:
                             AddNetToJson("genblk1.fifo_ptrs.usedw_nxt", usedw_width, jsonNets);
                             AddNetToJson("genblk1.fifo_ptrs.usedw_out", usedw_width, jsonNets);
                         }
-                        jsonFifo.AddMember("nets", jsonNets);
+                        jsonFifo.AddMember("nets", std::move(jsonNets));
                     }
 
                     {
@@ -4432,7 +4432,7 @@ public:
                         }
                     }
 
-                    jsonFifo.AddMember("top_level_signals", jsonTopLevelNets);
+                    jsonFifo.AddMember("top_level_signals", std::move(jsonTopLevelNets));
 
                     // Write information describing ranges of bits in the fifo
                     JsonValue jsonRanges = JsonValue::CreateArray();
@@ -4448,9 +4448,9 @@ public:
                         jsonRanges.PushBack(jsonRange);
                     }
 
-                    jsonFifo.AddMember("named_ranges", jsonRanges);
+                    jsonFifo.AddMember("named_ranges", std::move(jsonRanges));
 
-                    _jsonFifos.PushBack(jsonFifo);
+                    _jsonFifos.PushBack(std::move(jsonFifo));
 
                     if (!hasDebugChecks)
                     {
@@ -5237,9 +5237,9 @@ public:
                          jsonNets);
             AddNetToJson("thread_counter.thread_count_data_next.thread_id_minus_one_reached", 1, jsonNets);
             AddNetToJson("thread_counter.thread_id_out", loopGenerator._counterWidth, jsonNets);
-            jsonLoopGenerator.AddMember("nets", jsonNets);
-            jsonLoopGenerator.AddMember("top_level_signals", jsonTopLevelNets);
-            _jsonLoopGenerators.PushBack(jsonLoopGenerator);
+            jsonLoopGenerator.AddMember("nets", std::move(jsonNets));
+            jsonLoopGenerator.AddMember("top_level_signals", std::move(jsonTopLevelNets));
+            _jsonLoopGenerators.PushBack(std::move(jsonLoopGenerator));
         }
 
         return loopGeneratorMap;
@@ -7438,7 +7438,7 @@ public:
             }
         }
 
-        _rtlMap.AddMember("basic_blocks", jsonBasicBlocks);
+        _rtlMap.AddMember("basic_blocks", std::move(jsonBasicBlocks));
 
         basicBlocksTimer.Stop();
 
@@ -8137,7 +8137,7 @@ private:
                                   c_basicBlockControlWidth, true, jsonPorts, true,
                                   WritePortCirctBehavior::Add_NoPipeline);
 
-            jsonBasicBlock.AddMember("ports", jsonPorts);
+            jsonBasicBlock.AddMember("ports", std::move(jsonPorts));
         }
 
         {
@@ -8181,12 +8181,12 @@ private:
             assert(_compileContext._batchAssignments.Empty());
         }
 
-        jsonBasicBlock.AddMember("debug_signals", jsonBasicBlockDebugSignals);
-        jsonBasicBlock.AddMember("debug_instances", jsonBasicBlockDebugInstances);
-        jsonBasicBlock.AddMember("constant_signals", jsonBasicBlockConstantSignals);
-        jsonBasicBlock.AddMember("unused_signals", jsonBasicBlockUnusedSignals);
+        jsonBasicBlock.AddMember("debug_signals", std::move(jsonBasicBlockDebugSignals));
+        jsonBasicBlock.AddMember("debug_instances", std::move(jsonBasicBlockDebugInstances));
+        jsonBasicBlock.AddMember("constant_signals", std::move(jsonBasicBlockConstantSignals));
+        jsonBasicBlock.AddMember("unused_signals", std::move(jsonBasicBlockUnusedSignals));
 
-        jsonBasicBlocks.PushBack(jsonBasicBlock);
+        jsonBasicBlocks.PushBack(std::move(jsonBasicBlock));
 
         _compileContext = CompileContext{};
     }
@@ -11433,7 +11433,7 @@ private:
         debugSignal.AddMember("container", _rtlMap.SerializeString(container));
         debugSignal.AddMember("name", _rtlMap.SerializeString(signal));
 
-        _jsonDebugSignals.PushBack(debugSignal);
+        _jsonDebugSignals.PushBack(std::move(debugSignal));
     }
 
     void AddBasicBlockDebugSignal(const std::string &name)
@@ -11444,7 +11444,7 @@ private:
 
         debugSignal.AddMember("name", _rtlMap.SerializeString(name));
 
-        _compileContext._basicBlockDebugSignals->PushBack(debugSignal);
+        _compileContext._basicBlockDebugSignals->PushBack(std::move(debugSignal));
     }
 
     void AddBasicBlockDebugInstance(const std::string &name)
@@ -11455,7 +11455,7 @@ private:
 
         debugInstance.AddMember("name", _rtlMap.SerializeString(name));
 
-        _compileContext._basicBlockDebugInstances->PushBack(debugInstance);
+        _compileContext._basicBlockDebugInstances->PushBack(std::move(debugInstance));
     }
 
     void OpenCirctBasicBlock()

@@ -93,10 +93,23 @@ class JsonValue
         AsObject()[key] = value;
     }
 
+    // kgrust: the same, without copying a value the caller is done with
+    void AddMember(const std::string& key, JsonValue&& value)
+    {
+        assert(IsObject());
+        AsObject()[key] = std::move(value);
+    }
+
     void PushBack(const JsonValue& value)
     {
         assert(IsArray());
         AsArray().push_back(value);
+    }
+
+    void PushBack(JsonValue&& value)
+    {
+        assert(IsArray());
+        AsArray().push_back(std::move(value));
     }
 
     // Compatibility method for RapidJSON replacement
@@ -105,9 +118,106 @@ class JsonValue
     // Serialization with 4-space indentation
     std::string ToString(bool pretty = true, int indent = 0) const
     {
-        std::ostringstream ss;
-        WriteToStream(ss, pretty, indent);
-        return ss.str();
+        std::string result;
+        AppendTo(result, pretty, indent);
+        return result;
+    }
+
+    // kgrust: WriteToStream's bytes, appended to a string. WriteToStream
+    // formatted through an ostream, and escaped every string through an
+    // ostringstream of its own; this appends directly (the rare non-integer
+    // number still goes through upstream's ostream formatting).
+    void AppendTo(std::string& out, bool pretty = true, int indent = 0) const
+    {
+        switch (GetType())
+        {
+        case Type::Null:
+            out += "null";
+            break;
+        case Type::Bool:
+            out += (AsBool() ? "true" : "false");
+            break;
+        case Type::Number:
+            {
+                double num = AsNumber();
+                if (num == static_cast<long long>(num))
+                {
+                    out += std::to_string(static_cast<long long>(num));
+                }
+                else
+                {
+                    std::ostringstream ss;
+                    WriteToStream(ss, pretty, indent);
+                    out += ss.str();
+                }
+            }
+            break;
+        case Type::String:
+            out += '"';
+            AppendEscaped(out, AsString());
+            out += '"';
+            break;
+        case Type::Object:
+            {
+                const JsonObject& obj = AsObject();
+                out += '{';
+                if (pretty && !obj.empty())
+                {
+                    out += '\n';
+                    bool first = true;
+                    for (const auto& pair : obj)
+                    {
+                        if (!first)
+                        {
+                            out += ",\n";
+                        }
+                        first = false;
+                        AppendIndent(out, indent + 1);
+                        out += '"';
+                        AppendEscaped(out, pair.first);
+                        out += "\": ";
+                        pair.second.AppendTo(out, pretty, indent + 1);
+                    }
+                    out += '\n';
+                    AppendIndent(out, indent);
+                }
+                out += '}';
+            }
+            break;
+        case Type::Array:
+            {
+                const JsonArray& arr = AsArray();
+                out += '[';
+                if (pretty && !arr.empty())
+                {
+                    out += '\n';
+                    for (size_t i = 0; i < arr.size(); ++i)
+                    {
+                        if (i > 0)
+                        {
+                            out += ",\n";
+                        }
+                        AppendIndent(out, indent + 1);
+                        arr[i].AppendTo(out, pretty, indent + 1);
+                    }
+                    out += '\n';
+                    AppendIndent(out, indent);
+                }
+                else if (!arr.empty())
+                {
+                    for (size_t i = 0; i < arr.size(); ++i)
+                    {
+                        if (i > 0)
+                        {
+                            out += ",";
+                        }
+                        arr[i].AppendTo(out, pretty, indent + 1);
+                    }
+                }
+                out += ']';
+            }
+            break;
+        }
     }
 
     void WriteToStream(std::ostream& os, bool pretty = true, int indent = 0) const
@@ -224,6 +334,80 @@ class JsonValue
 
   private:
     std::variant<std::nullptr_t, bool, double, std::string, JsonObject, JsonArray> _value;
+
+    static void AppendIndent(std::string& out, int indent)
+    {
+        if (indent > 0)
+        {
+            out.append(static_cast<size_t>(indent) * 4, ' ');
+        }
+    }
+
+    // EscapeString's bytes, appended
+    static void AppendEscaped(std::string& out, const std::string& str)
+    {
+        static const char hexDigits[] = "0123456789abcdef";
+
+        size_t clean = 0; // start of the run of characters copied as they are
+
+        for (size_t i = 0; i < str.size(); ++i)
+        {
+            const char c = str[i];
+            const char* escape = nullptr;
+
+            switch (c)
+            {
+            case '\"':
+                escape = "\\\"";
+                break;
+            case '\\':
+                escape = "\\\\";
+                break;
+            case '/':
+                escape = "\\/";
+                break;
+            case '\b':
+                escape = "\\b";
+                break;
+            case '\f':
+                escape = "\\f";
+                break;
+            case '\n':
+                escape = "\\n";
+                break;
+            case '\r':
+                escape = "\\r";
+                break;
+            case '\t':
+                escape = "\\t";
+                break;
+            default:
+                if (static_cast<unsigned char>(c) >= 0x20)
+                {
+                    continue;
+                }
+                break;
+            }
+
+            out.append(str, clean, i - clean);
+            clean = i + 1;
+
+            if (escape)
+            {
+                out += escape;
+            }
+            else
+            {
+                // as `ss << "\\u" << std::hex << std::setw(4) << std::setfill('0') << int(c)`, c < 0x20
+                const int value = static_cast<int>(c);
+                out += "\\u00";
+                out += hexDigits[(value >> 4) & 0xf];
+                out += hexDigits[value & 0xf];
+            }
+        }
+
+        out.append(str, clean, std::string::npos);
+    }
 
     void WriteIndent(std::ostream& os, int indent) const
     {
