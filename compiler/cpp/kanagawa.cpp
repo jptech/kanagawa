@@ -3,7 +3,105 @@
 
 #include "pch.h"
 
+#include <iomanip>
+#include <sys/resource.h>
+
 volatile bool g_continueDebug = false;
+
+// kgrust: KG_BACKEND_TIMING=1 reports, on stderr, where a build's time goes per compiled module: the "Compilation
+// times" table sums every module's timers by name, so it cannot say what the default pass (compiled in full, then
+// discarded) costs against the exports. Off unless set; with it off nothing is measured or printed.
+namespace
+{
+struct TimingSnapshot
+{
+    std::chrono::steady_clock::time_point _wall;
+    double _cpu;
+    std::map<std::string, double> _stages;
+
+    static double ProcessCpuSeconds()
+    {
+        rusage ru = {};
+        getrusage(RUSAGE_SELF, &ru);
+
+        return static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
+               1e-6 * static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+    }
+
+    static TimingSnapshot Take(const Compiler& compiler)
+    {
+        return TimingSnapshot{std::chrono::steady_clock::now(), ProcessCpuSeconds(), compiler.GetCompileStageTimes()};
+    }
+};
+
+// One stderr line per span: wall and process CPU, then the timers that moved during it, largest first
+void ReportTiming(const Compiler& compiler, const std::string& what, const TimingSnapshot& begin)
+{
+    const TimingSnapshot end = TimingSnapshot::Take(compiler);
+
+    std::vector<std::pair<double, std::string>> moved;
+
+    for (const auto& p : end._stages)
+    {
+        const auto it = begin._stages.find(p.first);
+        const double delta = p.second - (it == begin._stages.end() ? 0.0 : it->second);
+
+        if (delta >= 0.0005)
+        {
+            moved.emplace_back(delta, p.first);
+        }
+    }
+
+    std::stable_sort(moved.begin(), moved.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    std::ostringstream str;
+    str << std::fixed << std::setprecision(4) << "kg-timing: " << what << " wall "
+        << std::chrono::duration<double>(end._wall - begin._wall).count() << " cpu " << (end._cpu - begin._cpu);
+
+    for (const auto& m : moved)
+    {
+        str << " | " << m.second << " " << m.first;
+    }
+
+    std::cerr << str.str() << "\n" << std::flush;
+}
+
+// Reports the span from construction to destruction; allocates nothing unless enabled (allocation patterns reach
+// the output: GlobalDataPropagation orders basic blocks by address)
+class ModuleTimingReport
+{
+  public:
+    ModuleTimingReport(const Compiler& compiler, const bool enabled, const CompiledModule* const module)
+        : _compiler(compiler), _enabled(enabled), _module(module)
+    {
+        if (_enabled)
+        {
+            _begin = TimingSnapshot::Take(compiler);
+        }
+    }
+
+    ~ModuleTimingReport()
+    {
+        if (_enabled)
+        {
+            const std::string what = !_module                 ? std::string("front (before the first module)")
+                                     : _module->_isDefaultPass ? "default pass " + _module->_moduleName
+                                                               : "export " + _module->_moduleName;
+
+            ReportTiming(_compiler, what, _begin);
+        }
+    }
+
+  private:
+    ModuleTimingReport(const ModuleTimingReport&);
+    ModuleTimingReport& operator=(const ModuleTimingReport&);
+
+    const Compiler& _compiler;
+    const bool _enabled;
+    const CompiledModule* const _module;
+    TimingSnapshot _begin;
+};
+} // namespace
 
 API BOOL Codegen(const char* backend, const char* output, const char* res, const char* dgml, const char* dgmlDetailed,
                  ParseTreeNodePtr root)
@@ -51,6 +149,20 @@ API BOOL Codegen(const char* backend, const char* output, const char* res, const
     {
         Compiler& compiler = *g_compiler;
 
+        const bool reportTiming = kg::EnvSwitch("KG_BACKEND_TIMING");
+
+        if (reportTiming)
+        {
+            std::cerr << std::fixed << std::setprecision(4)
+                      << "kg-timing: before Codegen cpu " << TimingSnapshot::ProcessCpuSeconds() << "\n";
+        }
+
+        std::optional<ModuleTimingReport> frontTiming;
+        if (reportTiming)
+        {
+            frontTiming.emplace(compiler, reportTiming, nullptr);
+        }
+
         std::unique_ptr<CompileTimer> outerCt = std::make_unique<CompileTimer>(compiler, "Middle-end (inclusive)");
 
         compiler.SetRoot(root, compileToVerilog);
@@ -97,9 +209,13 @@ API BOOL Codegen(const char* backend, const char* output, const char* res, const
         // will be destroyed at the end of the corresponding CompiledModule
         compiler.MarkPermanentNodes();
 
+        frontTiming.reset();
+
         // Iterate over all compiled modules, generating back-end output
         for (const CompiledModule& moduleToCompile : compiledModules)
         {
+            const ModuleTimingReport moduleTiming(compiler, reportTiming, &moduleToCompile);
+
             // Reset compiler data structures between compilations
             compiler.Reset(moduleToCompile);
 

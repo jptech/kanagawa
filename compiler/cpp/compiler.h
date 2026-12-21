@@ -150,6 +150,9 @@ class Compiler
 
     void PrintCompileTime(std::ostream& str);
 
+    // kgrust: for KG_BACKEND_TIMING's per-module report (kanagawa.cpp)
+    const std::map<std::string, double>& GetCompileStageTimes() const { return _compileStageTimeSeconds; }
+
     FunctionInstanceEnumerator& GetFunctionInstanceEnumerator();
 
     void RenameStaticLocals();
