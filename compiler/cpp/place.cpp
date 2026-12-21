@@ -98,6 +98,9 @@ int32_t FloatToIntClamped(const float x, const float bound)
     return result;
 }
 
+// Rows of the pairwise force loop whose sums run side by side (Placement::Run)
+static const size_t c_placementRowBlock = 8;
+
 size_t Placement::Run(const Parameters& parameters)
 {
     const auto startTime = std::chrono::high_resolution_clock::now();
@@ -135,6 +138,10 @@ size_t Placement::Run(const Parameters& parameters)
     std::vector<float> deltaX(_nodeCount, 0.0f);
     std::vector<float> deltaY(_nodeCount, 0.0f);
 
+    // A block of rows of the pairwise push terms (see "For each pair of nodes")
+    std::vector<float> scaledX(c_placementRowBlock * _nodeCount, 0.0f);
+    std::vector<float> scaledY(c_placementRowBlock * _nodeCount, 0.0f);
+
     for (size_t iterationIndex = 0; iterationIndex < parameters._numIterations; iterationIndex++)
     {
         // Set deltas to zero
@@ -169,30 +176,118 @@ size_t Placement::Run(const Parameters& parameters)
         }
 
         // For each pair of nodes
-        for (size_t i = 0; i < _nodeCount; i++)
+        //
+        // kgrust: the same floating-point operations on the same values, in the same order per accumulator,
+        // rearranged so that most of the work vectorizes. Upstream's loop was, for i ascending and each j > i:
+        //   deltaX[i] += scaled(i, j); deltaX[j] -= scaled(i, j)
+        // so deltaX[k] receives, in this order: the edge terms, then -scaled(i, k) for i = 0 .. k-1, then
+        // +scaled(k, j) for j = k+1 .. n-1. Here rows are taken c_placementRowBlock at a time. First, row by row,
+        // each term is computed and subtracted from deltaX[j] (j > i: each element once per row, rows in order),
+        // and kept. Then each row of the block adds its kept terms to deltaX[i], j ascending. Row i's additions
+        // only need the subtractions of rows before i, all of which are done by then, and no later row of the block
+        // subtracts from deltaX[i] (they touch j > i' > i only), so every accumulator sees upstream's sequence.
+        // The rows' additions are independent chains, run side by side (float addition is not associative, so each
+        // chain stays serial). Each term comes from the same source expressions (Vec2::Diff, Vec2::Length,
+        // InvCubeForce, Vec2::Scale), so the compiler contracts Length into the same fused multiply-add.
         {
-            const Vec2 posI = GetNodePosition(i);
+            const size_t n = _nodeCount;
+            const float* __restrict const xs = _x.data();
+            const float* __restrict const ys = _y.data();
+            float* __restrict const dxs = deltaX.data();
+            float* __restrict const dys = deltaY.data();
+            const float pushStrength = parameters._pushStrength;
 
-            for (size_t j = (i + 1); j < _nodeCount; j++)
+            for (size_t blockBegin = 0; blockBegin < n; blockBegin += c_placementRowBlock)
             {
-                const Vec2 posJ = GetNodePosition(j);
+                const size_t blockRows = std::min<size_t>(c_placementRowBlock, n - blockBegin);
 
-                const Vec2 jMinusI = Vec2::Diff(posJ, posI);
+                for (size_t r = 0; r < blockRows; r++)
+                {
+                    const size_t i = blockBegin + r;
 
-                const float jMinusILength = Vec2::Length(jMinusI);
+                    float* __restrict const sxs = scaledX.data() + r * n;
+                    float* __restrict const sys = scaledY.data() + r * n;
 
-                // Push nodes apart - inv quadratic force
-                // And extra jMinusILength term is added to counteract the fact that
-                // Thee scale of jMinusI already has the length factored in
-                const float strength = -InvCubeForce(parameters._pushStrength, jMinusILength);
+                    const Vec2 posI(xs[i], ys[i]);
 
-                const Vec2 scaled = Vec2::Scale(jMinusI, strength);
+                    for (size_t j = (i + 1); j < n; j++)
+                    {
+                        const Vec2 posJ(xs[j], ys[j]);
 
-                deltaX[i] += scaled._x;
-                deltaY[i] += scaled._y;
+                        const Vec2 jMinusI = Vec2::Diff(posJ, posI);
 
-                deltaX[j] -= scaled._x;
-                deltaY[j] -= scaled._y;
+                        const float jMinusILength = Vec2::Length(jMinusI);
+
+                        // Push nodes apart - inv quadratic force
+                        // And extra jMinusILength term is added to counteract the fact that
+                        // Thee scale of jMinusI already has the length factored in
+                        const float strength = -InvCubeForce(pushStrength, jMinusILength);
+
+                        const Vec2 scaled = Vec2::Scale(jMinusI, strength);
+
+                        sxs[j] = scaled._x;
+                        sys[j] = scaled._y;
+
+                        dxs[j] -= scaled._x;
+                        dys[j] -= scaled._y;
+                    }
+                }
+
+                float sumX[c_placementRowBlock];
+                float sumY[c_placementRowBlock];
+
+                for (size_t r = 0; r < blockRows; r++)
+                {
+                    sumX[r] = dxs[blockBegin + r];
+                    sumY[r] = dys[blockBegin + r];
+                }
+
+                // The triangle: row r's terms start at j = blockBegin + r + 1
+                const size_t fullFrom = std::min<size_t>(blockBegin + blockRows, n);
+
+                for (size_t j = blockBegin + 1; j < fullFrom; j++)
+                {
+                    for (size_t r = 0; r < blockRows; r++)
+                    {
+                        if (j > blockBegin + r)
+                        {
+                            sumX[r] += scaledX[r * n + j];
+                            sumY[r] += scaledY[r * n + j];
+                        }
+                    }
+                }
+
+                if (blockRows == c_placementRowBlock)
+                {
+                    const float* __restrict const sxs = scaledX.data();
+                    const float* __restrict const sys = scaledY.data();
+
+                    for (size_t j = fullFrom; j < n; j++)
+                    {
+                        for (size_t r = 0; r < c_placementRowBlock; r++)
+                        {
+                            sumX[r] += sxs[r * n + j];
+                            sumY[r] += sys[r * n + j];
+                        }
+                    }
+                }
+                else
+                {
+                    for (size_t j = fullFrom; j < n; j++)
+                    {
+                        for (size_t r = 0; r < blockRows; r++)
+                        {
+                            sumX[r] += scaledX[r * n + j];
+                            sumY[r] += scaledY[r * n + j];
+                        }
+                    }
+                }
+
+                for (size_t r = 0; r < blockRows; r++)
+                {
+                    dxs[blockBegin + r] = sumX[r];
+                    dys[blockBegin + r] = sumY[r];
+                }
             }
         }
 
