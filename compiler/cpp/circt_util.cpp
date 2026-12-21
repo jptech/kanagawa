@@ -2986,11 +2986,12 @@ std::string MlirModule::Generate()
     // pm.enableTiming();
 
     // The pass manager's verification of every pass's result: upstream's
-    // default, here only with KG_BACKEND_VERIFY. Without it, the result of
-    // the whole pipeline is verified once (below), so that invalid IR from a
-    // pass is still rejected with upstream's message (though with the
-    // diagnostics of the final module rather than those of the first pass
-    // that broke it).
+    // default, here only with KG_BACKEND_VERIFY. Without it, the module is
+    // verified before ExportVerilog and after it, so that invalid IR from a
+    // pass is still rejected with upstream's message, though with the
+    // diagnostics of the module at that point rather than those of the first
+    // pass that broke it (docs/backend-notes/output-stage.md, "What is not
+    // identical").
     pm.enableVerifier(VerifyAllPasses());
 
     // MLIR's per-pass time report, printed to stdout after the pipeline runs
@@ -3035,30 +3036,47 @@ std::string MlirModule::Generate()
     pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createHWLegalizeModules());
     pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createPrettifyVerilog());
 
-    std::string generatedModule;
-    llvm::raw_string_ostream generatedModuleStr(generatedModule);
-    pm.addPass(circt::createExportVerilogPass(generatedModuleStr));
+    // Writes the module out. A pipeline of its own, so that the module can be
+    // verified in between: the exporter assumes a valid one
+    mlir::PassManager exportPm(g_compiler->GetMlirContext());
+    exportPm.enableVerifier(VerifyAllPasses());
 
-    OutputStageTimer pipelineTimer("Output: lowering and ExportVerilog (inclusive)");
-
-    if (mlir::failed(pm.run(_mlirModule)))
+    if (timingScope)
     {
-        DumpMlirOperation(_mlirModule);
-        throw std::runtime_error("CIRCT pass execution failed");
+        exportPm.enableTiming(*timingScope);
     }
 
-    pipelineTimer.Stop();
+    std::string generatedModule;
+    llvm::raw_string_ostream generatedModuleStr(generatedModule);
+    exportPm.addPass(circt::createExportVerilogPass(generatedModuleStr));
 
-    if (!VerifyAllPasses())
+    const auto check = [&](const mlir::LogicalResult result)
     {
-        OutputStageTimer finalVerifyTimer("Output: verify (after lowering)");
-
-        if (mlir::failed(mlir::verify(_mlirModule, true)))
+        if (mlir::failed(result))
         {
             DumpMlirOperation(_mlirModule);
             throw std::runtime_error("CIRCT pass execution failed");
         }
-    }
+    };
+
+    const auto verifyLowered = [&]()
+    {
+        if (!VerifyAllPasses())
+        {
+            OutputStageTimer timer("Output: verify (after lowering)");
+
+            check(mlir::verify(_mlirModule, true));
+        }
+    };
+
+    OutputStageTimer pipelineTimer("Output: lowering and ExportVerilog (inclusive)");
+
+    check(pm.run(_mlirModule));
+    verifyLowered();
+    check(exportPm.run(_mlirModule));
+    verifyLowered();
+
+    pipelineTimer.Stop();
 
     if (timingManager)
     {

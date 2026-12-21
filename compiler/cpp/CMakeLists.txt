@@ -82,6 +82,12 @@ else()
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DNDEBUG -g1 ${KG_BACKEND_CXX_FLAGS}")
 endif()
 set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2")
+# Clang's default, said aloud: placement's floats (place.cpp) round as
+# upstream's only while `a * b + c` fuses within an expression and never
+# across two.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=on")
+endif()
 
 add_library(kanagawa_lib SHARED ${CPP_SOURCES})
 set_target_properties(kanagawa_lib PROPERTIES

@@ -26,8 +26,8 @@ inline bool BackendTimingEnabled()
 
 // KG_BACKEND_VERIFY: the CIRCT pass manager verifies the result of every
 // pass of the lowering pipeline, as upstream's does. Without it, the module
-// is verified once after the whole pipeline instead (MlirModule::Generate);
-// a valid module's output is the same either way.
+// is verified before and after ExportVerilog instead (MlirModule::Generate).
+// The output is the same either way unless a CIRCT pass breaks the module.
 inline bool VerifyAllPasses()
 {
     static const bool enabled = kg::EnvSwitch("KG_BACKEND_VERIFY");
