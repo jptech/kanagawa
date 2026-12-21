@@ -2654,7 +2654,7 @@ class BitConstantSolver
     BitConstantSolver(Program& program, ControlFlowGraph& cfg, Function& function, ConstantBitMap* const constantBitMap)
         : _program(program), _cfg(cfg), _function(function), _constantBitMap(constantBitMap),
           _enumerationMode(cfg.GetEnumerationMode()), _supported(true), _didChangeIR(false), _keyWords(0),
-          _anyNonLocal(false), _stampCounter(0), _lutScratchUsed(0),
+          _anyNonLocal(false), _stampCounter(0), _currentPlans(nullptr), _planCursor(0), _lutScratchUsed(0),
           _allocateScratchLut([this](const size_t numDstBits) { return AllocateScratchLut(numDstBits); })
     {
         Prepare();
@@ -2734,6 +2734,9 @@ class BitConstantSolver
                 }
             }
 
+            _currentPlans = &block._plans;
+            _planCursor = 0;
+
             ForEachOperationForward(
                 *block._bb, [&](Operation& op) { ProcessOperation(op, false, false); }, _enumerationMode);
 
@@ -2795,6 +2798,9 @@ class BitConstantSolver
             // which is the map at the end of the block, as it does in the reference
             LoadFacts(block, nullptr, true);
 
+            _currentPlans = &block._plans;
+            _planCursor = 0;
+
             ForEachOperationForward(
                 *block._bb, [&](Operation& op) { ProcessOperation(op, true, insertLuts); }, _enumerationMode);
 
@@ -2851,6 +2857,59 @@ class BitConstantSolver
 
     static const uint32_t c_none = LocalRegisterNumbering::c_none;
 
+    // One destination bit of an operation as a lut: LutEntry, with each source resolved
+    // to a numbered register (c_none: a register that never has an entry, or not a register)
+    struct PlanEntry
+    {
+        uint64_t _table;
+        uint32_t _srcLocal[c_maxLutSources];
+        uint32_t _srcBit[c_maxLutSources];
+        uint8_t _numSources;
+
+        // Bit i: source i is not a register operand
+        uint8_t _nonRegisterSources;
+    };
+
+    enum class PlanKind : uint8_t
+    {
+        // Not seen yet
+        Unbuilt,
+
+        // Nothing beyond forgetting its destinations
+        Skip,
+
+        // Lowers to a lut, held in _planEntries
+        Lut,
+
+        // Lowers to a lut, lowered again at each evaluation (the pool is full)
+        LutUncached,
+
+        // An addition that does not lower to a lut
+        Add,
+
+        // Does not lower to a lut: no constant bit
+        None
+    };
+
+    // What does not change about an operation while the analysis runs:
+    // found at the operation's first evaluation, used at the later ones
+    struct OpPlan
+    {
+        PlanKind _kind = PlanKind::Unbuilt;
+
+        // The operation is a lut already: the final sweep reads its table again,
+        // which an earlier operation of the sweep may have rewritten (operations can share one)
+        bool _isLutOpcode = false;
+
+        // Local destination registers, in _planDstLocals
+        uint32_t _numDst = 0;
+        size_t _firstDst = 0;
+
+        // For PlanKind::Lut, in _planEntries
+        size_t _numEntries = 0;
+        size_t _firstEntry = 0;
+    };
+
     struct Edge
     {
         uint32_t _pred;
@@ -2891,6 +2950,9 @@ class BitConstantSolver
         // ... and those with at least one known bit, each with its known mask then its value mask in _factWords
         std::vector<uint32_t> _factRegs;
         std::vector<BitWord> _factWords;
+
+        // One per operation, in the order ForEachOperationForward gives them
+        std::vector<OpPlan> _plans;
     };
 
     void Prepare()
@@ -3552,11 +3614,61 @@ class BitConstantSolver
         }
     }
 
-    // The reference's evaluateLut
-    bool EvaluateLut(const Operation& inputOp)
+    // PlanEntry for the luts of an operation that LowerToLut left as (or found as) a lut
+    void AppendPlanEntries(const Operation& lutOp, std::vector<PlanEntry>& result)
     {
-        bool result = false;
+        // The numbers of the register sources
+        _srcLocal.resize(lutOp._src.size());
 
+        for (size_t i = 0; i < lutOp._src.size(); i++)
+        {
+            const SourceOperand& srcOp = lutOp._src[i];
+
+            _srcLocal[i] = (SourceOperandType::Register == srcOp.Type())
+                               ? _numbering.Find(srcOp.GetAccessedRegister()._registerIndex)
+                               : c_none;
+        }
+
+        const Lut& lut = lutOp._flags._lut;
+
+        for (size_t dstBitIndex = 0; dstBitIndex < lut._numDestinationBits; dstBitIndex++)
+        {
+            const LutEntry& lutEntry = lut._lutEntries[dstBitIndex];
+
+            assert(lutEntry._numSources <= c_maxLutSources);
+
+            PlanEntry planEntry = {};
+
+            planEntry._table = lutEntry._table;
+            planEntry._numSources = static_cast<uint8_t>(lutEntry._numSources);
+
+            for (size_t sourceIndex = 0; sourceIndex < lutEntry._numSources; sourceIndex++)
+            {
+                const size_t sourceOperandIndex = lutEntry._sourceIndices[sourceIndex];
+
+                if (SourceOperandType::Register == lutOp._src[sourceOperandIndex].Type())
+                {
+                    planEntry._srcLocal[sourceIndex] = _srcLocal[sourceOperandIndex];
+                }
+                else
+                {
+                    planEntry._srcLocal[sourceIndex] = c_none;
+                    planEntry._nonRegisterSources |= static_cast<uint8_t>(1u << sourceIndex);
+                }
+
+                // No register is this wide: a bit index that does not fit is of no register's bit
+                planEntry._srcBit[sourceIndex] = static_cast<uint32_t>(
+                    std::min<size_t>(lutEntry._sourceBit[sourceIndex], std::numeric_limits<uint32_t>::max()));
+            }
+
+            result.push_back(planEntry);
+        }
+    }
+
+    // The reference's evaluateLut, up to the lut: lowers a copy of the operation.
+    // True if it lowers; _tempOp is then the lut.
+    bool LowerCopy(const Operation& inputOp)
+    {
         // LowerToLut reads the opcode, the flags, the sign extension mask and the operands,
         // and nothing else of the operation
         _tempOp._opcode = inputOp._opcode;
@@ -3567,8 +3679,7 @@ class BitConstantSolver
 
         _lutScratchUsed = 0;
 
-        // DeepCopy is used to enable this function to modify the LUTs in _tempOp._flags._lut
-        // without modifying the original LUTs
+        // DeepCopy keeps the original LUTs out of _tempOp
         if (LowerToLut(_program, _tempOp, _allocateScratchLut, LowerToLutBehavior::DeepCopy))
         {
             assert(Opcode::Lut == _tempOp._opcode);
@@ -3576,87 +3687,18 @@ class BitConstantSolver
 
             assert(_tempOp._flags._lut._numDestinationBits == _tempOp._dst[0].Width(_program));
 
-            // The numbers of the register sources
-            _srcLocal.resize(_tempOp._src.size());
-
-            for (size_t i = 0; i < _tempOp._src.size(); i++)
-            {
-                const SourceOperand& srcOp = _tempOp._src[i];
-
-                _srcLocal[i] = (SourceOperandType::Register == srcOp.Type())
-                                   ? _numbering.Find(srcOp.GetAccessedRegister()._registerIndex)
-                                   : c_none;
-            }
-
-            // Determine if knowledge of constant input bits is helpful
-            for (size_t dstBitIndex = 0; dstBitIndex < _tempOp._flags._lut._numDestinationBits; dstBitIndex++)
-            {
-                LutLiteralValueTable lutLiteralValueTable;
-
-                bool anyOptimizationPresent = false;
-
-                const LutEntry& lutEntry = _tempOp._flags._lut._lutEntries[dstBitIndex];
-
-                for (size_t sourceIndex = 0; sourceIndex < lutEntry._numSources; sourceIndex++)
-                {
-                    const size_t sourceOperandIndex = lutEntry._sourceIndices[sourceIndex];
-
-                    const size_t sourceBitIndex = lutEntry._sourceBit[sourceIndex];
-
-                    if (SourceOperandType::Register == _tempOp._src[sourceOperandIndex].Type())
-                    {
-                        const unsigned knownValue = LookupBit(_srcLocal[sourceOperandIndex], sourceBitIndex);
-
-                        if (knownValue != 0)
-                        {
-                            lutLiteralValueTable[sourceIndex] = (knownValue == 2) ? 1ull : 0ul;
-
-                            anyOptimizationPresent = true;
-                        }
-                    }
-                }
-
-                if (anyOptimizationPresent)
-                {
-                    _optimizations.push_back(std::pair<size_t, LutLiteralValueTable>(dstBitIndex, lutLiteralValueTable));
-                }
-            }
-
-            // Modify _tempOp based on constant inputs
-            for (const auto& p : _optimizations)
-            {
-                assert(p.first < _tempOp._flags._lut._numDestinationBits);
-                LutEntry& le = _tempOp._flags._lut._lutEntries[p.first];
-
-                SetConstantLutSources(_tempOp, le, p.second);
-            }
-
-            // Determine which output bits are constant
-            for (size_t i = 0; i < _tempOp._flags._lut._numDestinationBits; i++)
-            {
-                const LutEntry& lutEntry = _tempOp._flags._lut._lutEntries[i];
-
-                if (lutEntry.IsConstantZero())
-                {
-                    SetConstantBit(i, false);
-                }
-                else if (lutEntry.IsConstantOne())
-                {
-                    SetConstantBit(i, true);
-                }
-            }
-
-            result = true;
+            return true;
         }
 
-        return result;
+        return false;
     }
 
-    // The reference's operationCb
-    void ProcessOperation(const Operation& inputOp, const bool isFinalPass, const bool allowNewLuts)
+    void BuildPlan(const Operation& inputOp, OpPlan& plan)
     {
-        // Record that nothing is known about all destination registers
+        // The destinations to forget
         bool hasFifoDst = false;
+
+        plan._firstDst = _planDstLocals.size();
 
         for (const DestinationOperand& dstOp : inputOp._dst)
         {
@@ -3667,11 +3709,9 @@ class BitConstantSolver
                 if (IsLocalRegisterType(_program._registerTable[registerIndex]._type))
                 {
                     // Prepare numbered every local register that is written
-                    const uint32_t local = _numbering.Find(registerIndex);
+                    _planDstLocals.push_back(_numbering.Find(registerIndex));
 
-                    SetBit(_keysWork.data(), local);
-
-                    ZeroFact(local);
+                    plan._numDst++;
                 }
             }
             else
@@ -3680,6 +3720,8 @@ class BitConstantSolver
                 hasFifoDst = true;
             }
         }
+
+        plan._kind = PlanKind::Skip;
 
         // Only consider operations that act on local registers
         if (!OperationUsesOnlyLocalReg(_program, inputOp))
@@ -3703,6 +3745,153 @@ class BitConstantSolver
             return;
         }
 
+        plan._isLutOpcode = (Opcode::Lut == inputOp._opcode);
+
+        if (LowerCopy(inputOp))
+        {
+            const size_t numEntries = _tempOp._flags._lut._numDestinationBits;
+
+            if ((_planEntries.size() + numEntries) <= c_maxPlanEntries)
+            {
+                plan._kind = PlanKind::Lut;
+                plan._firstEntry = _planEntries.size();
+                plan._numEntries = numEntries;
+
+                AppendPlanEntries(_tempOp, _planEntries);
+            }
+            else
+            {
+                plan._kind = PlanKind::LutUncached;
+            }
+        }
+        else
+        {
+            plan._kind = isAdd ? PlanKind::Add : PlanKind::None;
+        }
+    }
+
+    // The reference's evaluateLut, from the lut on: which destination bits are constant
+    // given the known bits of the sources, and (if asked) which known bits say so
+    void EvaluateEntries(const PlanEntry* const entries, const size_t numEntries, const bool recordOptimizations)
+    {
+        // Bit r of c_sourceIsOne[i]: source i is 1 in row r of a lut's table
+        static const uint64_t c_sourceIsOne[c_maxLutSources] = {0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull,
+                                                                0xF0F0F0F0F0F0F0F0ull, 0xFF00FF00FF00FF00ull,
+                                                                0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
+
+        for (size_t dstBitIndex = 0; dstBitIndex < numEntries; dstBitIndex++)
+        {
+            const PlanEntry& entry = entries[dstBitIndex];
+
+            const size_t numSources = entry._numSources;
+
+            // Bit i of knownMask: source i is known, and is bit i of knownValues
+            unsigned knownMask = 0;
+            unsigned knownValues = 0;
+
+            for (size_t sourceIndex = 0; sourceIndex < numSources; sourceIndex++)
+            {
+                const unsigned knownValue = LookupBit(entry._srcLocal[sourceIndex], entry._srcBit[sourceIndex]);
+
+                if (knownValue != 0)
+                {
+                    knownMask |= (1u << sourceIndex);
+
+                    if (knownValue == 2)
+                    {
+                        knownValues |= (1u << sourceIndex);
+                    }
+                }
+            }
+
+            if (knownMask != 0)
+            {
+                if (recordOptimizations)
+                {
+                    _optimizations.push_back(Optimization{dstBitIndex, knownMask, knownValues});
+                }
+
+                // What SetConstantLutSources would leave of the lut, and what IsConstantZero
+                // and IsConstantOne would say of it.
+
+                // SetConstantLutSources: a source that is not known is a register operand
+                assert(0 == (entry._nonRegisterSources & ~knownMask));
+
+                // The rows of the table that the known sources select
+                uint64_t rows = (numSources == c_maxLutSources) ? std::numeric_limits<uint64_t>::max()
+                                                                : ((1ull << (1ull << numSources)) - 1);
+
+                for (size_t sourceIndex = 0; sourceIndex < numSources; sourceIndex++)
+                {
+                    if (0 != (knownMask & (1u << sourceIndex)))
+                    {
+                        rows &= (0 != (knownValues & (1u << sourceIndex))) ? c_sourceIsOne[sourceIndex]
+                                                                          : ~c_sourceIsOne[sourceIndex];
+                    }
+                }
+
+                const uint64_t selected = entry._table & rows;
+
+                const size_t numRemainingSources = numSources - static_cast<size_t>(__builtin_popcount(knownMask));
+
+                if (selected == 0)
+                {
+                    // The new table is 0
+                    SetConstantBit(dstBitIndex, false);
+                }
+                else if ((numRemainingSources == 0) || ((numRemainingSources == 1) && (selected == rows)))
+                {
+                    // No source left and a table of 1, or one source left and a table of 3
+                    SetConstantBit(dstBitIndex, true);
+                }
+            }
+            else
+            {
+                // LutEntry::IsConstantZero and LutEntry::IsConstantOne
+                if (entry._table == 0)
+                {
+                    SetConstantBit(dstBitIndex, false);
+                }
+                else if (((0 == numSources) && (entry._table == 1)) || ((1 == numSources) && (entry._table == 3)))
+                {
+                    SetConstantBit(dstBitIndex, true);
+                }
+            }
+        }
+    }
+
+    // The reference's operationCb
+    void ProcessOperation(const Operation& inputOp, const bool isFinalPass, const bool allowNewLuts)
+    {
+        if (_planCursor == _currentPlans->size())
+        {
+            _currentPlans->emplace_back();
+        }
+
+        OpPlan& plan = (*_currentPlans)[_planCursor];
+
+        _planCursor++;
+
+        if (PlanKind::Unbuilt == plan._kind)
+        {
+            BuildPlan(inputOp, plan);
+        }
+
+        // Record that nothing is known about all destination registers
+        for (size_t i = 0; i < plan._numDst; i++)
+        {
+            const uint32_t local = _planDstLocals[plan._firstDst + i];
+
+            SetBit(_keysWork.data(), local);
+
+            ZeroFact(local);
+        }
+
+        if (PlanKind::Skip == plan._kind)
+        {
+            return;
+        }
+
         // Determine which destination bits are constant.
         // They are collected apart from the working map, because the destination can be a source.
         // (Sized for the destination when there is exactly one, which is asserted
@@ -3716,14 +3905,47 @@ class BitConstantSolver
         _constantKnown.assign(numDstWords, 0);
         _constantValue.assign(numDstWords, 0);
 
-        if (EvaluateLut(inputOp))
-        {
-        }
-        else if (isAdd)
-        {
-            assert(_optimizations.empty());
+        const bool recordOptimizations = isFinalPass && allowNewLuts;
 
+        switch (plan._kind)
+        {
+        case PlanKind::Lut:
+            if (isFinalPass && plan._isLutOpcode)
+            {
+                // The table as it is now
+                const bool lowered = LowerCopy(inputOp);
+                assert(lowered);
+
+                _scratchPlanEntries.clear();
+                AppendPlanEntries(_tempOp, _scratchPlanEntries);
+
+                EvaluateEntries(_scratchPlanEntries.data(), _scratchPlanEntries.size(), recordOptimizations);
+            }
+            else
+            {
+                EvaluateEntries(_planEntries.data() + plan._firstEntry, plan._numEntries, recordOptimizations);
+            }
+            break;
+
+        case PlanKind::LutUncached:
+        {
+            const bool lowered = LowerCopy(inputOp);
+            assert(lowered);
+
+            _scratchPlanEntries.clear();
+            AppendPlanEntries(_tempOp, _scratchPlanEntries);
+
+            EvaluateEntries(_scratchPlanEntries.data(), _scratchPlanEntries.size(), recordOptimizations);
+        }
+        break;
+
+        case PlanKind::Add:
             EvalAdd(inputOp);
+            break;
+
+        default:
+            assert(PlanKind::None == plan._kind);
+            break;
         }
 
         // Update the working map
@@ -3769,12 +3991,23 @@ class BitConstantSolver
             const bool lowerResult = LowerToLut(_program, nonConstInputOp, AllocateLut);
             assert(lowerResult);
 
-            for (const auto& p : _optimizations)
+            for (const Optimization& optimization : _optimizations)
             {
-                assert(p.first < nonConstInputOp._flags._lut._numDestinationBits);
-                LutEntry& le = nonConstInputOp._flags._lut._lutEntries[p.first];
+                assert(optimization._dstBitIndex < nonConstInputOp._flags._lut._numDestinationBits);
+                LutEntry& le = nonConstInputOp._flags._lut._lutEntries[optimization._dstBitIndex];
 
-                SetConstantLutSources(nonConstInputOp, le, p.second);
+                LutLiteralValueTable lutLiteralValueTable;
+
+                for (size_t sourceIndex = 0; sourceIndex < c_maxLutSources; sourceIndex++)
+                {
+                    if (0 != (optimization._knownMask & (1u << sourceIndex)))
+                    {
+                        lutLiteralValueTable[sourceIndex] =
+                            (0 != (optimization._knownValues & (1u << sourceIndex))) ? 1ull : 0ul;
+                    }
+                }
+
+                SetConstantLutSources(nonConstInputOp, le, lutLiteralValueTable);
             }
 
             _didChangeIR = true;
@@ -3824,13 +4057,36 @@ class BitConstantSolver
     std::vector<uint32_t> _stamp;
     uint32_t _stampCounter;
 
+    // The plans of the block being traversed, and the next operation's place in them
+    std::vector<OpPlan>* _currentPlans;
+    size_t _planCursor;
+
+    // Kept small enough that a function of any size costs a bounded amount of memory here;
+    // operations past it are lowered at each evaluation, as all were before
+    static const size_t c_maxPlanEntries = 1ull << 20;
+
+    std::vector<PlanEntry> _planEntries;
+    std::vector<uint32_t> _planDstLocals;
+
     // Per operation
     Operation _tempOp;
     std::vector<std::vector<LutEntry>> _lutScratch;
     size_t _lutScratchUsed;
     const AllocateLutFn _allocateScratchLut;
     std::vector<uint32_t> _srcLocal;
-    std::vector<std::pair<size_t, LutLiteralValueTable>> _optimizations;
+    std::vector<PlanEntry> _scratchPlanEntries;
+
+    // The known source bits that make a destination bit's lut smaller
+    struct Optimization
+    {
+        size_t _dstBitIndex;
+
+        // Bit i of _knownMask: source i of the lut is known, and is bit i of _knownValues
+        unsigned _knownMask;
+        unsigned _knownValues;
+    };
+
+    std::vector<Optimization> _optimizations;
     std::vector<BitWord> _constantKnown;
     std::vector<BitWord> _constantValue;
 };
