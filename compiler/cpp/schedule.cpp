@@ -16,11 +16,64 @@ enum class AtomicBlockSchedulingPass
     Count
 };
 
+// A schedule: for each pipeline stage, the operations that run in it
+typedef std::map<size_t, std::list<const Operation*>> schedule_t;
+
+size_t GetSchedulePipelineStageCount(const schedule_t& schedule);
+size_t ScoreSchedule(const Program& program, const schedule_t& schedule);
+bool IsGlobalRawWawHazard(const Program& program, const Operation& srcOp, const Operation& dstOp);
+
+// kgrust: debugging switches of the scheduler, read from the environment once. All are off unless set, and
+// none changes what is scheduled.
+//   KG_SCHED_VERIFY=1   check every incremental schedule against a complete scheduling pass, and its score
+//                       against ScoreSchedule; abort on the first difference
+//   KG_SCHED_FULL=1     never schedule incrementally (every trial is a complete pass)
+//   KG_SCHED_INJECT=N   treat every Nth incremental trial as if it had failed (exercises the fallback)
+struct SchedulerSwitches
+{
+    bool _verify;
+    bool _full;
+    size_t _inject;
+
+    static const SchedulerSwitches& Get()
+    {
+        static const SchedulerSwitches switches = Read();
+
+        return switches;
+    }
+
+  private:
+    static SchedulerSwitches Read()
+    {
+        SchedulerSwitches result = {};
+
+        const char* const inject = std::getenv("KG_SCHED_INJECT");
+
+        result._verify = kg::EnvSwitch("KG_SCHED_VERIFY");
+        result._full = kg::EnvSwitch("KG_SCHED_FULL");
+        result._inject = inject ? static_cast<size_t>(strtoull(inject, nullptr, 10)) : 0;
+
+        return result;
+    }
+};
+
+// Assigns the operations (nodes) of one basic block to pipeline stages, subject to constraints between pairs
+// of nodes.
+//
+// A complete pass (FullPass) visits the nodes in a fixed topological order. Each node is placed at
+// min(range.begin + delay, range.end - 1), where the range is the intersection of the constraints from the nodes
+// placed before it. A constraint may depend on the logic depth ("path length") of registers in the stage of its
+// source node at the moment the source node was placed, and on the range of its target so far. Placing a node
+// inside an atomic block can fail; then one atomic block's parameters are relaxed and the pass starts again.
+//
+// ScheduleBasicBlock retimes: it bumps the delay of one node and asks for the new schedule and its score, many
+// times. As long as passes do not fail, the schedule is a pure function of the delays, evaluated node by node in
+// the fixed order, so a trial only re-evaluates the nodes that can observe the change (PureTrial). Anything else
+// (a failed placement, an operation that would be modified) falls back to complete passes, which do exactly what
+// upstream's scheduler did, in the same order.
 class ConstraintScheduler
 {
   public:
-    const static bool _enableLogging = false;
-
     // Allowable range of pipeline stages for a node
     // (i, i+1) means that a node can only be scheduled in stage i
     struct Range
@@ -49,319 +102,1770 @@ class ConstraintScheduler
     // A node is realy just an index into a vector
     typedef size_t node_t;
 
-    // Function that maps from a specific pipeline stage that an operation is scheduled on to
-    // to a range of allowable pipeline stages
-    typedef std::function<void(const size_t srcPipelineStage, Range& range)> constraint_function_t;
-
-    /// Callback function that is called when a scheduling decision is made
-    typedef std::function<void(const node_t node, const size_t pipelineStage)> schedule_function_t;
-
-    // Maps node_t to desired delay (measured in pipeline stages) before a given node is scheduled
-    typedef std::map<node_t, size_t> delay_map_t;
-
-    struct Constraint
+    ConstraintScheduler(const Program& program, const OperationListDependencyGraph& dependencyGraph)
+        : _program(program), _dependencyGraph(dependencyGraph),
+          _logicLevelsPerPipelineStage(GetCodeGenConfig()._logicRegisterRatio), _finalized(false), _complete(false),
+          _stateValid(false), _pure(false), _pureRetry(true), _mutationCount(0), _failureCount(0), _maxStage(0),
+          _scoreRead(0), _neverReadWidth(0), _neverReadWrite(0), _savedMaxStage(0), _savedScoreRead(0),
+          _savedNeverReadWrite(0), _regStamp(0), _injectCounter(0)
     {
-        node_t _targetNode;
-        constraint_function_t _constraintFunction;
-        const char* _description;
-    };
+        // Atomic blocks are numbered densely, one per BeginAtomic operation
+        const size_t atomicBlockCount = dependencyGraph.atomicBlockIndexToBeginAtomicOp.size();
 
-    struct Node
+        _atomicBlockPassIndex.assign(atomicBlockCount, 0);
+        _atomicBlockRegisterRatio.assign(atomicBlockCount, GetCodeGenConfig()._logicRegisterRatio);
+    }
+
+    // denseSrcReg/denseDstReg: the registers read and written by the operation, for path length tracking
+    node_t AddNode(const Operation* const operation, const size_t minPipelineStage, const size_t pathLength,
+                   const std::vector<size_t>& denseSrcReg, const std::vector<size_t>& denseDstReg)
     {
-        Node()
-            : _pendingConstraints(0), _totalConstraints(0), _minPipelineStage(0), _allowedRange(Range::Infinite()),
-              _operation(nullptr)
+        assert(!_finalized);
+
+        const size_t result = _op.size();
+
+        _op.push_back(operation);
+        _minStage.push_back(minPipelineStage);
+        _pathLength.push_back(pathLength);
+        _outputRoutingDelay.push_back(static_cast<uint32_t>(GetOutputRoutingDelay(operation->_opcode)));
+
+        _srcRegBegin.push_back(static_cast<uint32_t>(_srcRegs.size()));
+        for (const size_t reg : denseSrcReg)
         {
+            _srcRegs.push_back(static_cast<uint32_t>(reg));
         }
 
-        void Reset()
+        _dstRegBegin.push_back(static_cast<uint32_t>(_dstRegs.size()));
+        for (const size_t reg : denseDstReg)
         {
-            _pendingConstraints = _totalConstraints;
-
-            _allowedRange = Range::Infinite();
-
-            _allowedRange._begin = _minPipelineStage;
+            _dstRegs.push_back(static_cast<uint32_t>(reg));
         }
 
-        // Number of constraints that have not been satisified
-        // that target this node
-        size_t _pendingConstraints;
+        // The (static) atomic blocks that contain this operation, innermost last
+        const auto it = _dependencyGraph.operationToAtomicBlockIndex.find(operation);
 
-        // Total number of constraints that target this node
-        size_t _totalConstraints;
-
-        // The first pipeline stage this node can be scheduled in
-        size_t _minPipelineStage;
-
-        // Constraints from this node to other nodes
-        std::vector<Constraint> _constraints;
-
-        // The range of pipeline stages this node can be scheduled in
-        // Each constraint can potentially restrict this range
-        Range _allowedRange;
-
-        // The operation that makes up this node
-        const Operation* _operation;
-    };
-
-    ConstraintScheduler(const Location& location) : _location(location) {}
-
-    node_t AddNode(const Operation* const operation, const size_t minPipelineStage)
-    {
-        const size_t result = _nodes.size();
-
-        Node n = {};
-
-        n._operation = operation;
-        n._minPipelineStage = minPipelineStage;
-
-        if (operation->_opcode == Opcode::BeginAtomic)
+        if (it == _dependencyGraph.operationToAtomicBlockIndex.end())
         {
-            _atomicBlockPassIndex[operation] = 0;
-            _atomicBlockRegisterRatio[operation] = GetCodeGenConfig()._logicRegisterRatio;
+            _inAtomicBlock.push_back(0);
+            _innerAtomicBlock.push_back(0);
+        }
+        else
+        {
+            _inAtomicBlock.push_back(1);
+            _innerAtomicBlock.push_back(it->second.back());
         }
 
-        _nodes.push_back(n);
+        _totalConstraints.push_back(0);
+        _outBuild.emplace_back();
 
         return result;
     }
 
-    void AddConstraint(const node_t src, const node_t dst, const constraint_function_t& constraintFunction,
-                       const char* description)
+    // True if the operation of the node is inside an atomic block
+    bool IsInAtomicBlock(const node_t node) const { return 0 != _inAtomicBlock[node]; }
+
+    // The target must be scheduled at or after (the stage of the source) + beginOffset
+    void AddOffsetConstraint(const node_t src, const node_t dst, const size_t beginOffset)
     {
-        assert(src < _nodes.size());
-        assert(dst < _nodes.size());
-        assert(src != dst);
-
-        if (_enableLogging)
-        {
-            std::cout << "AddConstraint(" << src << ", " << dst << ", " << description << ")\n";
-        }
-
-        Node& s = _nodes[src];
-        Node& d = _nodes[dst];
-
-        // Track that there is another constraint targeting the destination
-        d._totalConstraints++;
-
-        // Add the constraint to the source
         Constraint constraint = {};
 
-        constraint._targetNode = dst;
-        constraint._constraintFunction = constraintFunction;
-        constraint._description = description;
+        constraint._kind = ConstraintKind::Offset;
+        constraint._beginOffset = beginOffset;
 
-        s._constraints.push_back(constraint);
+        AddConstraint(src, dst, constraint);
     }
 
-    // Note that Schedule() can be called many times, even though constraints are added only once
-    bool Schedule(const schedule_function_t& scheduleCallback, const delay_map_t& delayMap,
-                  const size_t adjustedThreadRate, const OperationListDependencyGraph& dependencyGraph)
+    // The target must be scheduled in [(the stage of the source) + beginOffset, (the stage of the source) +
+    // endOffset)
+    void AddOffsetConstraint(const node_t src, const node_t dst, const size_t beginOffset, const size_t endOffset)
     {
-        if (_enableLogging)
+        Constraint constraint = {};
+
+        constraint._kind = ConstraintKind::OffsetWithEnd;
+        constraint._beginOffset = beginOffset;
+        constraint._endOffset = endOffset;
+
+        AddConstraint(src, dst, constraint);
+    }
+
+    // Data dependency (or type barrier) between 2 operations
+    void AddDataHazardConstraint(const node_t src, const node_t dst, const size_t inputRoutingDelay,
+                                 const bool isLoadMemoryPredicateConstraint,
+                                 const bool isExternCallPredicateConstraint)
+    {
+        DataHazard dataHazard = {};
+
+        dataHazard._srcNode = static_cast<uint32_t>(src);
+        dataHazard._dstNode = static_cast<uint32_t>(dst);
+        dataHazard._inputRoutingDelay = inputRoutingDelay;
+        dataHazard._isLoadMemoryPredicateConstraint = isLoadMemoryPredicateConstraint;
+        dataHazard._isExternCallPredicateConstraint = isExternCallPredicateConstraint;
+
+        // Registers written by the source and read by the destination
+        dataHazard._sharedRegBegin = static_cast<uint32_t>(_sharedRegs.size());
+
+        if (inputRoutingDelay > 0)
         {
-            std::cout << "Sched(" << _nodes.size() << ")\n";
-        }
-
-        // Reset all nodes - to prepare for a new schedule
-        for (Node& node : _nodes)
-        {
-            node.Reset();
-        }
-
-        // Sort nodes into those that have constraints and those that do not
-        std::list<node_t> readyNodes;
-
-        // Find all nodes that start with no constraints
-        for (node_t i = 0; i < _nodes.size(); i++)
-        {
-            const Node& n = _nodes[i];
-
-            if (0 == n._pendingConstraints)
+            for (uint32_t i = _srcRegBegin[dst]; i < SrcRegEnd(dst); i++)
             {
-                readyNodes.push_back(i);
+                bool shared = false;
+
+                for (uint32_t j = _dstRegBegin[src]; j < DstRegEnd(src); j++)
+                {
+                    if (_dstRegs[j] == _srcRegs[i])
+                    {
+                        shared = true;
+                    }
+                }
+
+                if (shared)
+                {
+                    _sharedRegs.push_back(_srcRegs[i]);
+                }
             }
         }
 
-        // Create a copy of atomic block scheduling settings to ensure that
-        // current scheduling attempt uses these values even if maps are
-        // updated during scheduling
-        auto prevAtomicBlockPassIndex = _atomicBlockPassIndex;
-        auto prevAtomicBlockRegisterRatio = _atomicBlockRegisterRatio;
+        dataHazard._sharedRegEnd = static_cast<uint32_t>(_sharedRegs.size());
 
-        size_t numScheduledNodes = 0;
+        Constraint constraint = {};
 
-        // Iterate until all nodes have been scheduled
-        while (!readyNodes.empty())
+        constraint._kind = ConstraintKind::DataHazard;
+        constraint._index = static_cast<uint32_t>(_dataHazards.size());
+
+        _dataHazards.push_back(dataHazard);
+
+        AddConstraint(src, dst, constraint);
+    }
+
+    // srcOp has a hardened output register, dstOp has a hardened input register
+    // constraintDst is scheduled at least 2 stages after src while that remains true
+    void AddHardenedRegisterConstraint(const node_t src, const node_t constraintDst, const Operation* const srcOp,
+                                       const Operation* const dstOp)
+    {
+        HardenedRegister hardenedRegister = {};
+
+        hardenedRegister._srcOp = srcOp;
+        hardenedRegister._dstOp = dstOp;
+
+        Constraint constraint = {};
+
+        constraint._kind = ConstraintKind::HardenedRegister;
+        constraint._index = static_cast<uint32_t>(_hardenedRegisters.size());
+
+        _hardenedRegisters.push_back(hardenedRegister);
+
+        AddConstraint(src, constraintDst, constraint);
+    }
+
+    // Called once, after all nodes and constraints have been added
+    // originalToDenseRegisterMap maps register table indices to the indices passed to AddNode
+    void Finalize(const std::map<size_t, size_t>& originalToDenseRegisterMap)
+    {
+        assert(!_finalized);
+        _finalized = true;
+
+        const size_t nodeCount = _op.size();
+        const size_t denseRegisterCount = originalToDenseRegisterMap.size();
+
+        _originalToDenseRegisterMap = &originalToDenseRegisterMap;
+
+        _srcRegBegin.push_back(static_cast<uint32_t>(_srcRegs.size()));
+        _dstRegBegin.push_back(static_cast<uint32_t>(_dstRegs.size()));
+
+        // Flatten constraints, keeping each node's constraints in the order they were added
+        _outBegin.resize(nodeCount + 1);
+
+        for (size_t i = 0; i < nodeCount; i++)
         {
-            std::list<node_t> newReadyNodes;
+            _outBegin[i] = static_cast<uint32_t>(_out.size());
 
-            // Schedule all nodes that have no remaining constraints targeting them
-            for (const node_t nodeIndex : readyNodes)
-            {
-                assert(nodeIndex < _nodes.size());
-                const Node& node = _nodes[nodeIndex];
-
-                assert(0 == node._pendingConstraints);
-
-                const Range& allowedRange = node._allowedRange;
-                assert(allowedRange._begin < allowedRange._end);
-
-                // Determine which pipeline stage this node will run in
-                // AllowedRange bounds the possible range
-                // delayMap indicates when some nodes should not be scheduled as soon as possible
-                const size_t desiredDelay = SafeLookup(delayMap, nodeIndex);
-
-                size_t selectedPipelineStage = std::min(allowedRange._begin + desiredDelay, allowedRange._end - 1);
-
-                assert(selectedPipelineStage >= allowedRange._begin);
-                assert(selectedPipelineStage < allowedRange._end);
-
-                if (_enableLogging)
-                {
-                    std::cout << "scheduling node: " << nodeIndex << " stage: " << selectedPipelineStage
-                              << " delay: " << desiredDelay << "\n";
-                }
-
-                // Now that the decision has been made, call the callback to notify the client
-                scheduleCallback(nodeIndex, selectedPipelineStage);
-
-                // Track atomic blocks with failing constraints
-                std::set<size_t> failingAtomicBlockIndices;
-
-                // Process all constraints that have this node as a source
-                for (const Constraint& constraint : node._constraints)
-                {
-                    assert(constraint._targetNode < _nodes.size());
-                    Node& targetNode = _nodes[constraint._targetNode];
-
-                    // Call a function to further constrain the allowed range of the target node
-                    constraint._constraintFunction(selectedPipelineStage, targetNode._allowedRange);
-
-                    if (_enableLogging)
-                    {
-                        std::cout << "constraint target: " << constraint._targetNode << " new range: ["
-                                  << targetNode._allowedRange._begin << ", " << targetNode._allowedRange._end << "] "
-                                  << constraint._description << "\n";
-                    }
-
-                    // The set of constraints cannot be satisfied
-                    if (targetNode._allowedRange._begin >= targetNode._allowedRange._end)
-                    {
-                        // Look for atomic block that contains this operation
-                        const auto operationToAtomicBlockIndexIt =
-                            dependencyGraph.operationToAtomicBlockIndex.find(targetNode._operation);
-
-                        if (operationToAtomicBlockIndexIt == dependencyGraph.operationToAtomicBlockIndex.end())
-                        {
-                            // If no atomic block contains this operation then
-                            // this operation must be a BeginAtomic op.
-                            assert(targetNode._operation->_opcode == Opcode::BeginAtomic);
-
-                            const Operation* const beginAtomicOpPointer = targetNode._operation;
-
-                            const size_t atomicBlockIndex =
-                                SafeLookup(dependencyGraph.beginAtomicOpToAtomicBlockIndex, beginAtomicOpPointer);
-
-                            failingAtomicBlockIndices.insert(atomicBlockIndex);
-                        }
-                        else
-                        {
-                            // Save all atomic blocks that contain this target node
-                            for (const size_t atomicBlockIndex : operationToAtomicBlockIndexIt->second)
-                            {
-                                failingAtomicBlockIndices.insert(atomicBlockIndex);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        assert(targetNode._pendingConstraints > 0);
-                        targetNode._pendingConstraints--;
-
-                        if (0 == targetNode._pendingConstraints)
-                        {
-                            newReadyNodes.push_back(constraint._targetNode);
-                        }
-                    }
-                }
-
-                if (!failingAtomicBlockIndices.empty())
-                {
-                    bool didChangeSchedule = false;
-
-                    // Iterate backwards through atomic block indices as a heuristic to start with inner atomics
-                    // before outer atomics (inner atomics are numbered higher than their corresponding outer atomics)
-                    std::list<const Operation*> beginAtomicOpPointers;
-                    for (auto it = failingAtomicBlockIndices.rbegin(); it != failingAtomicBlockIndices.rend(); it++)
-                    {
-                        const size_t atomicBlockIndex = *it;
-                        const Operation* const beginAtomicOpPointer =
-                            SafeLookup(dependencyGraph.atomicBlockIndexToBeginAtomicOp, atomicBlockIndex);
-                        beginAtomicOpPointers.push_back(beginAtomicOpPointer);
-
-                        const size_t previousPass = SafeLookup(prevAtomicBlockPassIndex, beginAtomicOpPointer);
-                        const size_t previousRegisterRatio =
-                            SafeLookup(prevAtomicBlockRegisterRatio, beginAtomicOpPointer);
-
-                        // Increment register ratio if not at max
-                        if (previousRegisterRatio < GetCodeGenConfig()._maxLogicRegisterRatio)
-                        {
-                            _atomicBlockRegisterRatio[beginAtomicOpPointer] = previousRegisterRatio + 1;
-
-                            didChangeSchedule = true;
-                            break;
-                        }
-                        // Increment first AtomicBlockSchedulingPass that is not at the max
-                        else if (previousPass < static_cast<size_t>(AtomicBlockSchedulingPass::Count))
-                        {
-                            _atomicBlockPassIndex[beginAtomicOpPointer] = previousPass + 1;
-
-                            didChangeSchedule = true;
-                            break;
-                        }
-                    }
-
-                    // All strategies have been tried
-                    if (!didChangeSchedule)
-                    {
-                        for (const Operation* const beginAtomicOpPointer : beginAtomicOpPointers)
-                        {
-                            g_compiler->ErrorStream(beginAtomicOpPointer->_flags._atomicBlockDesc._location,
-                                                    CompileError::BasicBlockNotSchedulable)
-                                << "[[schedule()]] constraints are impossible to satisfy";
-                        }
-                        throw std::runtime_error("Cannot schedule basic block");
-                    }
-
-                    return false;
-                }
-
-                numScheduledNodes++;
-            }
-
-            readyNodes.swap(newReadyNodes);
+            _out.insert(_out.end(), _outBuild[i].begin(), _outBuild[i].end());
         }
 
-        // All nodes should have been scheduled by this point
-        assert(readyNodes.empty());
-        assert(numScheduledNodes == _nodes.size());
+        _outBegin[nodeCount] = static_cast<uint32_t>(_out.size());
+
+        {
+            std::vector<std::vector<Constraint>> empty;
+            _outBuild.swap(empty);
+        }
+
+        // The order in which a pass places nodes. It depends only on the constraint graph:
+        // start with the nodes that no constraint targets (in node order), then repeatedly take the nodes that
+        // became ready while placing the previous group, in the order they became ready.
+        {
+            std::vector<uint32_t> pendingConstraints(_totalConstraints);
+
+            std::vector<uint32_t> readyNodes;
+            std::vector<uint32_t> newReadyNodes;
+
+            for (size_t i = 0; i < nodeCount; i++)
+            {
+                if (0 == pendingConstraints[i])
+                {
+                    readyNodes.push_back(static_cast<uint32_t>(i));
+                }
+            }
+
+            _order.reserve(nodeCount);
+
+            while (!readyNodes.empty())
+            {
+                newReadyNodes.clear();
+
+                for (const uint32_t nodeIndex : readyNodes)
+                {
+                    _order.push_back(nodeIndex);
+
+                    for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+                    {
+                        const uint32_t targetNode = _out[i]._targetNode;
+
+                        assert(pendingConstraints[targetNode] > 0);
+                        pendingConstraints[targetNode]--;
+
+                        if (0 == pendingConstraints[targetNode])
+                        {
+                            newReadyNodes.push_back(targetNode);
+                        }
+                    }
+                }
+
+                readyNodes.swap(newReadyNodes);
+            }
+
+            // All nodes should have been ordered by this point (there are no cycles)
+            assert(_order.size() == nodeCount);
+            _complete = (_order.size() == nodeCount);
+
+            _pos.assign(nodeCount, c_noNode);
+
+            for (size_t p = 0; p < _order.size(); p++)
+            {
+                _pos[_order[p]] = static_cast<uint32_t>(p);
+            }
+        }
+
+        // For each register, the nodes that write it and the nodes that read it, in placement order
+        BuildRegisterIndex(_dstRegBegin, _dstRegs, denseRegisterCount, _writerBegin, _writers);
+        BuildRegisterIndex(_srcRegBegin, _srcRegs, denseRegisterCount, _readerBegin, _readers);
+
+        _delay.assign(nodeCount, 0);
+        _stage.assign(nodeCount, 0);
+        _len.assign(nodeCount, 0);
+        _routing.assign(nodeCount, 0);
+        _range.resize(nodeCount);
+    }
+
+    // Schedules with the current delays.  For atomic blocks that contain operations with registered input/output
+    // multiple attempts may be needed
+    void ScheduleOnce()
+    {
+        assert(_finalized);
+
+        _pure = false;
+
+        bool didSchedule = false;
+
+        while (!didSchedule)
+        {
+            didSchedule = FullPass();
+        }
+    }
+
+    // Number of pipeline stages in the current schedule
+    size_t GetStageCount() const
+    {
+        size_t result = 0;
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            result = std::max(result, _stage[nodeIndex] + 1);
+        }
+
+        return result;
+    }
+
+    // The pipeline stage of a node in the current schedule
+    size_t GetStage(const node_t node) const { return _stage[node]; }
+
+    // True if the node is placed by the scheduler (always, unless the constraints are cyclic)
+    bool IsScheduled(const node_t node) const { return _pos[node] != c_noNode; }
+
+    // The current schedule, operations within a stage in the order they were placed
+    schedule_t GetSchedule() const
+    {
+        schedule_t schedule;
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            schedule[_stage[nodeIndex]].push_back(_op[nodeIndex]);
+        }
+
+        return schedule;
+    }
+
+    // Delay `node` by 1 more stage and schedule again
+    // Returns the score and stage count of the new schedule
+    // Must be followed by AcceptTrial or RejectTrial
+    void BeginTrial(const node_t node, size_t& newScore, size_t& newStageCount)
+    {
+        const SchedulerSwitches& switches = SchedulerSwitches::Get();
+
+        if (!_pure && _pureRetry && _complete && !switches._full)
+        {
+            // Try to (re)enter incremental mode: needs a schedule for the current delays that no pass could fail on
+            _pureRetry = false;
+
+            EnterPure();
+        }
+
+        ++_delay[node];
+
+        if (_pure)
+        {
+            bool ok = PureTrial(static_cast<uint32_t>(node));
+
+            if (ok && (switches._inject > 0) && (0 == (++_injectCounter % switches._inject)))
+            {
+                UndoPureTrial();
+                ok = false;
+            }
+
+            if (ok)
+            {
+                newScore = PureScore();
+                newStageCount = _maxStage + 1;
+
+                if (switches._verify)
+                {
+                    VerifyPureState("trial");
+                }
+
+                return;
+            }
+
+            // The incremental schedule is not available for these delays, PureTrial left the state as it was
+            _pure = false;
+            _pureRetry = true;
+        }
+
+        const size_t mutationCountBefore = _mutationCount;
+        const size_t failureCountBefore = _failureCount;
+
+        ScheduleOnce();
+
+        if ((mutationCountBefore != _mutationCount) || (failureCountBefore != _failureCount))
+        {
+            // Atomic block parameters (or operations) changed
+            _pureRetry = true;
+        }
+
+        const schedule_t schedule = GetSchedule();
+
+        newScore = ScoreSchedule(_program, schedule);
+        newStageCount = GetSchedulePipelineStageCount(schedule);
+    }
+
+    // Keep the delay added by BeginTrial
+    void AcceptTrial()
+    {
+        if (_pure)
+        {
+            _undoNodes.clear();
+            _undoCosts.clear();
+        }
+        else
+        {
+            // The delays changed
+            _pureRetry = true;
+        }
+    }
+
+    // Remove the delay added by BeginTrial
+    void RejectTrial(const node_t node)
+    {
+        if (_pure)
+        {
+            UndoPureTrial();
+        }
+        else
+        {
+            // The schedule in _stage is no longer the schedule of the current delays
+            _stateValid = false;
+        }
+
+        --_delay[node];
+
+        if (_pure && SchedulerSwitches::Get()._verify)
+        {
+            VerifyPureState("reject");
+        }
+    }
+
+    // Schedule with the current delays, if the current schedule is not already that
+    void Finish()
+    {
+        if (!(_pure || _stateValid))
+        {
+            ScheduleOnce();
+        }
+        else if (SchedulerSwitches::Get()._verify)
+        {
+            VerifyFullPass("finish");
+        }
+    }
+
+  private:
+    enum class ConstraintKind : uint8_t
+    {
+        // begin = srcStage + _beginOffset
+        Offset,
+        // begin = srcStage + _beginOffset, end = srcStage + _endOffset
+        OffsetWithEnd,
+        DataHazard,
+        HardenedRegister
+    };
+
+    struct Constraint
+    {
+        uint32_t _targetNode;
+        ConstraintKind _kind;
+        // Index into _dataHazards or _hardenedRegisters
+        uint32_t _index;
+        size_t _beginOffset;
+        size_t _endOffset;
+    };
+
+    struct DataHazard
+    {
+        uint32_t _srcNode;
+        uint32_t _dstNode;
+        size_t _inputRoutingDelay;
+        bool _isLoadMemoryPredicateConstraint;
+        bool _isExternCallPredicateConstraint;
+        // Range in _sharedRegs
+        uint32_t _sharedRegBegin;
+        uint32_t _sharedRegEnd;
+    };
+
+    struct HardenedRegister
+    {
+        const Operation* _srcOp;
+        const Operation* _dstOp;
+    };
+
+    // A constraint, seen from its target
+    struct InConstraint
+    {
+        uint32_t _srcNode;
+        // Index into _out
+        uint32_t _constraint;
+    };
+
+    struct NodeUndo
+    {
+        uint32_t _node;
+        uint32_t _len;
+        size_t _stage;
+    };
+
+    struct CostUndo
+    {
+        uint32_t _reg;
+        size_t _cost;
+    };
+
+    static constexpr uint32_t c_noNode = std::numeric_limits<uint32_t>::max();
+
+    // Stages at or beyond this are left to complete passes
+    static constexpr size_t c_maxPureStage = (1ull << 24);
+
+    uint32_t SrcRegEnd(const size_t node) const
+    {
+        return ((node + 1) < _srcRegBegin.size()) ? _srcRegBegin[node + 1] : static_cast<uint32_t>(_srcRegs.size());
+    }
+
+    uint32_t DstRegEnd(const size_t node) const
+    {
+        return ((node + 1) < _dstRegBegin.size()) ? _dstRegBegin[node + 1] : static_cast<uint32_t>(_dstRegs.size());
+    }
+
+    void AddConstraint(const node_t src, const node_t dst, Constraint& constraint)
+    {
+        assert(!_finalized);
+        assert(src < _op.size());
+        assert(dst < _op.size());
+        assert(src != dst);
+
+        // Track that there is another constraint targeting the destination
+        _totalConstraints[dst]++;
+
+        // Add the constraint to the source
+        constraint._targetNode = static_cast<uint32_t>(dst);
+
+        _outBuild[src].push_back(constraint);
+    }
+
+    // For each register: the placed nodes that list it in regs, in placement order, each node once
+    void BuildRegisterIndex(const std::vector<uint32_t>& regBegin, const std::vector<uint32_t>& regs,
+                            const size_t denseRegisterCount, std::vector<uint32_t>& indexBegin,
+                            std::vector<uint32_t>& index) const
+    {
+        std::vector<uint32_t> lastNode(denseRegisterCount, c_noNode);
+
+        indexBegin.assign(denseRegisterCount + 1, 0);
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            for (uint32_t i = regBegin[nodeIndex]; i < regBegin[nodeIndex + 1]; i++)
+            {
+                const uint32_t reg = regs[i];
+
+                if (lastNode[reg] != nodeIndex)
+                {
+                    lastNode[reg] = nodeIndex;
+                    indexBegin[reg + 1]++;
+                }
+            }
+        }
+
+        for (size_t reg = 0; reg < denseRegisterCount; reg++)
+        {
+            indexBegin[reg + 1] += indexBegin[reg];
+        }
+
+        index.resize(indexBegin[denseRegisterCount]);
+
+        std::vector<uint32_t> cursor(indexBegin.begin(), indexBegin.end() - 1);
+
+        std::fill(lastNode.begin(), lastNode.end(), c_noNode);
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            for (uint32_t i = regBegin[nodeIndex]; i < regBegin[nodeIndex + 1]; i++)
+            {
+                const uint32_t reg = regs[i];
+
+                if (lastNode[reg] != nodeIndex)
+                {
+                    lastNode[reg] = nodeIndex;
+                    index[cursor[reg]++] = nodeIndex;
+                }
+            }
+        }
+    }
+
+    // The number of levels of logic from the start of pipeline stage `stage` to register `reg`,
+    // after the nodes at positions [0, boundPos) of the current pass have been placed.
+    //
+    // Placing a node in stage S sets the path length of each register it writes: to the node's own path length
+    // in stage S and, if the node has output routing delay and a registered output, to that delay in stage S+1.
+    // The most recent placement wins.
+    uint32_t PathLengthAt(const size_t stage, const uint32_t reg, const uint32_t boundPos) const
+    {
+        const uint32_t begin = _writerBegin[reg];
+
+        for (uint32_t i = _writerBegin[reg + 1]; i > begin; i--)
+        {
+            const uint32_t writer = _writers[i - 1];
+
+            if (_pos[writer] >= boundPos)
+            {
+                continue;
+            }
+
+            const size_t writerStage = _stage[writer];
+
+            if (writerStage == stage)
+            {
+                return _len[writer];
+            }
+
+            if (_routing[writer] && ((writerStage + 1) == stage))
+            {
+                return _outputRoutingDelay[writer];
+            }
+        }
+
+        return 0;
+    }
+
+    // DSP/Memory with output routing delay: the delay is accounted for in the next pipeline stage
+    // Output routing delay is ignored if output registers are disabled
+    bool HasOutputRouting(const uint32_t nodeIndex) const
+    {
+        return (_outputRoutingDelay[nodeIndex] > 0) && OperationHasRegisteredOutput(*_op[nodeIndex]);
+    }
+
+    // Input path length plus the path length of the operation itself, as stored in a path length map
+    uint32_t NodePathLength(const uint32_t nodeIndex, const uint32_t pos, const size_t pipelineStage) const
+    {
+        size_t maxSrcPathLength = 0;
+
+        for (uint32_t i = _srcRegBegin[nodeIndex]; i < _srcRegBegin[nodeIndex + 1]; i++)
+        {
+            const size_t srcPathLength = PathLengthAt(pipelineStage, _srcRegs[i], pos);
+
+            maxSrcPathLength = std::max(maxSrcPathLength, srcPathLength);
+        }
+
+        return static_cast<uint32_t>(maxSrcPathLength + _pathLength[nodeIndex]);
+    }
+
+    // Narrows the allowed range of the target of a constraint, given the stage of the source of the constraint
+    // boundPos: (the position of the source) + 1
+    // If allowMutation is false, returns false where the constraint would otherwise modify an operation
+    bool ApplyConstraint(const Constraint& constraint, const size_t srcPipelineStage, Range& allowedRange,
+                         const uint32_t boundPos, const bool allowMutation)
+    {
+        switch (constraint._kind)
+        {
+        case ConstraintKind::Offset:
+            allowedRange._begin = std::max(allowedRange._begin, srcPipelineStage + constraint._beginOffset);
+            return true;
+
+        case ConstraintKind::OffsetWithEnd:
+            allowedRange._begin = std::max(allowedRange._begin, srcPipelineStage + constraint._beginOffset);
+            allowedRange._end = std::min(allowedRange._end, srcPipelineStage + constraint._endOffset);
+            return true;
+
+        case ConstraintKind::HardenedRegister:
+        {
+            const HardenedRegister& hardenedRegister = _hardenedRegisters[constraint._index];
+
+            const Operation* const srcOp = hardenedRegister._srcOp;
+            const Operation* const dstOp = hardenedRegister._dstOp;
+
+            // Double-check that input/output registers are still enabled
+            // if scheduling previously failed for a containing atomic block
+            // then the operations may have been modified to disable hardened registers
+            const bool srcHasRegisteredOutput = OperationHasRegisteredOutput(*srcOp);
+            const bool dstHasRegisteredInput = OperationHasRegisteredInput(*dstOp);
+
+            const bool srcHasHardenedOutput = srcHasRegisteredOutput && OpcodeUsesHardenedRegisters(srcOp->_opcode);
+            const bool dstHasHardenedInput = dstHasRegisteredInput && OpcodeUsesHardenedRegisters(dstOp->_opcode);
+
+            if (srcHasHardenedOutput && dstHasHardenedInput)
+            {
+                allowedRange._begin = std::max(allowedRange._begin, srcPipelineStage + 2);
+            }
+
+            return true;
+        }
+
+        case ConstraintKind::DataHazard:
+            return ApplyDataHazard(_dataHazards[constraint._index], srcPipelineStage, allowedRange, boundPos,
+                                   allowMutation);
+
+        default:
+            assert(false);
+            return true;
+        }
+    }
+
+    bool ApplyDataHazard(const DataHazard& dataHazard, const size_t srcPipelineStage, Range& allowedRange,
+                         const uint32_t boundPos, const bool allowMutation)
+    {
+        const Operation* const srcOp = _op[dataHazard._srcNode];
+        const Operation* const dstOp = _op[dataHazard._dstNode];
+
+        Range newConstraint = Range::Infinite();
+
+        const bool srcOperationInAtomicBlock = (0 != _inAtomicBlock[dataHazard._srcNode]);
+
+        size_t srcAtomicBlockIndex = 0;
+        if (srcOperationInAtomicBlock)
+        {
+            srcAtomicBlockIndex = _innerAtomicBlock[dataHazard._srcNode];
+        }
+
+        if (Opcode::LoadMemory == srcOp->_opcode)
+        {
+            if (srcOperationInAtomicBlock)
+            {
+                const size_t srcAtomicBlockPass = _atomicBlockPassIndex[srcAtomicBlockIndex];
+
+                if (srcAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::ReadLatencyOne))
+                {
+                    // Scheduling of this atomic block failed previous
+                    // Disable the memory output register
+                    // To relax constraints
+                    if (srcOp->_flags._loadMemory._readLatency != 1)
+                    {
+                        if (!allowMutation)
+                        {
+                            return false;
+                        }
+
+                        const_cast<Operation*>(srcOp)->_flags._loadMemory._readLatency = 1;
+
+                        _mutationCount++;
+                    }
+                }
+            }
+        }
+
+        const bool dstOperationInAtomicBlock = (0 != _inAtomicBlock[dataHazard._dstNode]);
+
+        size_t relaxedLogicLevels = _logicLevelsPerPipelineStage;
+        bool ignoreRegisterRatio = false;
+        bool ignorePathLengthExceeded = false;
+
+        if (dstOperationInAtomicBlock)
+        {
+            const size_t dstAtomicBlockIndex = _innerAtomicBlock[dataHazard._dstNode];
+
+            // Use register ratio for atomic block if src and dst are in
+            // same atomic block
+            if (srcOperationInAtomicBlock && srcAtomicBlockIndex == dstAtomicBlockIndex)
+            {
+                relaxedLogicLevels = _atomicBlockRegisterRatio[dstAtomicBlockIndex];
+                assert(relaxedLogicLevels >= _logicLevelsPerPipelineStage);
+            }
+
+            const size_t dstAtomicBlockPass = _atomicBlockPassIndex[dstAtomicBlockIndex];
+
+            // Check to see if scheduling of this atomic block failed previously
+            // and the path length or register ratio should be ignored to relax constraints
+            ignorePathLengthExceeded =
+                (dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::IgnorePathLengthExceeded));
+            ignoreRegisterRatio =
+                (dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::IgnoreRegisterRatio));
+
+            if (dataHazard._isLoadMemoryPredicateConstraint)
+            {
+                assert(Opcode::LoadMemory == dstOp->_opcode);
+
+                const RegisterDescription& memoryDesc =
+                    _program._registerTable[dstOp->_src[0].GetAccessedRegister()._registerIndex];
+
+                if ((dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::RemovePredication)) &&
+                    !memoryDesc.Memory().HasReadArbitration() && dstOp->_flags._loadMemory._isPredicated)
+                {
+                    if (!allowMutation)
+                    {
+                        return false;
+                    }
+
+                    // If no read arbitration is needed, then predication is for
+                    // power savings only, and does not affect correctness
+                    // Remove the predication if scheduling cannot
+                    // be satisified otherwise
+                    const_cast<Operation*>(dstOp)->_flags._loadMemory._isPredicated = false;
+
+                    // remove the predicate operand
+                    const_cast<Operation*>(dstOp)->_src.pop_back();
+
+                    assert(2 == dstOp->_src.size());
+
+                    _mutationCount++;
+                }
+
+                if (!dstOp->_flags._loadMemory._isPredicated)
+                {
+                    // If predication was removed previously
+                    // and this constraint is for the predicate, then
+                    // treat the constraint as a nop
+                    return true;
+                }
+            }
+            else if (dataHazard._isExternCallPredicateConstraint)
+            {
+                assert(Opcode::InlineExternalModule == dstOp->_opcode);
+                assert(dstOp->_flags._callInlineExternalModule._isPure);
+
+                if (dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::RemovePredication))
+                {
+                    if (allowMutation)
+                    {
+                        // Upstream assigns on every pass, only the first assignment modifies the operation
+                        if (!(dstOp->_src[0] == SourceOperand(1)))
+                        {
+                            _mutationCount++;
+                        }
+
+                        // Scheduling has failed with the predicate
+                        // Remove the predicate by setting it to a hard-coded 1
+                        const_cast<Operation*>(dstOp)->_src[0] = SourceOperand(1);
+                    }
+                    else if (!(dstOp->_src[0] == SourceOperand(1)))
+                    {
+                        return false;
+                    }
+                }
+
+                if (dstOp->_src[0] == SourceOperand(1))
+                {
+                    // If predication was removed previously
+                    // and this constraint is for the predicate, then
+                    // treat the constraint as a nop
+                    return true;
+                }
+            }
+        }
+
+        // Determine if the desired logic/register ratio would be exceeded if dstOp was placed in the same stage
+        // as srcOp
+        size_t maxSrcPathLength = 0;
+
+        for (uint32_t i = _srcRegBegin[dataHazard._dstNode]; i < _srcRegBegin[dataHazard._dstNode + 1]; i++)
+        {
+            const size_t srcPathLength = PathLengthAt(srcPipelineStage, _srcRegs[i], boundPos);
+
+            maxSrcPathLength = std::max(maxSrcPathLength, srcPathLength);
+        }
+
+        const size_t inputPlusOperationLength = maxSrcPathLength + _pathLength[dataHazard._dstNode];
+
+        const bool srcHasRegisteredOutput = OperationHasRegisteredOutput(*srcOp);
+        const bool dstHasRegisteredInput = OperationHasRegisteredInput(*dstOp);
+
+        const bool globalRawWawHazard = IsGlobalRawWawHazard(_program, *srcOp, *dstOp);
+
+        bool hasSlackForRouting = true;
+
+        // Input routing delay of the destination operation is ignored
+        // if the destination operation is in an atomic block
+        // because the additional constraints from routing delay
+        // may make scheduling impossible
+        if ((dataHazard._inputRoutingDelay > 0) && !dstOperationInAtomicBlock)
+        {
+            assert(dstHasRegisteredInput);
+
+            // There is a routing delay to get from the source operation
+            // to the destination operation.  Determine if there is
+            // enough slack in srcPipelineStage to account for the
+            // routing.  If there is enough slack, then the destination
+            // operation can run in srcPipelineStage + 1 Otherwise, the
+            // destination operation must run in srcPipelineStage + 2
+            for (uint32_t i = dataHazard._sharedRegBegin; i < dataHazard._sharedRegEnd; i++)
+            {
+                if ((PathLengthAt(srcPipelineStage, _sharedRegs[i], boundPos) + dataHazard._inputRoutingDelay) >
+                    relaxedLogicLevels)
+                {
+                    // There is not enough slack in srcPipelineStage to
+                    // schedule the memory/dsp in srcPipelineStage + 1
+                    hasSlackForRouting = false;
+                }
+            }
+        }
+
+        // True if the logic/register ratio threshold would be exceeded
+        const bool pathLengthExceeded = (inputPlusOperationLength > relaxedLogicLevels);
+
+        // True if other constraints (atomic block size) allow scheduling the destination operation in another
+        // pipeline stage
+        const bool canMoveToNextStage = !ignoreRegisterRatio && (allowedRange._end > (srcPipelineStage + 1));
+
+        const bool isBeginAtomic = Opcode::BeginAtomic == dstOp->_opcode;
+
+        // Data dependency requires that
+        //   The dstNode must be scheduled at a pipeline stage >= the srcNode
+        //   The logic/register ratio threshold must not be exceeded (unless this would cause the containing
+        //   atomic block max depth to be exceeded) If a producer has registered output, the consumer must run
+        //   in a pipeline stage after the producer If a consumer has registered input, it must run in a
+        //   pipeline stage after the producer If the destination is a BeginAtomic, then it must run in a fresh
+        //   pipeline stage If the producer writes to a global and the consumer reads from it or writes to it,
+        //   then the consumer must run in a pipeline stage after the producer
+        if (!hasSlackForRouting)
+        {
+            // dstop is a memory/dsp with input routing delay
+            // and there is not enough slack in srcPipelineStage to route
+            newConstraint._begin = srcPipelineStage + 2;
+        }
+        else if ((pathLengthExceeded && canMoveToNextStage) || srcHasRegisteredOutput || dstHasRegisteredInput ||
+                 globalRawWawHazard || isBeginAtomic)
+        {
+            newConstraint._begin = srcPipelineStage + 1;
+        }
+        else if (!pathLengthExceeded || ignorePathLengthExceeded)
+        {
+            newConstraint._begin = srcPipelineStage;
+        }
+        else
+        {
+            // Set impossible constraint to indicate that scheduling failed
+            newConstraint._begin = std::numeric_limits<size_t>::max();
+            newConstraint._end = 0;
+        }
+
+        // MovLatencyPlaceholder is special because it must be scheduled immediately after the producer node
+        if (dstOp->_opcode == Opcode::MovLatencyPlaceholder)
+        {
+            // Registered input and output ensure this
+            assert(newConstraint._begin == (srcPipelineStage + 1));
+            newConstraint._end = newConstraint._begin + 1;
+        }
+
+        allowedRange.Intersect(newConstraint);
 
         return true;
     }
 
-    size_t GetAtomicBlockPassIndex(const Operation* op) { return SafeLookup(_atomicBlockPassIndex, op); }
+    // One complete scheduling pass with the current delays
+    // Returns false if an atomic block could not be scheduled (its parameters have been relaxed, try again)
+    bool FullPass()
+    {
+        const size_t nodeCount = _op.size();
 
-    size_t GetAtomicBlockRegisterRatio(const Operation* op) { return SafeLookup(_atomicBlockRegisterRatio, op); }
+        // Reset all nodes - to prepare for a new schedule
+        for (size_t i = 0; i < nodeCount; i++)
+        {
+            Range& range = _range[i];
 
-  private:
-    std::vector<Node> _nodes;
+            range = Range::Infinite();
+            range._begin = _minStage[i];
+        }
 
-    std::map<const Operation*, size_t> _atomicBlockPassIndex;
+        _stateValid = false;
 
-    std::map<const Operation*, size_t> _atomicBlockRegisterRatio;
+        const size_t mutationCountBefore = _mutationCount;
 
-    Location _location;
+        const uint32_t orderSize = static_cast<uint32_t>(_order.size());
+
+        for (uint32_t pos = 0; pos < orderSize; pos++)
+        {
+            const uint32_t nodeIndex = _order[pos];
+
+            const Range& allowedRange = _range[nodeIndex];
+            assert(allowedRange._begin < allowedRange._end);
+
+            // Determine which pipeline stage this node will run in
+            // AllowedRange bounds the possible range
+            // _delay indicates when some nodes should not be scheduled as soon as possible
+            const size_t desiredDelay = _delay[nodeIndex];
+
+            const size_t selectedPipelineStage = std::min(allowedRange._begin + desiredDelay, allowedRange._end - 1);
+
+            assert(selectedPipelineStage >= allowedRange._begin);
+            assert(selectedPipelineStage < allowedRange._end);
+
+            // Now that the decision has been made, record it: the stage, and the path lengths of the registers
+            // written by the node
+            _len[nodeIndex] = NodePathLength(nodeIndex, pos, selectedPipelineStage);
+            _stage[nodeIndex] = selectedPipelineStage;
+            _routing[nodeIndex] = HasOutputRouting(nodeIndex) ? 1 : 0;
+
+            // Track atomic blocks with failing constraints
+            std::set<size_t> failingAtomicBlockIndices;
+
+            // Process all constraints that have this node as a source
+            for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+            {
+                const Constraint& constraint = _out[i];
+
+                Range& targetRange = _range[constraint._targetNode];
+
+                // Further constrain the allowed range of the target node
+                ApplyConstraint(constraint, selectedPipelineStage, targetRange, pos + 1, true);
+
+                // The set of constraints cannot be satisfied
+                if (targetRange._begin >= targetRange._end)
+                {
+                    const Operation* const targetOperation = _op[constraint._targetNode];
+
+                    // Look for atomic block that contains this operation
+                    const auto operationToAtomicBlockIndexIt =
+                        _dependencyGraph.operationToAtomicBlockIndex.find(targetOperation);
+
+                    if (operationToAtomicBlockIndexIt == _dependencyGraph.operationToAtomicBlockIndex.end())
+                    {
+                        // If no atomic block contains this operation then
+                        // this operation must be a BeginAtomic op.
+                        assert(targetOperation->_opcode == Opcode::BeginAtomic);
+
+                        const Operation* const beginAtomicOpPointer = targetOperation;
+
+                        const size_t atomicBlockIndex =
+                            SafeLookup(_dependencyGraph.beginAtomicOpToAtomicBlockIndex, beginAtomicOpPointer);
+
+                        failingAtomicBlockIndices.insert(atomicBlockIndex);
+                    }
+                    else
+                    {
+                        // Save all atomic blocks that contain this target node
+                        for (const size_t atomicBlockIndex : operationToAtomicBlockIndexIt->second)
+                        {
+                            failingAtomicBlockIndices.insert(atomicBlockIndex);
+                        }
+                    }
+                }
+            }
+
+            if (!failingAtomicBlockIndices.empty())
+            {
+                _failureCount++;
+
+                bool didChangeSchedule = false;
+
+                // Iterate backwards through atomic block indices as a heuristic to start with inner atomics
+                // before outer atomics (inner atomics are numbered higher than their corresponding outer atomics)
+                std::list<const Operation*> beginAtomicOpPointers;
+                for (auto it = failingAtomicBlockIndices.rbegin(); it != failingAtomicBlockIndices.rend(); it++)
+                {
+                    const size_t atomicBlockIndex = *it;
+                    const Operation* const beginAtomicOpPointer =
+                        SafeLookup(_dependencyGraph.atomicBlockIndexToBeginAtomicOp, atomicBlockIndex);
+                    beginAtomicOpPointers.push_back(beginAtomicOpPointer);
+
+                    const size_t previousPass = _atomicBlockPassIndex[atomicBlockIndex];
+                    const size_t previousRegisterRatio = _atomicBlockRegisterRatio[atomicBlockIndex];
+
+                    // Increment register ratio if not at max
+                    if (previousRegisterRatio < GetCodeGenConfig()._maxLogicRegisterRatio)
+                    {
+                        _atomicBlockRegisterRatio[atomicBlockIndex] = previousRegisterRatio + 1;
+
+                        didChangeSchedule = true;
+                        break;
+                    }
+                    // Increment first AtomicBlockSchedulingPass that is not at the max
+                    else if (previousPass < static_cast<size_t>(AtomicBlockSchedulingPass::Count))
+                    {
+                        _atomicBlockPassIndex[atomicBlockIndex] = previousPass + 1;
+
+                        didChangeSchedule = true;
+                        break;
+                    }
+                }
+
+                // All strategies have been tried
+                if (!didChangeSchedule)
+                {
+                    for (const Operation* const beginAtomicOpPointer : beginAtomicOpPointers)
+                    {
+                        g_compiler->ErrorStream(beginAtomicOpPointer->_flags._atomicBlockDesc._location,
+                                                CompileError::BasicBlockNotSchedulable)
+                            << "[[schedule()]] constraints are impossible to satisfy";
+                    }
+                    throw std::runtime_error("Cannot schedule basic block");
+                }
+
+                return false;
+            }
+        }
+
+        // The schedule is a function of the delays alone if no operation was modified while computing it
+        _stateValid = (mutationCountBefore == _mutationCount);
+
+        return true;
+    }
+
+    // The stage and path length of one node, from the stages and path lengths of the nodes placed before it
+    // Returns false if a complete pass would fail at this node (or modify an operation)
+    bool PureEvalNode(const uint32_t nodeIndex, size_t& stageOut, uint32_t& lenOut)
+    {
+        Range range = Range::Infinite();
+        range._begin = _minStage[nodeIndex];
+
+        // The same constraints, in the same order, as a complete pass applies to this node
+        for (uint32_t i = _inBegin[nodeIndex]; i < _inBegin[nodeIndex + 1]; i++)
+        {
+            const InConstraint& in = _in[i];
+
+            if (!ApplyConstraint(_out[in._constraint], _stage[in._srcNode], range, _pos[in._srcNode] + 1, false))
+            {
+                return false;
+            }
+
+            if (range._begin >= range._end)
+            {
+                return false;
+            }
+        }
+
+        const size_t stage = std::min(range._begin + _delay[nodeIndex], range._end - 1);
+
+        // Bound what the incremental bookkeeping indexes by stage
+        if (stage >= c_maxPureStage)
+        {
+            return false;
+        }
+
+        stageOut = stage;
+        lenOut = NodePathLength(nodeIndex, _pos[nodeIndex], stage);
+
+        return true;
+    }
+
+    // Computes the schedule for the current delays without side effects, and the data needed to update it
+    // On success, sets _pure
+    void EnterPure()
+    {
+        assert(_complete);
+        assert(!_pure);
+
+        const size_t nodeCount = _op.size();
+
+        if (0 == nodeCount)
+        {
+            return;
+        }
+
+        if (_inBegin.empty())
+        {
+            // For each node, the constraints that target it, in the order a pass applies them
+            _inBegin.assign(nodeCount + 1, 0);
+
+            for (const Constraint& constraint : _out)
+            {
+                _inBegin[constraint._targetNode + 1]++;
+            }
+
+            for (size_t i = 0; i < nodeCount; i++)
+            {
+                _inBegin[i + 1] += _inBegin[i];
+            }
+
+            _in.resize(_out.size());
+
+            std::vector<uint32_t> cursor(_inBegin.begin(), _inBegin.end() - 1);
+
+            for (const uint32_t nodeIndex : _order)
+            {
+                for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+                {
+                    InConstraint& in = _in[cursor[_out[i]._targetNode]++];
+
+                    in._srcNode = nodeIndex;
+                    in._constraint = i;
+                }
+            }
+
+            _dirty.assign((nodeCount + 63) / 64, 0);
+        }
+
+        if (!_stateValid)
+        {
+            for (const uint32_t nodeIndex : _order)
+            {
+                size_t stage = 0;
+                uint32_t len = 0;
+
+                _routing[nodeIndex] = HasOutputRouting(nodeIndex) ? 1 : 0;
+
+                if (!PureEvalNode(nodeIndex, stage, len))
+                {
+                    return;
+                }
+
+                _stage[nodeIndex] = stage;
+                _len[nodeIndex] = len;
+            }
+        }
+        else
+        {
+            for (const uint32_t nodeIndex : _order)
+            {
+                if (_stage[nodeIndex] >= c_maxPureStage)
+                {
+                    return;
+                }
+            }
+        }
+
+        BuildScoreData();
+
+        // Number of nodes in each stage
+        _maxStage = 0;
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            _maxStage = std::max(_maxStage, _stage[nodeIndex]);
+        }
+
+        _stageNodeCount.assign(_maxStage + 2, 0);
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            _stageNodeCount[_stage[nodeIndex]]++;
+        }
+
+        // Cost of each register
+        const size_t denseRegisterCount = _regCost.size();
+
+        _scoreRead = 0;
+        _neverReadWidth = 0;
+        _neverReadWrite = 0;
+
+        for (size_t reg = 0; reg < denseRegisterCount; reg++)
+        {
+            const size_t cost = RegCost(static_cast<uint32_t>(reg));
+
+            _regCost[reg] = cost;
+
+            if (_scoreReaderBegin[reg] != _scoreReaderBegin[reg + 1])
+            {
+                _scoreRead += cost;
+            }
+            else if (_scoreWriter[reg] != c_noNode)
+            {
+                _neverReadWidth += _regWidth[reg];
+                _neverReadWrite += cost;
+            }
+        }
+
+        _undoNodes.clear();
+        _undoCosts.clear();
+
+        _stateValid = true;
+        _pure = true;
+
+        if (SchedulerSwitches::Get()._verify)
+        {
+            VerifyPureState("enter");
+        }
+    }
+
+    // Registers that ScoreSchedule counts, from the operations as they are now
+    void BuildScoreData()
+    {
+        const size_t nodeCount = _op.size();
+        const size_t denseRegisterCount = _originalToDenseRegisterMap->size();
+
+        if (_regMark.size() != denseRegisterCount)
+        {
+            _regWidth.assign(denseRegisterCount, 0);
+            _regIsLocal.assign(denseRegisterCount, 0);
+
+            for (const auto& p : *_originalToDenseRegisterMap)
+            {
+                _regWidth[p.second] = _program._registerTable[p.first]._width;
+                _regIsLocal[p.second] = IsLocalRegister(_program, p.first) ? 1 : 0;
+            }
+
+            _regMark.assign(denseRegisterCount, 0);
+            _regStamp = 0;
+        }
+
+        _regCost.assign(denseRegisterCount, 0);
+        _scoreWriter.assign(denseRegisterCount, c_noNode);
+
+        _scoreSrcBegin.assign(nodeCount + 1, 0);
+        _scoreDstBegin.assign(nodeCount + 1, 0);
+        _scoreSrc.clear();
+        _scoreDst.clear();
+
+        for (size_t nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++)
+        {
+            const Operation* const op = _op[nodeIndex];
+
+            _scoreSrcBegin[nodeIndex] = static_cast<uint32_t>(_scoreSrc.size());
+            _scoreDstBegin[nodeIndex] = static_cast<uint32_t>(_scoreDst.size());
+
+            for (const SourceOperand& srcOp : op->_src)
+            {
+                if (SourceOperandType::Register == srcOp.Type())
+                {
+                    const size_t reg =
+                        SafeLookup(*_originalToDenseRegisterMap, srcOp.GetAccessedRegister()._registerIndex);
+
+                    if (_regIsLocal[reg])
+                    {
+                        _scoreSrc.push_back(static_cast<uint32_t>(reg));
+                    }
+                }
+            }
+
+            for (const DestinationOperand& destOp : op->_dst)
+            {
+                const size_t reg =
+                    SafeLookup(*_originalToDenseRegisterMap, destOp.GetAccessedRegister()._registerIndex);
+
+                if (_regIsLocal[reg])
+                {
+                    // ScoreSchedule accepts 1 write per local register
+                    assert(_scoreWriter[reg] == c_noNode);
+
+                    _scoreDst.push_back(static_cast<uint32_t>(reg));
+                    _scoreWriter[reg] = static_cast<uint32_t>(nodeIndex);
+                }
+            }
+        }
+
+        _scoreSrcBegin[nodeCount] = static_cast<uint32_t>(_scoreSrc.size());
+        _scoreDstBegin[nodeCount] = static_cast<uint32_t>(_scoreDst.size());
+
+        // For each register, the nodes that read it
+        _scoreReaderBegin.assign(denseRegisterCount + 1, 0);
+
+        for (const uint32_t reg : _scoreSrc)
+        {
+            _scoreReaderBegin[reg + 1]++;
+        }
+
+        for (size_t reg = 0; reg < denseRegisterCount; reg++)
+        {
+            _scoreReaderBegin[reg + 1] += _scoreReaderBegin[reg];
+        }
+
+        _scoreReaders.resize(_scoreSrc.size());
+
+        std::vector<uint32_t> cursor(_scoreReaderBegin.begin(), _scoreReaderBegin.end() - 1);
+
+        for (size_t nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++)
+        {
+            for (uint32_t i = _scoreSrcBegin[nodeIndex]; i < _scoreSrcBegin[nodeIndex + 1]; i++)
+            {
+                _scoreReaders[cursor[_scoreSrc[i]]++] = static_cast<uint32_t>(nodeIndex);
+            }
+        }
+    }
+
+    // The contribution of 1 register to the score of the current schedule (see ScoreSchedule):
+    // For a register that is read: (last stage where it is read - stage where it is written) * width
+    // For a register that is written and never read: (stage where it is written) * width.  ScoreSchedule assumes
+    // such a register is read in the stage after the last one, PureScore accounts for that.
+    // Arithmetic is modulo 2^64, as in ScoreSchedule
+    size_t RegCost(const uint32_t reg) const
+    {
+        const uint32_t writer = _scoreWriter[reg];
+
+        const uint32_t readerBegin = _scoreReaderBegin[reg];
+        const uint32_t readerEnd = _scoreReaderBegin[reg + 1];
+
+        if (readerBegin != readerEnd)
+        {
+            size_t readPipelineStage = 0;
+
+            for (uint32_t i = readerBegin; i < readerEnd; i++)
+            {
+                readPipelineStage = std::max(readPipelineStage, _stage[_scoreReaders[i]]);
+            }
+
+            // If a register has no writes, assume it is written in the first stage (will come from input fifo)
+            const size_t writePipelineStage = (writer == c_noNode) ? 0 : _stage[writer];
+
+            return (readPipelineStage - writePipelineStage) * _regWidth[reg];
+        }
+        else if (writer != c_noNode)
+        {
+            return _stage[writer] * _regWidth[reg];
+        }
+        else
+        {
+            return 0;
+        }
+    }
+
+    // The score of the current schedule, equal to ScoreSchedule
+    size_t PureScore() const { return _scoreRead + ((_maxStage + 1) * _neverReadWidth) - _neverReadWrite; }
+
+    void MarkDirty(const uint32_t pos, uint32_t& lastDirtyPos)
+    {
+        _dirty[pos >> 6] |= (1ull << (pos & 63));
+
+        lastDirtyPos = std::max(lastDirtyPos, pos);
+    }
+
+    // Updates the schedule after the delay of 1 node changed
+    // Returns false (and leaves the schedule as it was) if a complete pass with the new delays would fail
+    bool PureTrial(const uint32_t changedNode)
+    {
+        assert(_undoNodes.empty());
+        assert(_undoCosts.empty());
+
+        const uint32_t firstPos = _pos[changedNode];
+
+        uint32_t lastDirtyPos = firstPos;
+
+        MarkDirty(firstPos, lastDirtyPos);
+
+        bool ok = true;
+
+        uint32_t pos = firstPos;
+
+        // Re-evaluate, in placement order, each node that could observe a change
+        for (; pos <= lastDirtyPos; pos++)
+        {
+            const uint64_t word = _dirty[pos >> 6] >> (pos & 63);
+
+            if (0 == word)
+            {
+                // Nothing else is marked in this word
+                pos |= 63;
+                continue;
+            }
+
+            if (0 == (word & 1))
+            {
+                continue;
+            }
+
+            _dirty[pos >> 6] &= ~(1ull << (pos & 63));
+
+            const uint32_t nodeIndex = _order[pos];
+
+            size_t stage = 0;
+            uint32_t len = 0;
+
+            if (!PureEvalNode(nodeIndex, stage, len))
+            {
+                ok = false;
+                break;
+            }
+
+            if ((stage != _stage[nodeIndex]) || (len != _len[nodeIndex]))
+            {
+                NodeUndo undo = {};
+
+                undo._node = nodeIndex;
+                undo._stage = _stage[nodeIndex];
+                undo._len = _len[nodeIndex];
+
+                _undoNodes.push_back(undo);
+
+                _stage[nodeIndex] = stage;
+                _len[nodeIndex] = len;
+
+                // The targets of this node's constraints see its stage
+                for (uint32_t i = _outBegin[nodeIndex]; i < _outBegin[nodeIndex + 1]; i++)
+                {
+                    MarkDirty(_pos[_out[i]._targetNode], lastDirtyPos);
+                }
+
+                // Nodes placed later that read a register written by this node see its stage and path length
+                for (uint32_t i = _dstRegBegin[nodeIndex]; i < _dstRegBegin[nodeIndex + 1]; i++)
+                {
+                    const uint32_t reg = _dstRegs[i];
+
+                    const uint32_t readerBegin = _readerBegin[reg];
+
+                    for (uint32_t j = _readerBegin[reg + 1]; j > readerBegin; j--)
+                    {
+                        const uint32_t readerPos = _pos[_readers[j - 1]];
+
+                        if (readerPos <= pos)
+                        {
+                            break;
+                        }
+
+                        MarkDirty(readerPos, lastDirtyPos);
+                    }
+                }
+            }
+        }
+
+        if (!ok)
+        {
+            // Clear the remaining marks
+            for (uint32_t i = (pos >> 6); i <= (lastDirtyPos >> 6); i++)
+            {
+                _dirty[i] = 0;
+            }
+
+            RestoreNodes();
+
+            return false;
+        }
+
+        // Update the score and the stage count
+        _savedMaxStage = _maxStage;
+        _savedScoreRead = _scoreRead;
+        _savedNeverReadWrite = _neverReadWrite;
+
+        _regStamp++;
+
+        _affectedRegs.clear();
+
+        for (const NodeUndo& undo : _undoNodes)
+        {
+            const uint32_t nodeIndex = undo._node;
+
+            const size_t stage = _stage[nodeIndex];
+
+            if (stage == undo._stage)
+            {
+                continue;
+            }
+
+            if (stage >= _stageNodeCount.size())
+            {
+                _stageNodeCount.resize(stage + 2, 0);
+            }
+
+            assert(_stageNodeCount[undo._stage] > 0);
+            _stageNodeCount[undo._stage]--;
+            _stageNodeCount[stage]++;
+
+            _maxStage = std::max(_maxStage, stage);
+
+            for (uint32_t i = _scoreSrcBegin[nodeIndex]; i < _scoreSrcBegin[nodeIndex + 1]; i++)
+            {
+                MarkAffectedReg(_scoreSrc[i]);
+            }
+
+            for (uint32_t i = _scoreDstBegin[nodeIndex]; i < _scoreDstBegin[nodeIndex + 1]; i++)
+            {
+                MarkAffectedReg(_scoreDst[i]);
+            }
+        }
+
+        while (0 == _stageNodeCount[_maxStage])
+        {
+            assert(_maxStage > 0);
+            _maxStage--;
+        }
+
+        for (const uint32_t reg : _affectedRegs)
+        {
+            const size_t oldCost = _regCost[reg];
+            const size_t newCost = RegCost(reg);
+
+            if (oldCost != newCost)
+            {
+                CostUndo undo = {};
+
+                undo._reg = reg;
+                undo._cost = oldCost;
+
+                _undoCosts.push_back(undo);
+
+                _regCost[reg] = newCost;
+
+                if (_scoreReaderBegin[reg] != _scoreReaderBegin[reg + 1])
+                {
+                    _scoreRead += (newCost - oldCost);
+                }
+                else
+                {
+                    _neverReadWrite += (newCost - oldCost);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    void MarkAffectedReg(const uint32_t reg)
+    {
+        if (_regMark[reg] != _regStamp)
+        {
+            _regMark[reg] = _regStamp;
+            _affectedRegs.push_back(reg);
+        }
+    }
+
+    // Puts back the stage and path length of the nodes changed by PureTrial
+    void RestoreNodes()
+    {
+        for (const NodeUndo& undo : _undoNodes)
+        {
+            _stage[undo._node] = undo._stage;
+            _len[undo._node] = undo._len;
+        }
+
+        _undoNodes.clear();
+    }
+
+    // Reverts a successful PureTrial
+    void UndoPureTrial()
+    {
+        for (const NodeUndo& undo : _undoNodes)
+        {
+            const size_t stage = _stage[undo._node];
+
+            if (stage != undo._stage)
+            {
+                _stageNodeCount[stage]--;
+                _stageNodeCount[undo._stage]++;
+            }
+        }
+
+        RestoreNodes();
+
+        for (const CostUndo& undo : _undoCosts)
+        {
+            _regCost[undo._reg] = undo._cost;
+        }
+
+        _undoCosts.clear();
+
+        _maxStage = _savedMaxStage;
+        _scoreRead = _savedScoreRead;
+        _neverReadWrite = _savedNeverReadWrite;
+    }
+
+    // KG_SCHED_VERIFY: the incremental state must be what a complete pass computes
+    void VerifyPureState(const char* const what)
+    {
+        const size_t pureScore = PureScore();
+        const size_t pureStageCount = _maxStage + 1;
+
+        VerifyFullPass(what);
+
+        const schedule_t schedule = GetSchedule();
+
+        const size_t score = ScoreSchedule(_program, schedule);
+        const size_t stageCount = GetSchedulePipelineStageCount(schedule);
+
+        if ((score != pureScore) || (stageCount != pureStageCount))
+        {
+            std::cerr << "KG_SCHED_VERIFY(" << what << "): score " << pureScore << " stages " << pureStageCount
+                      << ", complete pass: score " << score << " stages " << stageCount << "\n";
+            abort();
+        }
+
+        for (size_t reg = 0; reg < _regCost.size(); reg++)
+        {
+            if (_regCost[reg] != RegCost(static_cast<uint32_t>(reg)))
+            {
+                std::cerr << "KG_SCHED_VERIFY(" << what << "): stale cost of register " << reg << "\n";
+                abort();
+            }
+        }
+    }
+
+    // KG_SCHED_VERIFY: a complete pass with the current delays must reproduce the current schedule
+    void VerifyFullPass(const char* const what)
+    {
+        const std::vector<size_t> stage(_stage);
+        const std::vector<uint32_t> len(_len);
+        const std::vector<uint8_t> routing(_routing);
+
+        const size_t mutationCountBefore = _mutationCount;
+        const bool stateValid = _stateValid;
+
+        const bool didSchedule = FullPass();
+
+        if (!didSchedule || (mutationCountBefore != _mutationCount))
+        {
+            std::cerr << "KG_SCHED_VERIFY(" << what << "): a complete pass failed or modified an operation\n";
+            abort();
+        }
+
+        for (const uint32_t nodeIndex : _order)
+        {
+            if ((stage[nodeIndex] != _stage[nodeIndex]) || (len[nodeIndex] != _len[nodeIndex]) ||
+                (routing[nodeIndex] != _routing[nodeIndex]))
+            {
+                std::cerr << "KG_SCHED_VERIFY(" << what << "): node " << nodeIndex << " stage " << stage[nodeIndex]
+                          << " path length " << len[nodeIndex] << ", complete pass: stage " << _stage[nodeIndex]
+                          << " path length " << _len[nodeIndex] << "\n";
+                abort();
+            }
+        }
+
+        _stateValid = stateValid;
+    }
+
+    const Program& _program;
+    const OperationListDependencyGraph& _dependencyGraph;
+    const size_t _logicLevelsPerPipelineStage;
+
+    const std::map<size_t, size_t>* _originalToDenseRegisterMap = nullptr;
+
+    bool _finalized;
+
+    // True if every node is placed by a pass
+    bool _complete;
+
+    // True if _stage/_len/_routing hold the schedule of the current delays,
+    // and a complete pass would reproduce it without failing or modifying an operation
+    bool _stateValid;
+
+    // True while the schedule is maintained incrementally (implies _stateValid)
+    bool _pure;
+
+    // False after EnterPure failed, until something that it depends on changes
+    bool _pureRetry;
+
+    // Number of times a pass modified an operation
+    size_t _mutationCount;
+
+    // Number of passes that failed
+    size_t _failureCount;
+
+    // Nodes (operations), in the order they appear in the basic block
+    std::vector<const Operation*> _op;
+    std::vector<size_t> _minStage;
+    std::vector<size_t> _pathLength;
+    std::vector<uint32_t> _outputRoutingDelay;
+    std::vector<uint8_t> _inAtomicBlock;
+    std::vector<size_t> _innerAtomicBlock;
+    std::vector<uint32_t> _totalConstraints;
+
+    // Registers read/written by each node (as passed to AddNode): node i owns [begin[i], begin[i+1])
+    std::vector<uint32_t> _srcRegBegin;
+    std::vector<uint32_t> _srcRegs;
+    std::vector<uint32_t> _dstRegBegin;
+    std::vector<uint32_t> _dstRegs;
+
+    // Constraints, by source node, in the order they were added
+    std::vector<std::vector<Constraint>> _outBuild;
+    std::vector<uint32_t> _outBegin;
+    std::vector<Constraint> _out;
+
+    // Constraints, by target node, in the order a pass applies them
+    std::vector<uint32_t> _inBegin;
+    std::vector<InConstraint> _in;
+
+    std::vector<DataHazard> _dataHazards;
+    std::vector<uint32_t> _sharedRegs;
+    std::vector<HardenedRegister> _hardenedRegisters;
+
+    // The order in which a pass places nodes, and the position of each node in it
+    std::vector<uint32_t> _order;
+    std::vector<uint32_t> _pos;
+
+    // For each register, the nodes that write/read it, in placement order
+    std::vector<uint32_t> _writerBegin;
+    std::vector<uint32_t> _writers;
+    std::vector<uint32_t> _readerBegin;
+    std::vector<uint32_t> _readers;
+
+    // Atomic block scheduling parameters, by atomic block index
+    std::vector<size_t> _atomicBlockPassIndex;
+    std::vector<size_t> _atomicBlockRegisterRatio;
+
+    // Desired delay (measured in pipeline stages) before each node is scheduled
+    std::vector<size_t> _delay;
+
+    // The schedule: stage of each node, path length written to its destination registers,
+    // and whether output routing delay was written to the next stage
+    std::vector<size_t> _stage;
+    std::vector<uint32_t> _len;
+    std::vector<uint8_t> _routing;
+
+    // Allowed range of each node during a complete pass
+    std::vector<Range> _range;
+
+    // Incremental scheduling: positions to re-evaluate (bit per position), and how to revert a trial
+    std::vector<uint64_t> _dirty;
+    std::vector<NodeUndo> _undoNodes;
+    std::vector<CostUndo> _undoCosts;
+
+    // Incremental scoring
+    // Local registers read/written by each node
+    std::vector<uint32_t> _scoreSrcBegin;
+    std::vector<uint32_t> _scoreSrc;
+    std::vector<uint32_t> _scoreDstBegin;
+    std::vector<uint32_t> _scoreDst;
+    // For each register: nodes that read it, the node that writes it, width, cost in the current schedule
+    std::vector<uint32_t> _scoreReaderBegin;
+    std::vector<uint32_t> _scoreReaders;
+    std::vector<uint32_t> _scoreWriter;
+    std::vector<size_t> _regWidth;
+    std::vector<uint8_t> _regIsLocal;
+    std::vector<size_t> _regCost;
+    // Number of nodes in each stage, and the last stage that has one
+    std::vector<uint32_t> _stageNodeCount;
+    size_t _maxStage;
+    // Sum of the cost of registers that are read
+    size_t _scoreRead;
+    // Registers that are written and never read: sum of widths, sum of costs
+    size_t _neverReadWidth;
+    size_t _neverReadWrite;
+
+    size_t _savedMaxStage;
+    size_t _savedScoreRead;
+    size_t _savedNeverReadWrite;
+
+    std::vector<uint32_t> _regMark;
+    uint32_t _regStamp;
+    std::vector<uint32_t> _affectedRegs;
+
+    size_t _injectCounter;
 };
 
 std::ostream& operator<<(std::ostream& str, const ConstraintScheduler::Range range)
@@ -780,8 +2284,6 @@ void PropagateAndRemovePredicateHintOperations(OperationList& operations)
     operations.remove_if(shouldRemove);
 }
 
-typedef std::map<size_t, std::list<const Operation*>> schedule_t;
-
 size_t GetSchedulePipelineStageCount(const schedule_t& schedule)
 {
     size_t result = 0;
@@ -989,9 +2491,6 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
         denseVectorOut.push_back(denseIndex);
     };
 
-    // Maps scheduled operation to pipeline stage number
-    std::map<const OperationMetaData*, size_t> opToStage;
-
     for (const Operation& operation : basicBlock._operations)
     {
         OperationMetaData operationMetaData = {};
@@ -1018,37 +2517,16 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
     assert(operationMetaDataList.size() == basicBlock._operations.size());
 
-    // Maps pipeline stage to RegPathLengthMap that defines the path length
-    // from the start of the pipeline stage to each register written by the pipeline stage
-    std::map<size_t, RegPathLengthMap> allRegPathLengthMaps;
-
-    const auto getRegPathLengthMapForStage =
-        [&allRegPathLengthMaps](const size_t stage, const size_t denseRegisterCount) -> RegPathLengthMap&
-    {
-        RegPathLengthMap& result = allRegPathLengthMaps[stage];
-        if (0 == result.size())
-        {
-            InitializeRegPathLengthMap(result, denseRegisterCount);
-        }
-
-        return result;
-    };
-
-    // Maps between scheduler nodes to operation pointers
+    // Maps operation pointers to scheduler nodes
+    // Nodes are numbered in the order operations appear in the input operation list
     std::map<const Operation*, ConstraintScheduler::node_t> operationToNode;
-    std::map<ConstraintScheduler::node_t, const OperationMetaData*> nodeToOperation;
-
-    const size_t logicLevelsPerPipelineStage = GetCodeGenConfig()._logicRegisterRatio;
 
     const OperationListDependencyGraph dependencyGraph =
         ComputeOperationListDependencyGraph(basicBlock._operations, program);
 
-    ConstraintScheduler scheduler(basicBlock._location);
+    ConstraintScheduler scheduler(program, dependencyGraph);
 
     // Add nodes to the scheduler
-    std::map<const Operation*, size_t> operationSequenceNumberMap;
-    size_t operationCount = 0;
-
     for (const OperationMetaData& op : operationMetaDataList)
     {
         // Note that {Begin,End}Atomic are added to the scheduler
@@ -1063,22 +2541,11 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                 minPipelineStage = 1;
             }
 
-            const ConstraintScheduler::node_t node = scheduler.AddNode(op._op, minPipelineStage);
+            const ConstraintScheduler::node_t node =
+                scheduler.AddNode(op._op, minPipelineStage, op._pathLength, op._denseSrcReg, op._denseDstReg);
 
-            if (ConstraintScheduler::_enableLogging)
-            {
-                std::cout << "node: " << node << " ";
-                SerializeOperation(std::cout, *op._op, program);
-                std::cout << "\n";
-            }
-
-            // update mappings between operations and nodes
+            // update mapping between operations and nodes
             SafeInsert(operationToNode, op._op, node);
-            SafeInsert(nodeToOperation, node, &op);
-
-            // Give each operation a unique ID depending on where it appears in the input operation list
-            operationSequenceNumberMap[op._op] = operationCount;
-            operationCount++;
         }
     }
 
@@ -1091,13 +2558,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
         const ConstraintScheduler::node_t srcNode = SafeLookup(operationToNode, srcOp);
 
-        const OperationMetaData* const srcOperationMetadata = SafeLookup(nodeToOperation, srcNode);
-
         for (const Operation* const dstOp : p.second)
         {
             const ConstraintScheduler::node_t dstNode = SafeLookup(operationToNode, dstOp);
-
-            const OperationMetaData* const dstOperationMetadata = SafeLookup(nodeToOperation, dstNode);
 
             const size_t inputRoutingDelay = GetInputRoutingDelay(*dstOp);
 
@@ -1140,234 +2603,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                 }
             }
 
-            const ConstraintScheduler::constraint_function_t constraintFunction =
-                [srcOperationMetadata, dstOperationMetadata, denseRegisterCount, logicLevelsPerPipelineStage, srcOp,
-                 dstOp, inputRoutingDelay, isLoadMemoryPredicateConstraint, isExternCallPredicateConstraint,
-                 &getRegPathLengthMapForStage, &program, &dependencyGraph,
-                 &scheduler](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-            {
-                ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                // Lookup the path length map for the chosen pipeline stage
-                RegPathLengthMap& selectedStagePathLengthMap =
-                    getRegPathLengthMapForStage(srcPipelineStage, denseRegisterCount);
-
-                const auto srcOperationToAtomicBlockIndexIt = dependencyGraph.operationToAtomicBlockIndex.find(srcOp);
-
-                const bool srcOperationInAtomicBlock =
-                    (srcOperationToAtomicBlockIndexIt != dependencyGraph.operationToAtomicBlockIndex.end());
-
-                size_t srcAtomicBlockIndex = 0;
-                if (srcOperationInAtomicBlock)
-                {
-                    srcAtomicBlockIndex = srcOperationToAtomicBlockIndexIt->second.back();
-                }
-
-                if (Opcode::LoadMemory == srcOp->_opcode)
-                {
-                    if (srcOperationInAtomicBlock)
-                    {
-                        const size_t srcAtomicBlockPass = scheduler.GetAtomicBlockPassIndex(
-                            SafeLookup(dependencyGraph.atomicBlockIndexToBeginAtomicOp, srcAtomicBlockIndex));
-
-                        if (srcAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::ReadLatencyOne))
-                        {
-                            // Scheduling of this atomic block failed previous
-                            // Disable the memory output register
-                            // To relax constraints
-                            const_cast<Operation*>(srcOp)->_flags._loadMemory._readLatency = 1;
-                        }
-                    }
-                }
-
-                const auto dstOperationToAtomicBlockIndexIt = dependencyGraph.operationToAtomicBlockIndex.find(dstOp);
-
-                const bool dstOperationInAtomicBlock =
-                    (dstOperationToAtomicBlockIndexIt != dependencyGraph.operationToAtomicBlockIndex.end());
-
-                size_t relaxedLogicLevels = logicLevelsPerPipelineStage;
-                bool ignoreRegisterRatio = false;
-                bool ignorePathLengthExceeded = false;
-
-                if (dstOperationInAtomicBlock)
-                {
-                    const size_t dstAtomicBlockIndex = dstOperationToAtomicBlockIndexIt->second.back();
-
-                    const Operation* const atomicOp =
-                        SafeLookup(dependencyGraph.atomicBlockIndexToBeginAtomicOp, dstAtomicBlockIndex);
-
-                    // Use register ratio for atomic block if src and dst are in
-                    // same atomic block
-                    if (srcOperationInAtomicBlock && srcAtomicBlockIndex == dstAtomicBlockIndex)
-                    {
-                        relaxedLogicLevels = scheduler.GetAtomicBlockRegisterRatio(atomicOp);
-                        assert(relaxedLogicLevels >= logicLevelsPerPipelineStage);
-                    }
-
-                    const size_t dstAtomicBlockPass = scheduler.GetAtomicBlockPassIndex(atomicOp);
-
-                    // Check to see if scheduling of this atomic block failed previously
-                    // and the path length or register ratio should be ignored to relax constraints
-                    ignorePathLengthExceeded =
-                        (dstAtomicBlockPass >=
-                         static_cast<size_t>(AtomicBlockSchedulingPass::IgnorePathLengthExceeded));
-                    ignoreRegisterRatio =
-                        (dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::IgnoreRegisterRatio));
-
-                    if (isLoadMemoryPredicateConstraint)
-                    {
-                        assert(Opcode::LoadMemory == dstOp->_opcode);
-
-                        const RegisterDescription memoryDesc =
-                            program._registerTable[dstOp->_src[0].GetAccessedRegister()._registerIndex];
-
-                        if ((dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::RemovePredication)) &&
-                            !memoryDesc.Memory().HasReadArbitration() && dstOp->_flags._loadMemory._isPredicated)
-                        {
-                            // If no read arbitration is needed, then predication is for
-                            // power savings only, and does not affect correctness
-                            // Remove the predication if scheduling cannot
-                            // be satisified otherwise
-                            const_cast<Operation*>(dstOp)->_flags._loadMemory._isPredicated = false;
-
-                            // remove the predicate operand
-                            const_cast<Operation*>(dstOp)->_src.pop_back();
-
-                            assert(2 == dstOp->_src.size());
-                        }
-
-                        if (!dstOp->_flags._loadMemory._isPredicated)
-                        {
-                            // If predication was removed previously
-                            // and this constraint is for the predicate, then
-                            // treat the constraint as a nop
-                            return;
-                        }
-                    }
-                    else if (isExternCallPredicateConstraint)
-                    {
-                        assert(Opcode::InlineExternalModule == dstOp->_opcode);
-                        assert(dstOp->_flags._callInlineExternalModule._isPure);
-
-                        if (dstAtomicBlockPass >= static_cast<size_t>(AtomicBlockSchedulingPass::RemovePredication))
-                        {
-                            // Scheduling has failed with the predicate
-                            // Remove the predicate by setting it to a hard-coded 1
-                            const_cast<Operation*>(dstOp)->_src[0] = SourceOperand(1);
-                        }
-
-                        if (dstOp->_src[0] == SourceOperand(1))
-                        {
-                            // If predication was removed previously
-                            // and this constraint is for the predicate, then
-                            // treat the constraint as a nop
-                            return;
-                        }
-                    }
-                }
-
-                // Determine if the desired logic/register ratio would be exceeded if dstOp was placed in the same stage
-                // as srcOp
-                const OperationPathLength operationPathLength = ComputeOperationPathLength(
-                    selectedStagePathLengthMap, dstOperationMetadata->_denseSrcReg, dstOperationMetadata->_pathLength);
-
-                const bool srcHasRegisteredOutput = OperationHasRegisteredOutput(*srcOp);
-                const bool dstHasRegisteredInput = OperationHasRegisteredInput(*dstOp);
-
-                const bool globalRawWawHazard = IsGlobalRawWawHazard(program, *srcOp, *dstOp);
-
-                bool hasSlackForRouting = true;
-
-                // Input routing delay of the destination operation is ignored
-                // if the destination operation is in an atomic block
-                // because the additional constraints from routing delay
-                // may make scheduling impossible
-                if ((inputRoutingDelay > 0) && !dstOperationInAtomicBlock)
-                {
-                    assert(dstHasRegisteredInput);
-
-                    // There is a routing delay to get from the source operation
-                    // to the destination operation.  Determine if there is
-                    // enough slack in srcPipelineStage to account for the
-                    // routing.  If there is enough slack, then the destination
-                    // operation can run in srcPipelineStage + 1 Otherwise, the
-                    // destination operation must run in srcPipelineStage + 2
-                    for (const size_t srcOutputRegReg : srcOperationMetadata->_denseDstReg)
-                    {
-                        for (const size_t dstInputReg : dstOperationMetadata->_denseSrcReg)
-                        {
-                            if (srcOutputRegReg == dstInputReg)
-                            {
-                                if ((selectedStagePathLengthMap[srcOutputRegReg] + inputRoutingDelay) >
-                                    relaxedLogicLevels)
-                                {
-                                    // There is not enough slack in srcPipelineStage to
-                                    // schedule the memory/dsp in srcPipelineStage + 1
-                                    hasSlackForRouting = false;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // True if the logic/register ratio threshold would be exceeded
-                const bool pathLengthExceeded = (operationPathLength._inputPlusOperationLength > relaxedLogicLevels);
-
-                // True if other constraints (atomic block size) allow scheduling the destination operation in another
-                // pipeline stage
-                const bool canMoveToNextStage = !ignoreRegisterRatio && (allowedRange._end > (srcPipelineStage + 1));
-
-                if (!canMoveToNextStage)
-                {
-                    // The only case where there should be an upper bound on pipeline stage is:
-                    // When the destination is in an atomic block
-                    assert((dependencyGraph.operationToAtomicBlockIndex.end() != dstOperationToAtomicBlockIndexIt));
-                }
-
-                const bool isBeginAtomic = Opcode::BeginAtomic == dstOp->_opcode;
-
-                // Data dependency requires that
-                //   The dstNode must be scheduled at a pipeline stage >= the srcNode
-                //   The logic/register ratio threshold must not be exceeded (unless this would cause the containing
-                //   atomic block max depth to be exceeded) If a producer has registered output, the consumer must run
-                //   in a pipeline stage after the producer If a consumer has registered input, it must run in a
-                //   pipeline stage after the producer If the destination is a BeginAtomic, then it must run in a fresh
-                //   pipeline stage If the producer writes to a global and the consumer reads from it or writes to it,
-                //   then the consumer must run in a pipeline stage after the producer
-                if (!hasSlackForRouting)
-                {
-                    // dstop is a memory/dsp with input routing delay
-                    // and there is not enough slack in srcPipelineStage to route
-                    newConstraint._begin = srcPipelineStage + 2;
-                }
-                else if ((pathLengthExceeded && canMoveToNextStage) || srcHasRegisteredOutput ||
-                         dstHasRegisteredInput || globalRawWawHazard || isBeginAtomic)
-                {
-                    newConstraint._begin = srcPipelineStage + 1;
-                }
-                else if (!pathLengthExceeded || ignorePathLengthExceeded)
-                {
-                    newConstraint._begin = srcPipelineStage;
-                }
-                else
-                {
-                    // Set impossible constraint to indicate that scheduling failed
-                    newConstraint._begin = std::numeric_limits<size_t>::max();
-                    newConstraint._end = 0;
-                }
-
-                // MovLatencyPlaceholder is special because it must be scheduled immediately after the producer node
-                if (dstOp->_opcode == Opcode::MovLatencyPlaceholder)
-                {
-                    // Registered input and output ensure this
-                    assert(newConstraint._begin == (srcPipelineStage + 1));
-                    newConstraint._end = newConstraint._begin + 1;
-                }
-
-                allowedRange.Intersect(newConstraint);
-            };
-
-            scheduler.AddConstraint(srcNode, dstNode, constraintFunction, "data hazard");
+            // See ConstraintScheduler::ApplyDataHazard
+            scheduler.AddDataHazardConstraint(srcNode, dstNode, inputRoutingDelay, isLoadMemoryPredicateConstraint,
+                                              isExternCallPredicateConstraint);
 
             const bool srcHasRegisteredOutput = OperationHasRegisteredOutput(*srcOp);
             const bool dstHasRegisteredInput = OperationHasRegisteredInput(*dstOp);
@@ -1381,29 +2619,8 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                 // of the destination are contained within the modules themselves
                 // The data traveling between them must flow through 1 level of pipeline registers
                 // in the generated code, because there is no way to the src output and dst input registers together
-                const ConstraintScheduler::constraint_function_t registerConstraintFunction =
-                    [srcOp, dstOp](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                {
-                    ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                    // Double-check that input/output registers are still enabled
-                    // if scheduling previously failed for a containing atomic block
-                    // then the operations may have been modified to disable hardened registers
-                    const bool srcHasRegisteredOutput = OperationHasRegisteredOutput(*srcOp);
-                    const bool dstHasRegisteredInput = OperationHasRegisteredInput(*dstOp);
-
-                    const bool srcHasHardenedOutput =
-                        srcHasRegisteredOutput && OpcodeUsesHardenedRegisters(srcOp->_opcode);
-                    const bool dstHasHardenedInput =
-                        dstHasRegisteredInput && OpcodeUsesHardenedRegisters(dstOp->_opcode);
-
-                    if (srcHasHardenedOutput && dstHasHardenedInput)
-                    {
-                        newConstraint._begin = srcPipelineStage + 2;
-
-                        allowedRange.Intersect(newConstraint);
-                    }
-                };
+                // (see ConstraintScheduler::ApplyConstraint: the constraint holds only while both registers
+                // are still enabled)
 
                 // If the destination is in an atomic block with update rate = 1
                 // and the source is not in the same atomic block
@@ -1468,8 +2685,8 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                     }
                 }
 
-                scheduler.AddConstraint(srcNode, registerConstraintDstNode, registerConstraintFunction,
-                                        "hardened output to input register");
+                // "hardened output to input register"
+                scheduler.AddHardenedRegisterConstraint(srcNode, registerConstraintDstNode, srcOp, dstOp);
             }
         }
     }
@@ -1493,18 +2710,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
             {
                 const Operation& otherOp = *it2;
 
-                const ConstraintScheduler::constraint_function_t constraintFunction =
-                    [](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                {
-                    ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                    newConstraint._begin = srcPipelineStage;
-
-                    allowedRange.Intersect(newConstraint);
-                };
-
-                scheduler.AddConstraint(SafeLookup(operationToNode, &otherOp), SafeLookup(operationToNode, &op),
-                                        constraintFunction, "before stage barrier");
+                // "before stage barrier": begin = srcPipelineStage
+                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, &otherOp),
+                                              SafeLookup(operationToNode, &op), 0);
             }
 
             // All following operations must run after the barrier
@@ -1515,18 +2723,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
             {
                 const Operation& otherOp = *it2;
 
-                const ConstraintScheduler::constraint_function_t constraintFunction =
-                    [](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                {
-                    ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                    newConstraint._begin = srcPipelineStage + 1;
-
-                    allowedRange.Intersect(newConstraint);
-                };
-
-                scheduler.AddConstraint(SafeLookup(operationToNode, &op), SafeLookup(operationToNode, &otherOp),
-                                        constraintFunction, "after stage barrier");
+                // "after stage barrier": begin = srcPipelineStage + 1
+                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, &op),
+                                              SafeLookup(operationToNode, &otherOp), 1);
             }
         }
     }
@@ -1583,35 +2782,16 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
             for (const Operation* op2 : operationsAfterLineNum)
             {
-                const ConstraintScheduler::constraint_function_t constraintFunction =
-                    [](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                {
-                    ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                    newConstraint._begin = srcPipelineStage;
-
-                    allowedRange.Intersect(newConstraint);
-                };
-
                 // Operations after the current line number should not be scheduled before the current line number
-                scheduler.AddConstraint(SafeLookup(operationToNode, &op), SafeLookup(operationToNode, op2),
-                                        constraintFunction, "line number");
+                // "line number": begin = srcPipelineStage
+                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, &op), SafeLookup(operationToNode, op2), 0);
 
                 if (nextLineOp)
                 {
-                    const ConstraintScheduler::constraint_function_t constraintFunction =
-                        [](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                    {
-                        ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                        newConstraint._begin = srcPipelineStage + 1;
-
-                        allowedRange.Intersect(newConstraint);
-                    };
-
                     // Operations after current line number should be scheduled before next line number
-                    scheduler.AddConstraint(SafeLookup(operationToNode, op2), SafeLookup(operationToNode, nextLineOp),
-                                            constraintFunction, "line number");
+                    // "line number": begin = srcPipelineStage + 1
+                    scheduler.AddOffsetConstraint(SafeLookup(operationToNode, op2),
+                                                  SafeLookup(operationToNode, nextLineOp), 1);
                 }
             }
 
@@ -1622,18 +2802,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
                 assert(Opcode::LineNumber == otherOp._opcode);
 
-                const ConstraintScheduler::constraint_function_t constraintFunction =
-                    [](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                {
-                    ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                    newConstraint._begin = srcPipelineStage + 1;
-
-                    allowedRange.Intersect(newConstraint);
-                };
-
-                scheduler.AddConstraint(SafeLookup(operationToNode, &op), SafeLookup(operationToNode, &otherOp),
-                                        constraintFunction, "line number");
+                // "line number": begin = srcPipelineStage + 1
+                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, &op),
+                                              SafeLookup(operationToNode, &otherOp), 1);
             }
         }
     }
@@ -1680,18 +2851,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
                 if (addConstraint)
                 {
-                    const ConstraintScheduler::constraint_function_t constraintFunction =
-                        [](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                    {
-                        ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                        newConstraint._begin = srcPipelineStage;
-
-                        allowedRange.Intersect(newConstraint);
-                    };
-
-                    scheduler.AddConstraint(SafeLookup(operationToNode, prevOp), SafeLookup(operationToNode, &op),
-                                            constraintFunction, "assert barrier");
+                    // "assert barrier": begin = srcPipelineStage
+                    scheduler.AddOffsetConstraint(SafeLookup(operationToNode, prevOp),
+                                                  SafeLookup(operationToNode, &op), 0);
                 }
             }
         }
@@ -1717,29 +2879,19 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                 // The (up to 3) atomic blocks for for atomic memory access must run back to back
                 // The _chainIndex check above validates that the 2 atomic blocks stem from the same atomic block in the
                 // source
-                const ConstraintScheduler::constraint_function_t constraintFunction =
-                    [previousEndAtomic, &op](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
+                size_t distance = 1;
+
+                if ((AtomicBlockType::MemoryLoad == previousEndAtomic->_flags._atomicBlockDesc._type) &&
+                    (AtomicBlockType::MemoryStore == op._flags._atomicBlockDesc._type))
                 {
-                    ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
+                    // Don't directly connect memory output register to memory input register
+                    distance = 2;
+                }
 
-                    size_t distance = 1;
-
-                    if ((AtomicBlockType::MemoryLoad == previousEndAtomic->_flags._atomicBlockDesc._type) &&
-                        (AtomicBlockType::MemoryStore == op._flags._atomicBlockDesc._type))
-                    {
-                        // Don't directly connect memory output register to memory input register
-                        distance = 2;
-                    }
-
-                    newConstraint._begin = srcPipelineStage + distance;
-                    newConstraint._end = newConstraint._begin + distance;
-
-                    allowedRange.Intersect(newConstraint);
-                };
-
-                scheduler.AddConstraint(SafeLookup(operationToNode, previousEndAtomic),
-                                        SafeLookup(operationToNode, operationPointer), constraintFunction,
-                                        "atomic chaining");
+                // "atomic chaining": begin = srcPipelineStage + distance, end = begin + distance
+                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, previousEndAtomic),
+                                              SafeLookup(operationToNode, operationPointer), distance,
+                                              distance + distance);
             }
 
             beginAtomicStack.push(operationPointer);
@@ -1753,22 +2905,14 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
             // Add a BeginAtomic->EndAtomic constraint to ensure
             // that the user-specified stage count is exactly honored
-            const ConstraintScheduler::constraint_function_t constraintFunction =
-                [previousBeginAtomic](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-            {
-                ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
+            // For the typical case of UpdateRate == 1, the EndAtomic is scheduled in the same stage as the
+            // BeginAtomic
+            // "begin->end atomic": begin = srcPipelineStage + updateRate - 1, end = begin + 1
+            const size_t beginToEndOffset = previousBeginAtomic->_flags._atomicBlockDesc._updateRate - 1;
 
-                // For the typical case of UpdateRate == 1, the EndAtomic is scheduled in the same stage as the
-                // BeginAtomic
-                newConstraint._begin = srcPipelineStage + previousBeginAtomic->_flags._atomicBlockDesc._updateRate - 1;
-                newConstraint._end = newConstraint._begin + 1;
-
-                allowedRange.Intersect(newConstraint);
-            };
-
-            scheduler.AddConstraint(SafeLookup(operationToNode, previousBeginAtomic),
-                                    SafeLookup(operationToNode, operationPointer), constraintFunction,
-                                    "begin->end atomic");
+            scheduler.AddOffsetConstraint(SafeLookup(operationToNode, previousBeginAtomic),
+                                          SafeLookup(operationToNode, operationPointer), beginToEndOffset,
+                                          beginToEndOffset + 1);
 
             previousEndAtomic = &op;
         }
@@ -1793,20 +2937,10 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                         // Add a constraint between the BeginAtomic and this operation
                         // This causes BeginAtomic to act as a stand-in for the whole block
                         // And the entire block does not start scheduling until the BeginAtomic is scheduled
-                        const ConstraintScheduler::constraint_function_t constraintFunction =
-                            [beginOp](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                        {
-                            ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                            newConstraint._begin = srcPipelineStage;
-                            newConstraint._end = srcPipelineStage + beginOp->_flags._atomicBlockDesc._updateRate;
-
-                            allowedRange.Intersect(newConstraint);
-                        };
-
-                        scheduler.AddConstraint(SafeLookup(operationToNode, beginOp),
-                                                SafeLookup(operationToNode, operationPointer), constraintFunction,
-                                                "begin atomic->op");
+                        // "begin atomic->op": begin = srcPipelineStage, end = srcPipelineStage + updateRate
+                        scheduler.AddOffsetConstraint(SafeLookup(operationToNode, beginOp),
+                                                      SafeLookup(operationToNode, operationPointer), 0,
+                                                      beginOp->_flags._atomicBlockDesc._updateRate);
                     }
                 }
 
@@ -1818,19 +2952,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                             SafeLookup(dependencyGraph.atomicBlockIndexToEndAtomicOp, atomicBlockIndex);
                         assert(endOp->_opcode == Opcode::EndAtomic);
 
-                        const ConstraintScheduler::constraint_function_t constraintFunction =
-                            [](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-                        {
-                            ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                            newConstraint._begin = srcPipelineStage;
-
-                            allowedRange.Intersect(newConstraint);
-                        };
-
-                        scheduler.AddConstraint(SafeLookup(operationToNode, operationPointer),
-                                                SafeLookup(operationToNode, endOp), constraintFunction,
-                                                "op->end atomic");
+                        // "op->end atomic": begin = srcPipelineStage
+                        scheduler.AddOffsetConstraint(SafeLookup(operationToNode, operationPointer),
+                                                      SafeLookup(operationToNode, endOp), 0);
                     }
                 }
             }
@@ -1902,22 +3026,11 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
                     if (forcePipelineStageForGlobalAccess)
                     {
-                        const ConstraintScheduler::constraint_function_t constraintFunction =
-                            [forcedPipelineStageOffset](const size_t srcPipelineStage,
-                                                        ConstraintScheduler::Range& allowedRange)
-                        {
-                            ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-                            newConstraint._begin = srcPipelineStage + forcedPipelineStageOffset;
-                            newConstraint._end = newConstraint._begin + 1;
-
-                            allowedRange.Intersect(newConstraint);
-                        };
-
-                        scheduler.AddConstraint(SafeLookup(operationToNode, beginOp),
-                                                SafeLookup(operationToNode, operationPointer), constraintFunction,
-                                                writeConstraint ? "global write in final stage"
-                                                                : "global read in first stage");
+                        // "global write in final stage" or "global read in first stage":
+                        // begin = srcPipelineStage + forcedPipelineStageOffset, end = begin + 1
+                        scheduler.AddOffsetConstraint(SafeLookup(operationToNode, beginOp),
+                                                      SafeLookup(operationToNode, operationPointer),
+                                                      forcedPipelineStageOffset, forcedPipelineStageOffset + 1);
                     }
                 }
             }
@@ -2055,30 +3168,23 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                         // There is no way for another thread to detect the difference between concurrent execution
                         // and sequential execution.  What is disallowed is operationPointer being scheduled before
                         // previousOperation
-                        const ConstraintScheduler::constraint_function_t constraintFunction =
-                            [previousOperation](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
+                        size_t sharedResourceOffset = 0;
+
+                        if (Opcode::BeginAtomic == previousOperation->_opcode)
                         {
-                            ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
+                            // The (previousOperation->_flags._atomicBlockDesc._updateRate - 1) is there to handle
+                            // atomic blocks with an update rate > 1 If the code contains: atomic block A (update
+                            // rate = 4), that writes to a global in the last stage followed by B: some other
+                            // operation that writes to a global Then B cannot run until the last stage of A,
+                            // otherwise the writes that B performs might be visible before the writes that A
+                            // performs
+                            sharedResourceOffset += (previousOperation->_flags._atomicBlockDesc._updateRate - 1);
+                        }
 
-                            newConstraint._begin = srcPipelineStage;
-
-                            if (Opcode::BeginAtomic == previousOperation->_opcode)
-                            {
-                                // The (previousOperation->_flags._atomicBlockDesc._updateRate - 1) is there to handle
-                                // atomic blocks with an update rate > 1 If the code contains: atomic block A (update
-                                // rate = 4), that writes to a global in the last stage followed by B: some other
-                                // operation that writes to a global Then B cannot run until the last stage of A,
-                                // otherwise the writes that B performs might be visible before the writes that A
-                                // performs
-                                newConstraint._begin += (previousOperation->_flags._atomicBlockDesc._updateRate - 1);
-                            }
-
-                            allowedRange.Intersect(newConstraint);
-                        };
-
-                        scheduler.AddConstraint(SafeLookup(operationToNode, previousOperation),
-                                                SafeLookup(operationToNode, operationPointer), constraintFunction,
-                                                "shared resource ordering");
+                        // "shared resource ordering": begin = srcPipelineStage + sharedResourceOffset
+                        scheduler.AddOffsetConstraint(SafeLookup(operationToNode, previousOperation),
+                                                      SafeLookup(operationToNode, operationPointer),
+                                                      sharedResourceOffset);
                     };
 
                     if (previousSharedWrite)
@@ -2135,17 +3241,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
         std::list<const Operation*> previousStringTableReaders;
         const Operation* previousStringTableWriter = nullptr;
 
-        const ConstraintScheduler::constraint_function_t constraintFunction =
-            [](const size_t srcPipelineStage, ConstraintScheduler::Range& allowedRange)
-        {
-            ConstraintScheduler::Range newConstraint = ConstraintScheduler::Range::Infinite();
-
-            // No need for +1 here, because string operations within a pipeline stage
-            // are ordered to avoid issues like use after free
-            newConstraint._begin = srcPipelineStage;
-
-            allowedRange.Intersect(newConstraint);
-        };
+        // String table constraints: begin = srcPipelineStage
+        // No need for +1 here, because string operations within a pipeline stage
+        // are ordered to avoid issues like use after free
 
         for (const Operation& op : basicBlock._operations)
         {
@@ -2155,16 +3253,16 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
             {
                 if (previousStringTableWriter)
                 {
-                    scheduler.AddConstraint(SafeLookup(operationToNode, previousStringTableWriter),
-                                            SafeLookup(operationToNode, operationPointer), constraintFunction,
-                                            "string table WAW");
+                    // "string table WAW"
+                    scheduler.AddOffsetConstraint(SafeLookup(operationToNode, previousStringTableWriter),
+                                                  SafeLookup(operationToNode, operationPointer), 0);
                 }
 
                 for (const Operation* const previousReader : previousStringTableReaders)
                 {
-                    scheduler.AddConstraint(SafeLookup(operationToNode, previousReader),
-                                            SafeLookup(operationToNode, operationPointer), constraintFunction,
-                                            "string table WAR");
+                    // "string table WAR"
+                    scheduler.AddOffsetConstraint(SafeLookup(operationToNode, previousReader),
+                                                  SafeLookup(operationToNode, operationPointer), 0);
                 }
 
                 previousStringTableWriter = operationPointer;
@@ -2174,9 +3272,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
             {
                 if (previousStringTableWriter)
                 {
-                    scheduler.AddConstraint(SafeLookup(operationToNode, previousStringTableWriter),
-                                            SafeLookup(operationToNode, operationPointer), constraintFunction,
-                                            "string table RAW");
+                    // "string table RAW"
+                    scheduler.AddOffsetConstraint(SafeLookup(operationToNode, previousStringTableWriter),
+                                                  SafeLookup(operationToNode, operationPointer), 0);
                 }
 
                 previousStringTableReaders.push_back(operationPointer);
@@ -2184,87 +3282,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
         }
     }
 
-    ConstraintScheduler::delay_map_t bestDelayMap;
-    schedule_t schedule;
+    scheduler.Finalize(originalToDenseRegisterMap);
 
-    // Callback that is called when an operation is assigned to a pipeline stage
-    ConstraintScheduler::schedule_function_t scheduleCallback =
-        [&](const ConstraintScheduler::node_t node, const size_t pipelineStage)
-    {
-        const OperationMetaData* const operationMetadata = SafeLookup(nodeToOperation, node);
-
-        // Update per-stage register path length maps
-        RegPathLengthMap& selectedStagePathLengthMap = getRegPathLengthMapForStage(pipelineStage, denseRegisterCount);
-
-        const OperationPathLength operationPathLength = ComputeOperationPathLength(
-            selectedStagePathLengthMap, operationMetadata->_denseSrcReg, operationMetadata->_pathLength);
-
-        UpdateRegPathLength(selectedStagePathLengthMap, operationMetadata->_denseDstReg,
-                            operationPathLength._inputPlusOperationLength);
-
-        // Remember that this operation was scheduled at the specified pipeline stage
-        schedule[pipelineStage].push_back(operationMetadata->_op);
-
-        SafeInsert(opToStage, operationMetadata, pipelineStage);
-
-        const size_t outputRoutingDelay = GetOutputRoutingDelay(operationMetadata->_op->_opcode);
-
-        if (outputRoutingDelay > 0)
-        {
-            // The scheduled operation is a DSP/Memory with output routing delay
-            // Update the RegPathLengthMap for the next pipeline stage for all
-            // destinations of the operation (to account for this delay)
-            // Output routing delay is ignored if output registers are
-            // disabled
-            if (OperationHasRegisteredOutput(*operationMetadata->_op))
-            {
-                RegPathLengthMap& nextStagePathLengthMap =
-                    getRegPathLengthMapForStage(pipelineStage + 1, denseRegisterCount);
-
-                for (const size_t registerIndex : operationMetadata->_denseDstReg)
-                {
-                    assert(nextStagePathLengthMap[registerIndex] == 0);
-
-                    nextStagePathLengthMap[registerIndex] = static_cast<uint32_t>(outputRoutingDelay);
-                }
-            }
-        }
-    };
-
-    // Function that schedules the basic block for a given delay map
-    const auto scheduleOnce = [&](const ConstraintScheduler::delay_map_t& delayMap)
-    {
-        // For atomic blocks that contain operations with registered input/output
-        // multiple attempts may be needed
-        bool didSchedule = false;
-
-        while (!didSchedule)
-        {
-            schedule.clear();
-            opToStage.clear();
-
-            // Zero each vector rather than calling allRegPathLengthMaps.clear
-            // to avoid reallocation
-            for (auto& p : allRegPathLengthMaps)
-            {
-                RegPathLengthMap& map = p.second;
-
-                assert(map.size() == denseRegisterCount);
-
-                std::fill(map.begin(), map.end(), 0);
-            }
-
-            didSchedule = scheduler.Schedule(scheduleCallback, delayMap, basicBlock.GetThreadRate(), dependencyGraph);
-        }
-    };
-
-    // Start with delay map that schedules all operations as soon as possible
-    for (const auto& p : operationToNode)
-    {
-        const ConstraintScheduler::node_t node = p.second;
-
-        SafeInsert(bestDelayMap, node, static_cast<size_t>(0));
-    }
+    const size_t nodeCount = basicBlock._operations.size();
 
     // Iterating through all of the operations once is enough to realize all of the gains from this optimization
     size_t outerLoopIterations = 1;
@@ -2276,10 +3296,19 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
         outerLoopIterations = 0;
     }
 
-    // Get the score of bestDelayMap (the intial score to beat)
-    scheduleOnce(bestDelayMap);
-    size_t baselineScore = ScoreSchedule(program, schedule);
-    size_t baselineStageCount = GetSchedulePipelineStageCount(schedule);
+    // Start by scheduling all operations as soon as possible
+    // Get the score of that schedule (the intial score to beat)
+    scheduler.ScheduleOnce();
+
+    size_t baselineScore = 0;
+    size_t baselineStageCount = 0;
+
+    {
+        const schedule_t schedule = scheduler.GetSchedule();
+
+        baselineScore = ScoreSchedule(program, schedule);
+        baselineStageCount = GetSchedulePipelineStageCount(schedule);
+    }
 
     const auto scoreOperation = [&](const Operation& op)
     {
@@ -2350,22 +3379,28 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
     {
         // scoreOperation, computed once
         int64_t _score;
-        const Operation* _op;
+        ConstraintScheduler::node_t _node;
     };
 
     std::vector<DelayCandidate> delayCandidates;
 
-    for (const Operation& op : basicBlock._operations)
     {
-        // Only allow delay for operations that are not in atomic blocks, to avoid affecting fmax.
-        if (dependencyGraph.operationToAtomicBlockIndex.end() == dependencyGraph.operationToAtomicBlockIndex.find(&op))
+        ConstraintScheduler::node_t node = 0;
+
+        for (const Operation& op : basicBlock._operations)
         {
-            DelayCandidate delayCandidate = {};
+            // Only allow delay for operations that are not in atomic blocks, to avoid affecting fmax.
+            if (!scheduler.IsInAtomicBlock(node))
+            {
+                DelayCandidate delayCandidate = {};
 
-            delayCandidate._score = scoreOperation(op);
-            delayCandidate._op = &op;
+                delayCandidate._score = scoreOperation(op);
+                delayCandidate._node = node;
 
-            delayCandidates.push_back(delayCandidate);
+                delayCandidates.push_back(delayCandidate);
+            }
+
+            node++;
         }
     }
 
@@ -2398,39 +3433,35 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
     }
     assert(operationsToDelay.size() <= scheduleLimit);
 
-    std::set<const Operation*> setOfOperationsToDelay;
+    // Only consider operations for delay if they were prioritized above
+    std::vector<bool> shouldDelay(nodeCount, false);
 
     for (const DelayCandidate* const delayCandidate : operationsToDelay)
     {
-        setOfOperationsToDelay.insert(delayCandidate->_op);
+        shouldDelay[delayCandidate->_node] = true;
     }
 
     for (size_t iterationIndex = 0; iterationIndex < outerLoopIterations; ++iterationIndex)
     {
         // Delay operations in the order in which they appear in the basic block
         // This produces better results than delaying operations in the order they appear in operationsToDelay
-        for (const Operation& op : basicBlock._operations)
+        for (ConstraintScheduler::node_t node = 0; node < nodeCount; node++)
         {
-            // Only consider operations for delay if they were prioritized above
-            if (!Contains(setOfOperationsToDelay, &op))
+            if (!shouldDelay[node])
             {
                 continue;
             }
 
             // Operations in atomic blocks are not candidates for delay
-            assert(dependencyGraph.operationToAtomicBlockIndex.end() ==
-                   dependencyGraph.operationToAtomicBlockIndex.find(&op));
+            assert(!scheduler.IsInAtomicBlock(node));
 
-            const ConstraintScheduler::node_t node = SafeLookup(operationToNode, &op);
-
-            // Delay `op` by 1 cycle, then 2, then 3, until no improvement is made
+            // Delay the operation by 1 cycle, then 2, then 3, until no improvement is made
             while (true)
             {
-                ++bestDelayMap[node];
+                size_t newScore = 0;
+                size_t newStageCount = 0;
 
-                scheduleOnce(bestDelayMap);
-                const size_t newScore = ScoreSchedule(program, schedule);
-                const size_t newStageCount = GetSchedulePipelineStageCount(schedule);
+                scheduler.BeginTrial(node, newScore, newStageCount);
 
                 if ((newScore < baselineScore) && (newStageCount <= baselineStageCount))
                 {
@@ -2438,11 +3469,13 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                     // This is the new score to beat
                     baselineScore = newScore;
                     baselineStageCount = newStageCount;
+
+                    scheduler.AcceptTrial();
                 }
                 else
                 {
                     // Revert changes from this iteration
-                    --bestDelayMap[node];
+                    scheduler.RejectTrial(node);
 
                     break;
                 }
@@ -2452,32 +3485,34 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
     if (outerLoopIterations > 0)
     {
-        scheduleOnce(bestDelayMap);
+        scheduler.Finish();
     }
-    const size_t finalScore = ScoreSchedule(program, schedule);
 
-    const size_t numStages = GetSchedulePipelineStageCount(schedule);
+    const size_t numStages = scheduler.GetStageCount();
+
+    // The operations of each stage, in the same order that they appear in the input operation list
+    // This enables consistent output run-to-run (for example, there are some maps with Operation* as the key)
+    std::vector<std::list<const Operation*>> stageOperations(numStages);
+
+    {
+        ConstraintScheduler::node_t node = 0;
+
+        for (const Operation& op : basicBlock._operations)
+        {
+            if (scheduler.IsScheduled(node))
+            {
+                stageOperations[scheduler.GetStage(node)].push_back(&op);
+            }
+
+            node++;
+        }
+    }
 
     for (size_t stageIndex = 0; stageIndex < numStages; stageIndex++)
     {
-        std::list<const Operation*> operations = schedule[stageIndex];
-
-        // Sort operations within this stage to be in the same order
-        // that they appear in the input operation list
-        // This enables consistent output run-to-run (for example, there are some maps with Operation* as the key)
-        const auto compareFunc = [&](const Operation* const lhs, const Operation* const rhs)
-        {
-            const size_t seqLhs = SafeLookup(operationSequenceNumberMap, lhs);
-            const size_t seqRhs = SafeLookup(operationSequenceNumberMap, rhs);
-
-            return seqLhs < seqRhs;
-        };
-
-        operations.sort(compareFunc);
-
         // Each pipeline stage is divided into multiple Stage structures
         // Within a given Stage structure, all operations can run in parallel
-        EmitPipelineStage(basicBlock, operations);
+        EmitPipelineStage(basicBlock, stageOperations[stageIndex]);
     }
 
     const bool isFixedLatency = basicBlock._function->_functionNode->IsFixedLatency();
