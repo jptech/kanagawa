@@ -71,6 +71,12 @@ boost::optional<size_t> ControlFlowGraph::RenameLocalToSuccessor(BasicBlock* con
     return _impl->RenameLocalToSuccessor(predecessor, successor, registerIndexInPredecessor);
 }
 
+LocalRenamingToSuccessor ControlFlowGraph::GetRenamingToSuccessor(BasicBlock* const predecessor,
+                                                                  BasicBlock* const successor)
+{
+    return _impl->GetRenamingToSuccessor(predecessor, successor);
+}
+
 ControlFlowGraphPrePipeline::ControlFlowGraphPrePipeline(Function& function, const Program& program,
                                                          const OperationEnumerationMode mode)
 {
@@ -194,6 +200,26 @@ boost::optional<size_t> ControlFlowGraphPrePipeline::RenameLocalToSuccessor(Basi
 {
     return RenameLocalImpl(predecessor, successor, registerIndexInPredecessor, _originalWrittenRegisters[predecessor],
                            _predecessorToSuccessorTable);
+}
+
+// RenameLocalToSuccessor, which is RenameLocalImpl over _originalWrittenRegisters[predecessor]
+// and the edge's table, as data
+LocalRenamingToSuccessor ControlFlowGraphPrePipeline::GetRenamingToSuccessor(BasicBlock* const predecessor,
+                                                                             BasicBlock* const successor)
+{
+    LocalRenamingToSuccessor result;
+
+    result._othersPassThrough = true;
+
+    result._dropped = &_originalWrittenRegisters[predecessor];
+
+    const std::pair<BasicBlock*, BasicBlock*> key(predecessor, successor);
+
+    const RegisterIndexMap& renamingTable = SafeLookup(_predecessorToSuccessorTable, key);
+
+    result._renamed.assign(renamingTable.begin(), renamingTable.end());
+
+    return result;
 }
 
 ControlFlowGraphPostPipeline::ControlFlowGraphPostPipeline(Function& function, const Program& program)
@@ -337,4 +363,33 @@ boost::optional<size_t> ControlFlowGraphPostPipeline::RenameLocalToSuccessor(Bas
 {
     return RenameLocalImpl(predecessor, successor, registerIndexInPredecessor, _fifoAndRegWriteToOffset,
                            _fifoAndOffsetToReadReg);
+}
+// RenameLocalToSuccessor, which is RenameLocalImpl over _fifoAndRegWriteToOffset and
+// _fifoAndOffsetToReadReg, as data: a register has a counterpart exactly when it is written
+// into the edge's fifo at an offset the fifo is read at
+LocalRenamingToSuccessor ControlFlowGraphPostPipeline::GetRenamingToSuccessor(BasicBlock* const predecessor,
+                                                                              BasicBlock* const successor)
+{
+    LocalRenamingToSuccessor result;
+
+    result._othersPassThrough = false;
+
+    const BasicBlockPair bbp(predecessor, successor);
+
+    const size_t fifoIndex = SafeLookup(_basicBlockPairToFifo, bbp);
+
+    // Keys are ordered by fifo index, then by register index
+    for (auto it = _fifoAndRegWriteToOffset.lower_bound(FifoAndReg(fifoIndex, 0));
+         (it != _fifoAndRegWriteToOffset.end()) && (it->first.first == fifoIndex); ++it)
+    {
+        const FifoAndOffset fao(fifoIndex, it->second);
+
+        const auto it2 = _fifoAndOffsetToReadReg.find(fao);
+        if (it2 != _fifoAndOffsetToReadReg.end())
+        {
+            result._renamed.push_back(std::pair<size_t, size_t>(it->first.second, it2->second));
+        }
+    }
+
+    return result;
 }

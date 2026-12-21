@@ -13,10 +13,28 @@ enum class ControlFlowGraphPhase
     PostPipeline
 };
 
+// RenameLocalToSuccessor for one edge, for every register at once: for a client that carries
+// many registers across the edge and cannot afford to ask about each.
+// A register in `_dropped` has no counterpart in the successor (this takes precedence);
+// otherwise a register that appears as the first of a pair in `_renamed` becomes the second;
+// any other register is itself if `_othersPassThrough`, and has no counterpart if not.
+struct LocalRenamingToSuccessor
+{
+    bool _othersPassThrough = false;
+
+    const RegisterSet* _dropped = nullptr;
+
+    // (index in the predecessor, index in the successor), ascending by the first
+    std::vector<std::pair<size_t, size_t>> _renamed;
+};
+
 class ControlFlowGraphImpl
 {
   public:
     virtual ~ControlFlowGraphImpl() {}
+
+    virtual LocalRenamingToSuccessor GetRenamingToSuccessor(BasicBlock* const predecessor,
+                                                            BasicBlock* const successor) = 0;
 
     virtual boost::optional<size_t> RenameLocalToPredecessor(BasicBlock* const predecessor, BasicBlock* const successor,
                                                              const size_t registerIndexInSuccessor) = 0;
@@ -41,6 +59,10 @@ class ControlFlowGraph
     boost::optional<size_t> RenameLocalToSuccessor(BasicBlock* const predecessor, BasicBlock* const successor,
                                                    const size_t registerIndexInPredecessor);
 
+    // Must agree with RenameLocalToSuccessor(predecessor, successor, r) for every r.
+    // (predecessor, successor) must be an edge of the graph.
+    LocalRenamingToSuccessor GetRenamingToSuccessor(BasicBlock* const predecessor, BasicBlock* const successor);
+
     OperationEnumerationMode GetEnumerationMode() const { return _operationEnumerationMode; }
 
   private:
@@ -63,6 +85,9 @@ class ControlFlowGraphPrePipeline : public ControlFlowGraphImpl
 
     boost::optional<size_t> RenameLocalToSuccessor(BasicBlock* const predecessor, BasicBlock* const successor,
                                                    const size_t registerIndexInPredecessor) override;
+
+    LocalRenamingToSuccessor GetRenamingToSuccessor(BasicBlock* const predecessor,
+                                                    BasicBlock* const successor) override;
 
   private:
     // (predecessor, successor)
@@ -93,6 +118,9 @@ class ControlFlowGraphPostPipeline : public ControlFlowGraphImpl
 
     boost::optional<size_t> RenameLocalToSuccessor(BasicBlock* const predecessor, BasicBlock* const successor,
                                                    const size_t registerIndexInPredecessor) override;
+
+    LocalRenamingToSuccessor GetRenamingToSuccessor(BasicBlock* const predecessor,
+                                                    BasicBlock* const successor) override;
 
   private:
     // (predecessor, successor)

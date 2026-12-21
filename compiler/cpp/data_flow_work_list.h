@@ -30,6 +30,13 @@ class DataFlowWorkList
     const Function* const _function;
 };
 
+// For a client with a solver of its own: DataFlowAnalysis's check on every register
+// in a block's map, raised from this file as DataFlowAnalysis raises it
+inline void DataFlowAssertLocalRegister(const Program& program, const size_t registerIndex)
+{
+    assert(IsLocalRegisterType(program._registerTable[registerIndex]._type));
+}
+
 // Generic data-flow analysis
 
 // T is information that is tracked per local register

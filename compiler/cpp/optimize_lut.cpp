@@ -3,6 +3,9 @@
 
 #include "pch.h"
 
+#include <cstring>
+#include <queue>
+
 // LUT-related IR optimizations
 
 Lut InitializeLut(std::vector<LutEntry>& lutEntries)
@@ -2106,9 +2109,16 @@ bool FixupLutOps(Program& program, Function& function)
     return didChangeIR;
 }
 
-// Bit-level constant propagation for lut operations
-bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                            ConstantBitMap* const constantBitMap)
+// Bit-level constant propagation for lut operations: upstream's implementation, unchanged but for
+// its last two parameters. It is what BitConstantSolver (below) must agree with, it runs
+// when a function has a shape the solver does not cover, and KG_BACKEND_BCP selects it or
+// checks the solver against it.
+// applyResults: false to stop once the analysis has converged, leaving the IR alone.
+// afterAnalysis: called with the converged analysis.
+template <typename AfterAnalysis>
+bool BitConstantPropagationReference(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
+                                     ConstantBitMap* const constantBitMap, const bool applyResults,
+                                     const AfterAnalysis& afterAnalysis)
 {
     // Maps bit index to known value
     using BitToValue = std::map<size_t, bool>;
@@ -2474,6 +2484,13 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
               [&](const Operation& op, dfa_t::RegToT& regToBitToValue)
               { operationCb(op, regToBitToValue, false, false); });
 
+    afterAnalysis(dfa);
+
+    if (!applyResults)
+    {
+        return false;
+    }
+
     //  Now that the analysis has converged, modify the IR based on the results of the analysis
     for (BasicBlock& bb : function._basicBlocks)
     {
@@ -2495,6 +2512,1399 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
     }
 
     return didChangeIR;
+}
+
+namespace
+{
+// ---------------------------------------------------------------------------------------------
+// BitConstantPropagation's own solver.
+//
+// The analysis is the one DataFlowAnalysis<std::map<size_t, bool>> computes (kept above as
+// BitConstantPropagationReference): the same per-block maps, the same joins over the processed
+// predecessors only, the same test for "did this block's map change", and so the same sequence
+// of visits for a given order of popping the work list. What differs is the representation and
+// that order:
+//
+// - A block's map is the set of registers it has an entry for (a bit set over a numbering of the
+//   function's registers that can ever have an entry) and, for the registers with at least one
+//   known bit, two masks: which bits are known, and their values. "No entry" and "an entry
+//   with no known bit" stay distinct, because the reference's change test and its treatment of
+//   an empty map see the difference.
+// - Renaming across an edge is taken from the control flow graph as data, once per edge.
+// - The work list pops the block that comes first in a reverse post-order of the graph, where
+//   the reference pops the block at the lowest heap address.
+//
+// docs/backend-notes/bit-constant-propagation.md has the argument for why the maps are the same.
+// ---------------------------------------------------------------------------------------------
+
+using BitWord = uint64_t;
+
+inline bool TestBit(const BitWord* const words, const size_t i) { return 0 != ((words[i >> 6] >> (i & 63)) & 1); }
+
+inline void SetBit(BitWord* const words, const size_t i) { words[i >> 6] |= (BitWord(1) << (i & 63)); }
+
+inline void ClearBit(BitWord* const words, const size_t i) { words[i >> 6] &= ~(BitWord(1) << (i & 63)); }
+
+inline bool AnyBit(const BitWord* const words, const size_t numWords)
+{
+    for (size_t i = 0; i < numWords; i++)
+    {
+        if (words[i] != 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Numbers the registers of one function densely, in the order they are added
+class LocalRegisterNumbering
+{
+  public:
+    static const uint32_t c_none = std::numeric_limits<uint32_t>::max();
+
+    LocalRegisterNumbering() : _slots(64, Slot{0, c_none}), _mask(63) {}
+
+    size_t Size() const { return _registers.size(); }
+
+    size_t RegisterIndex(const size_t local) const { return _registers[local]; }
+
+    uint32_t Find(const size_t registerIndex) const
+    {
+        for (size_t i = Hash(registerIndex) & _mask;; i = (i + 1) & _mask)
+        {
+            const Slot& slot = _slots[i];
+
+            if (slot._local == c_none)
+            {
+                return c_none;
+            }
+
+            if (slot._registerIndex == registerIndex)
+            {
+                return slot._local;
+            }
+        }
+    }
+
+    uint32_t Add(const size_t registerIndex)
+    {
+        const uint32_t existing = Find(registerIndex);
+
+        if (existing != c_none)
+        {
+            return existing;
+        }
+
+        if ((_registers.size() + 1) * 2 > _slots.size())
+        {
+            Grow();
+        }
+
+        const uint32_t local = static_cast<uint32_t>(_registers.size());
+
+        _registers.push_back(registerIndex);
+
+        Insert(registerIndex, local);
+
+        return local;
+    }
+
+  private:
+    struct Slot
+    {
+        size_t _registerIndex;
+        uint32_t _local;
+    };
+
+    static size_t Hash(const size_t registerIndex) { return (registerIndex * 0x9E3779B97F4A7C15ull) >> 20; }
+
+    void Insert(const size_t registerIndex, const uint32_t local)
+    {
+        size_t i = Hash(registerIndex) & _mask;
+
+        while (_slots[i]._local != c_none)
+        {
+            i = (i + 1) & _mask;
+        }
+
+        _slots[i] = Slot{registerIndex, local};
+    }
+
+    void Grow()
+    {
+        _slots.assign(_slots.size() * 2, Slot{0, c_none});
+        _mask = _slots.size() - 1;
+
+        for (size_t local = 0; local < _registers.size(); local++)
+        {
+            Insert(_registers[local], static_cast<uint32_t>(local));
+        }
+    }
+
+    std::vector<Slot> _slots;
+    size_t _mask;
+    std::vector<size_t> _registers;
+};
+
+class BitConstantSolver
+{
+  public:
+    BitConstantSolver(Program& program, ControlFlowGraph& cfg, Function& function, ConstantBitMap* const constantBitMap)
+        : _program(program), _cfg(cfg), _function(function), _constantBitMap(constantBitMap),
+          _enumerationMode(cfg.GetEnumerationMode()), _supported(true), _didChangeIR(false), _keyWords(0),
+          _anyNonLocal(false), _stampCounter(0), _lutScratchUsed(0),
+          _allocateScratchLut([this](const size_t numDstBits) { return AllocateScratchLut(numDstBits); })
+    {
+        Prepare();
+    }
+
+    // False if the function has a shape this representation does not cover;
+    // the caller then runs the reference implementation.
+    bool Supported() const { return _supported; }
+
+    // The reference's DataFlowAnalysis constructor
+    void Solve()
+    {
+        if (_blocks.empty())
+        {
+            return;
+        }
+
+        // Ranks of the blocks waiting to be traversed. Starts with the first basic block only.
+        std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>> workList;
+
+        std::vector<uint32_t> rankToBlock(_blocks.size(), 0);
+
+        for (size_t i = 0; i < _blocks.size(); i++)
+        {
+            if (_blocks[i]._rank != c_noRank)
+            {
+                rankToBlock[_blocks[i]._rank] = static_cast<uint32_t>(i);
+            }
+        }
+
+        workList.push(_blocks[0]._rank);
+        _blocks[0]._queued = true;
+
+        while (!workList.empty())
+        {
+            const uint32_t blockIndex = rankToBlock[workList.top()];
+            workList.pop();
+
+            Block& block = _blocks[blockIndex];
+            block._queued = false;
+
+            // Join of the maps of the predecessors that have been processed
+            std::fill(_keysWork.begin(), _keysWork.end(), 0);
+
+            bool isFirst = true;
+
+            for (const uint32_t edgeIndex : block._predEdges)
+            {
+                const Edge& edge = _edges[edgeIndex];
+
+                const Block& pred = _blocks[edge._pred];
+
+                if (!pred._processed)
+                {
+                    // Not processed yet: nothing flows from it
+                    continue;
+                }
+
+                if (isFirst)
+                {
+                    TranslateKeys(pred, edge, _keysWork);
+
+                    LoadFacts(pred, &edge, true);
+
+                    isFirst = false;
+                }
+                else
+                {
+                    TranslateKeys(pred, edge, _keysTmp);
+
+                    for (size_t i = 0; i < _keyWords; i++)
+                    {
+                        _keysWork[i] &= _keysTmp[i];
+                    }
+
+                    LoadFacts(pred, &edge, false);
+                }
+            }
+
+            ForEachOperationForward(
+                *block._bb, [&](Operation& op) { ProcessOperation(op, false, false); }, _enumerationMode);
+
+            // Only local registers should be in the register maps
+            if (_anyNonLocal)
+            {
+                for (size_t i = 0; i < _keyWords; i++)
+                {
+                    BitWord nonLocal = _keysWork[i] & _nonLocalMask[i];
+
+                    while (nonLocal != 0)
+                    {
+                        const size_t local = (i * 64) + static_cast<size_t>(__builtin_ctzll(nonLocal));
+
+                        DataFlowAssertLocalRegister(_program, _numbering.RegisterIndex(local));
+
+                        nonLocal &= (nonLocal - 1);
+                    }
+                }
+            }
+
+            if (StoreAndCheckForChange(block))
+            {
+                for (const uint32_t succ : block._succs)
+                {
+                    Block& succBlock = _blocks[succ];
+
+                    if (!succBlock._queued)
+                    {
+                        succBlock._queued = true;
+
+                        workList.push(succBlock._rank);
+                    }
+                }
+            }
+
+            block._processed = true;
+
+            ClearFacts();
+        }
+    }
+
+    // The reference's sweep once the analysis has converged
+    bool Apply()
+    {
+        for (Block& block : _blocks)
+        {
+            // Only insert new lut operations when
+            // when the optimization level is > 1
+            // and the device supports LUTs
+            // and when running during the optimization passes
+            // This function is also called at the end of compilation
+            // to determine which bits are constant.
+            // Do not modify operations in that pass.
+            const bool insertLuts = (GetCodeGenConfig()._optimize > 1) && GetCodeGenDeviceConfig()._supportsLuts &&
+                                    (OperationEnumerationMode::Unscheduled == _enumerationMode);
+
+            // The sweep starts from the map the analysis stored for the block,
+            // which is the map at the end of the block, as it does in the reference
+            LoadFacts(block, nullptr, true);
+
+            ForEachOperationForward(
+                *block._bb, [&](Operation& op) { ProcessOperation(op, true, insertLuts); }, _enumerationMode);
+
+            ClearFacts();
+        }
+
+        return _didChangeIR;
+    }
+
+    // The map stored for a block, in the reference's form (for the check against it)
+    std::map<size_t, std::map<size_t, bool>> GetRegisterMap(BasicBlock* const bb) const
+    {
+        std::map<size_t, std::map<size_t, bool>> result;
+
+        const Block& block = _blocks[SafeLookup(_blockIndex, bb)];
+
+        if (!block._keys.empty())
+        {
+            for (size_t local = 0; local < _numbering.Size(); local++)
+            {
+                if (TestBit(block._keys.data(), local))
+                {
+                    result[_numbering.RegisterIndex(local)];
+                }
+            }
+        }
+
+        size_t pos = 0;
+
+        for (const uint32_t local : block._factRegs)
+        {
+            const size_t numWords = _regWords[local];
+
+            const BitWord* const known = &block._factWords[pos];
+            const BitWord* const value = known + numWords;
+            pos += 2 * numWords;
+
+            std::map<size_t, bool>& bits = result[_numbering.RegisterIndex(local)];
+
+            for (size_t bit = 0; bit < _regWidth[local]; bit++)
+            {
+                if (TestBit(known, bit))
+                {
+                    bits[bit] = TestBit(value, bit);
+                }
+            }
+        }
+
+        return result;
+    }
+
+  private:
+    static const uint32_t c_noRank = std::numeric_limits<uint32_t>::max();
+
+    static const uint32_t c_none = LocalRegisterNumbering::c_none;
+
+    struct Edge
+    {
+        uint32_t _pred;
+        uint32_t _succ;
+
+        // False: a register that is not renamed has no counterpart in the successor
+        bool _othersPassThrough;
+
+        // (number in the predecessor, number in the successor), ascending by the first.
+        // Registers that the predecessor drops are not listed.
+        std::vector<std::pair<uint32_t, uint32_t>> _renamed;
+    };
+
+    struct Block
+    {
+        BasicBlock* _bb = nullptr;
+
+        // Indices into _edges, ascending by predecessor
+        std::vector<uint32_t> _predEdges;
+
+        // Block indices, ascending
+        std::vector<uint32_t> _succs;
+
+        // Registers that have no counterpart in any successor. Empty: none.
+        std::vector<BitWord> _dropped;
+
+        // Position in the reverse post-order; c_noRank if the first block does not reach this one
+        uint32_t _rank = c_noRank;
+
+        bool _queued = false;
+
+        // Traversed at least once
+        bool _processed = false;
+
+        // The map stored for the block: the registers with an entry (empty: none) ...
+        std::vector<BitWord> _keys;
+
+        // ... and those with at least one known bit, each with its known mask then its value mask in _factWords
+        std::vector<uint32_t> _factRegs;
+        std::vector<BitWord> _factWords;
+    };
+
+    void Prepare()
+    {
+        for (BasicBlock& bb : _function._basicBlocks)
+        {
+            _blockIndex[&bb] = _blocks.size();
+
+            _blocks.emplace_back();
+            _blocks.back()._bb = &bb;
+        }
+
+        if (_blocks.size() >= c_noRank)
+        {
+            _supported = false;
+            return;
+        }
+
+        // Every local register that is written can have an entry
+        for (Block& block : _blocks)
+        {
+            ForEachOperationForward(
+                *block._bb,
+                [&](Operation& op)
+                {
+                    for (const DestinationOperand& dstOp : op._dst)
+                    {
+                        if (DestinationOperandType::Register == dstOp.Type())
+                        {
+                            const size_t registerIndex = dstOp.GetAccessedRegister()._registerIndex;
+
+                            if (IsLocalRegisterType(_program._registerTable[registerIndex]._type))
+                            {
+                                _numbering.Add(registerIndex);
+                            }
+                        }
+                    }
+                },
+                _enumerationMode);
+        }
+
+        // Edges, in a fixed order
+        struct RawEdge
+        {
+            uint32_t _pred;
+            uint32_t _succ;
+            LocalRenamingToSuccessor _renaming;
+        };
+
+        std::vector<RawEdge> rawEdges;
+
+        for (size_t i = 0; i < _blocks.size(); i++)
+        {
+            Block& block = _blocks[i];
+
+            for (BasicBlock* const successor : _cfg.GetSuccessors(block._bb))
+            {
+                const auto it = _blockIndex.find(successor);
+
+                if (it == _blockIndex.end())
+                {
+                    _supported = false;
+                    return;
+                }
+
+                block._succs.push_back(static_cast<uint32_t>(it->second));
+            }
+
+            std::sort(block._succs.begin(), block._succs.end());
+
+            for (const uint32_t succ : block._succs)
+            {
+                rawEdges.push_back(RawEdge{static_cast<uint32_t>(i), succ,
+                                           _cfg.GetRenamingToSuccessor(block._bb, _blocks[succ]._bb)});
+            }
+        }
+
+        // ... and so can every register that one with an entry is renamed to
+        bool grew = false;
+
+        do
+        {
+            grew = false;
+
+            for (const RawEdge& rawEdge : rawEdges)
+            {
+                for (const std::pair<size_t, size_t>& p : rawEdge._renaming._renamed)
+                {
+                    if ((_numbering.Find(p.first) != c_none) && (_numbering.Find(p.second) == c_none))
+                    {
+                        _numbering.Add(p.second);
+
+                        grew = true;
+                    }
+                }
+            }
+        } while (grew);
+
+        const size_t numRegisters = _numbering.Size();
+
+        if (numRegisters >= c_none)
+        {
+            _supported = false;
+            return;
+        }
+
+        _keyWords = (numRegisters + 63) / 64;
+
+        _regWidth.resize(numRegisters);
+        _regWords.resize(numRegisters);
+        _regWordOffset.resize(numRegisters);
+
+        _nonLocalMask.assign(_keyWords, 0);
+
+        size_t totalWords = 0;
+
+        for (size_t local = 0; local < numRegisters; local++)
+        {
+            const RegisterDescription& regDesc = _program._registerTable[_numbering.RegisterIndex(local)];
+
+            _regWidth[local] = regDesc._width;
+            _regWords[local] = (regDesc._width + 63) / 64;
+            _regWordOffset[local] = totalWords;
+
+            totalWords += _regWords[local];
+
+            if (!IsLocalRegisterType(regDesc._type))
+            {
+                SetBit(_nonLocalMask.data(), local);
+
+                _anyNonLocal = true;
+            }
+        }
+
+        _edges.reserve(rawEdges.size());
+
+        for (const RawEdge& rawEdge : rawEdges)
+        {
+            Block& pred = _blocks[rawEdge._pred];
+
+            const LocalRenamingToSuccessor& renaming = rawEdge._renaming;
+
+            if (renaming._dropped && pred._dropped.empty() && !renaming._dropped->empty())
+            {
+                pred._dropped.assign(_keyWords, 0);
+
+                for (const size_t registerIndex : *renaming._dropped)
+                {
+                    const uint32_t local = _numbering.Find(registerIndex);
+
+                    if (local != c_none)
+                    {
+                        SetBit(pred._dropped.data(), local);
+                    }
+                }
+            }
+
+            Edge edge = {};
+
+            edge._pred = rawEdge._pred;
+            edge._succ = rawEdge._succ;
+            edge._othersPassThrough = renaming._othersPassThrough;
+
+            for (const std::pair<size_t, size_t>& p : renaming._renamed)
+            {
+                const uint32_t from = _numbering.Find(p.first);
+
+                if (from == c_none)
+                {
+                    // Never has an entry
+                    continue;
+                }
+
+                if (!pred._dropped.empty() && TestBit(pred._dropped.data(), from))
+                {
+                    continue;
+                }
+
+                const uint32_t to = _numbering.Find(p.second);
+
+                if ((to == c_none) || (_regWidth[from] != _regWidth[to]))
+                {
+                    // The masks of a register are as wide as the register;
+                    // an entry cannot move to a register of another width
+                    _supported = false;
+                    return;
+                }
+
+                edge._renamed.push_back(std::pair<uint32_t, uint32_t>(from, to));
+            }
+
+            std::sort(edge._renamed.begin(), edge._renamed.end());
+
+            _blocks[rawEdge._succ]._predEdges.push_back(static_cast<uint32_t>(_edges.size()));
+
+            _edges.push_back(std::move(edge));
+        }
+
+        ComputeRanks();
+
+        _keysWork.assign(_keyWords, 0);
+        _keysTmp.assign(_keyWords, 0);
+
+        _known.assign(totalWords, 0);
+        _value.assign(totalWords, 0);
+
+        _inActive.assign(numRegisters, 0);
+        _stamp.assign(numRegisters, 0);
+    }
+
+    // Reverse post-order of the blocks the first block reaches, successors taken in block order
+    void ComputeRanks()
+    {
+        if (_blocks.empty())
+        {
+            return;
+        }
+
+        std::vector<uint32_t> postOrder;
+        postOrder.reserve(_blocks.size());
+
+        std::vector<uint8_t> visited(_blocks.size(), 0);
+
+        // (block, index of the next successor to look at)
+        std::vector<std::pair<uint32_t, uint32_t>> stack;
+
+        stack.push_back(std::pair<uint32_t, uint32_t>(0, 0));
+        visited[0] = 1;
+
+        while (!stack.empty())
+        {
+            const uint32_t blockIndex = stack.back().first;
+
+            const std::vector<uint32_t>& succs = _blocks[blockIndex]._succs;
+
+            if (stack.back().second < succs.size())
+            {
+                const uint32_t succ = succs[stack.back().second];
+
+                stack.back().second++;
+
+                if (!visited[succ])
+                {
+                    visited[succ] = 1;
+
+                    stack.push_back(std::pair<uint32_t, uint32_t>(succ, 0));
+                }
+            }
+            else
+            {
+                postOrder.push_back(blockIndex);
+
+                stack.pop_back();
+            }
+        }
+
+        for (size_t i = 0; i < postOrder.size(); i++)
+        {
+            _blocks[postOrder[i]]._rank = static_cast<uint32_t>(postOrder.size() - 1 - i);
+        }
+    }
+
+    // The registers that have an entry in pred's map, renamed across the edge
+    void TranslateKeys(const Block& pred, const Edge& edge, std::vector<BitWord>& result)
+    {
+        if (pred._keys.empty())
+        {
+            std::fill(result.begin(), result.end(), 0);
+            return;
+        }
+
+        const BitWord* const keys = pred._keys.data();
+
+        if (edge._othersPassThrough)
+        {
+            if (pred._dropped.empty())
+            {
+                std::copy(pred._keys.begin(), pred._keys.end(), result.begin());
+            }
+            else
+            {
+                for (size_t i = 0; i < _keyWords; i++)
+                {
+                    result[i] = keys[i] & ~pred._dropped[i];
+                }
+            }
+
+            for (const std::pair<uint32_t, uint32_t>& p : edge._renamed)
+            {
+                ClearBit(result.data(), p.first);
+            }
+        }
+        else
+        {
+            std::fill(result.begin(), result.end(), 0);
+        }
+
+        for (const std::pair<uint32_t, uint32_t>& p : edge._renamed)
+        {
+            if (TestBit(keys, p.first))
+            {
+                if (TestBit(result.data(), p.second))
+                {
+                    // Two registers of the predecessor become one register in the successor:
+                    // the reference's SafeInsert into the translated map
+                    throw RuntimeErrorWithTrace("Item already exists in a map");
+                }
+
+                SetBit(result.data(), p.second);
+            }
+        }
+    }
+
+    // The number in the successor of a register that has an entry in the predecessor's map
+    uint32_t Translate(const Block& pred, const Edge& edge, const uint32_t local) const
+    {
+        if (!pred._dropped.empty() && TestBit(pred._dropped.data(), local))
+        {
+            return c_none;
+        }
+
+        const auto it =
+            std::lower_bound(edge._renamed.begin(), edge._renamed.end(), std::pair<uint32_t, uint32_t>(local, 0));
+
+        if ((it != edge._renamed.end()) && (it->first == local))
+        {
+            return it->second;
+        }
+
+        return edge._othersPassThrough ? local : c_none;
+    }
+
+    void Activate(const uint32_t local)
+    {
+        if (!_inActive[local])
+        {
+            _inActive[local] = 1;
+
+            _active.push_back(local);
+        }
+    }
+
+    // Brings the known bits stored for `src` into the working map.
+    // edge: the edge they cross (null: none, the block's own map).
+    // isFirst: the working map has no known bits yet, and takes them;
+    // otherwise it keeps the bits that are known, with the same value, on both sides.
+    void LoadFacts(const Block& src, const Edge* const edge, const bool isFirst)
+    {
+        if (!isFirst)
+        {
+            _stampCounter++;
+        }
+
+        size_t pos = 0;
+
+        for (const uint32_t srcLocal : src._factRegs)
+        {
+            const size_t numWords = _regWords[srcLocal];
+
+            const BitWord* const srcKnown = &src._factWords[pos];
+            const BitWord* const srcValue = srcKnown + numWords;
+            pos += 2 * numWords;
+
+            const uint32_t local = edge ? Translate(src, *edge, srcLocal) : srcLocal;
+
+            if (local == c_none)
+            {
+                continue;
+            }
+
+            BitWord* const known = &_known[_regWordOffset[local]];
+            BitWord* const value = &_value[_regWordOffset[local]];
+
+            if (isFirst)
+            {
+                for (size_t i = 0; i < numWords; i++)
+                {
+                    known[i] = srcKnown[i];
+                    value[i] = srcValue[i];
+                }
+
+                Activate(local);
+            }
+            else if (_inActive[local])
+            {
+                for (size_t i = 0; i < numWords; i++)
+                {
+                    const BitWord k = known[i] & srcKnown[i] & ~(value[i] ^ srcValue[i]);
+
+                    known[i] = k;
+                    value[i] &= k;
+                }
+
+                _stamp[local] = _stampCounter;
+            }
+        }
+
+        if (!isFirst)
+        {
+            // A register with no known bit on this side has none in the join
+            for (const uint32_t local : _active)
+            {
+                if (_stamp[local] != _stampCounter)
+                {
+                    ZeroFact(local);
+                }
+            }
+        }
+    }
+
+    void ZeroFact(const uint32_t local)
+    {
+        const size_t numWords = _regWords[local];
+
+        BitWord* const known = &_known[_regWordOffset[local]];
+        BitWord* const value = &_value[_regWordOffset[local]];
+
+        for (size_t i = 0; i < numWords; i++)
+        {
+            known[i] = 0;
+            value[i] = 0;
+        }
+    }
+
+    // Empties the working map's known bits
+    void ClearFacts()
+    {
+        for (const uint32_t local : _active)
+        {
+            ZeroFact(local);
+
+            _inActive[local] = 0;
+        }
+
+        _active.clear();
+    }
+
+    // InsertAndCheckForChange on the block's map
+    bool StoreAndCheckForChange(Block& block)
+    {
+        bool changed = false;
+
+        if (block._keys.empty())
+        {
+            changed = AnyBit(_keysWork.data(), _keyWords);
+        }
+        else
+        {
+            changed = (block._keys != _keysWork);
+        }
+
+        size_t numFacts = 0;
+        size_t numFactWords = 0;
+
+        for (const uint32_t local : _active)
+        {
+            if (AnyBit(&_known[_regWordOffset[local]], _regWords[local]))
+            {
+                numFacts++;
+                numFactWords += 2 * _regWords[local];
+            }
+        }
+
+        if (!changed)
+        {
+            changed = (numFacts != block._factRegs.size());
+        }
+
+        if (!changed)
+        {
+            // As many registers with a known bit as before: they are the same registers
+            // with the same bits exactly when each stored one matches
+            size_t pos = 0;
+
+            for (const uint32_t local : block._factRegs)
+            {
+                const size_t numWords = _regWords[local];
+
+                const BitWord* const known = &_known[_regWordOffset[local]];
+                const BitWord* const value = &_value[_regWordOffset[local]];
+
+                if (!std::equal(known, known + numWords, &block._factWords[pos]) ||
+                    !std::equal(value, value + numWords, &block._factWords[pos + numWords]))
+                {
+                    changed = true;
+                    break;
+                }
+
+                pos += 2 * numWords;
+            }
+        }
+
+        if (changed)
+        {
+            block._keys = _keysWork;
+
+            block._factRegs.clear();
+            block._factWords.clear();
+
+            block._factRegs.reserve(numFacts);
+            block._factWords.reserve(numFactWords);
+
+            for (const uint32_t local : _active)
+            {
+                const size_t numWords = _regWords[local];
+
+                const BitWord* const known = &_known[_regWordOffset[local]];
+                const BitWord* const value = &_value[_regWordOffset[local]];
+
+                if (AnyBit(known, numWords))
+                {
+                    block._factRegs.push_back(local);
+
+                    block._factWords.insert(block._factWords.end(), known, known + numWords);
+                    block._factWords.insert(block._factWords.end(), value, value + numWords);
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    // 0: not known, 1: known to be 0, 2: known to be 1
+    unsigned LookupBit(const uint32_t local, const size_t bitIndex) const
+    {
+        if ((local == c_none) || (bitIndex >= _regWidth[local]))
+        {
+            return 0;
+        }
+
+        const size_t offset = _regWordOffset[local];
+
+        if (!TestBit(&_known[offset], bitIndex))
+        {
+            return 0;
+        }
+
+        return TestBit(&_value[offset], bitIndex) ? 2 : 1;
+    }
+
+    Lut AllocateScratchLut(const size_t numDstBits)
+    {
+        if (_lutScratchUsed == _lutScratch.size())
+        {
+            _lutScratch.emplace_back();
+        }
+
+        std::vector<LutEntry>& lutEntries = _lutScratch[_lutScratchUsed];
+
+        _lutScratchUsed++;
+
+        lutEntries.resize(numDstBits);
+
+        return InitializeLut(lutEntries);
+    }
+
+    void SetConstantBit(const size_t bitIndex, const bool value)
+    {
+        SetBit(_constantKnown.data(), bitIndex);
+
+        if (value)
+        {
+            SetBit(_constantValue.data(), bitIndex);
+        }
+    }
+
+    // The reference's evalAdd
+    void EvalAdd(const Operation& inputOp)
+    {
+        assert(Opcode::BinaryOp == inputOp._opcode);
+        assert(ParseTreeBinaryOpTypeAdd == inputOp._flags._binaryOpType);
+
+        assert(2 == inputOp._src.size());
+        assert(1 == inputOp._dst.size());
+
+        const size_t dstWidth = inputOp._dst[0].Width(_program);
+
+        // For each source operand
+        // Determine the maximum index of a bit that could be non-zero
+        std::array<size_t, 2> maxNonZeroSrcBit = {};
+
+        for (size_t srcOpIndex = 0; srcOpIndex < 2; srcOpIndex++)
+        {
+            size_t& result = maxNonZeroSrcBit[srcOpIndex];
+
+            const bool signExtend = inputOp.ShouldSignExtend(srcOpIndex);
+
+            const SourceOperand& srcOp = inputOp._src[srcOpIndex];
+
+            if (SourceOperandType::Literal == srcOp.Type())
+            {
+                const Literal& literal = srcOp.GetLiteral();
+
+                const mp_int resizedLiteral = Resize(literal, signExtend, dstWidth);
+
+                result = (resizedLiteral == 0) ? 0 : msb(resizedLiteral);
+            }
+            else
+            {
+                assert(SourceOperandType::Register == srcOp.Type());
+
+                const uint32_t local = _numbering.Find(srcOp.GetAccessedRegister()._registerIndex);
+
+                const size_t registerWidth = srcOp.Width(_program);
+
+                assert(dstWidth > 0);
+
+                // Check to see if the MSB of the source is known
+                const unsigned srcMsbKnownValue = LookupBit(local, registerWidth - 1);
+
+                for (size_t bitIndexPlusOne = dstWidth; bitIndexPlusOne > 0; bitIndexPlusOne--)
+                {
+                    const size_t bitIndex = bitIndexPlusOne - 1;
+
+                    if (bitIndex < registerWidth)
+                    {
+                        // Check if this bit has a known value
+                        if (LookupBit(local, bitIndex) != 1)
+                        {
+                            // A known constant non-zero bit,
+                            // or an unknown non-constant bit that could be non-zero at runtime
+                            result = bitIndex;
+                            break;
+                        }
+
+                        // Found a known zero bit
+                        // Continue searching
+                    }
+                    else
+                    {
+                        if (signExtend)
+                        {
+                            if (srcMsbKnownValue != 1)
+                            {
+                                // Sign-extending a non-zero MSB, or an unknown one
+                                result = bitIndex;
+                                break;
+                            }
+
+                            // Sign-extending a zero MSB
+                        }
+                        else
+                        {
+                            // Zero-extend, this bit is known to be zero
+                        }
+                    }
+                }
+            }
+        }
+
+        // Record which destination bits are zero
+        // +1 here because the carry can result in 1 more bit being set in the sum
+        // +1 again because the first zero bit is one beyond that
+        const size_t firstZeroDstBit = std::max(maxNonZeroSrcBit[0], maxNonZeroSrcBit[1]) + 2;
+
+        for (size_t i = firstZeroDstBit; i < dstWidth; i++)
+        {
+            SetConstantBit(i, false);
+        }
+    }
+
+    // The reference's evaluateLut
+    bool EvaluateLut(const Operation& inputOp)
+    {
+        bool result = false;
+
+        // LowerToLut reads the opcode, the flags, the sign extension mask and the operands,
+        // and nothing else of the operation
+        _tempOp._opcode = inputOp._opcode;
+        _tempOp._flags = inputOp._flags;
+        _tempOp._signExtendSourceMask = inputOp._signExtendSourceMask;
+        _tempOp._src = inputOp._src;
+        _tempOp._dst = inputOp._dst;
+
+        _lutScratchUsed = 0;
+
+        // DeepCopy is used to enable this function to modify the LUTs in _tempOp._flags._lut
+        // without modifying the original LUTs
+        if (LowerToLut(_program, _tempOp, _allocateScratchLut, LowerToLutBehavior::DeepCopy))
+        {
+            assert(Opcode::Lut == _tempOp._opcode);
+            assert(1 == _tempOp._dst.size());
+
+            assert(_tempOp._flags._lut._numDestinationBits == _tempOp._dst[0].Width(_program));
+
+            // The numbers of the register sources
+            _srcLocal.resize(_tempOp._src.size());
+
+            for (size_t i = 0; i < _tempOp._src.size(); i++)
+            {
+                const SourceOperand& srcOp = _tempOp._src[i];
+
+                _srcLocal[i] = (SourceOperandType::Register == srcOp.Type())
+                                   ? _numbering.Find(srcOp.GetAccessedRegister()._registerIndex)
+                                   : c_none;
+            }
+
+            // Determine if knowledge of constant input bits is helpful
+            for (size_t dstBitIndex = 0; dstBitIndex < _tempOp._flags._lut._numDestinationBits; dstBitIndex++)
+            {
+                LutLiteralValueTable lutLiteralValueTable;
+
+                bool anyOptimizationPresent = false;
+
+                const LutEntry& lutEntry = _tempOp._flags._lut._lutEntries[dstBitIndex];
+
+                for (size_t sourceIndex = 0; sourceIndex < lutEntry._numSources; sourceIndex++)
+                {
+                    const size_t sourceOperandIndex = lutEntry._sourceIndices[sourceIndex];
+
+                    const size_t sourceBitIndex = lutEntry._sourceBit[sourceIndex];
+
+                    if (SourceOperandType::Register == _tempOp._src[sourceOperandIndex].Type())
+                    {
+                        const unsigned knownValue = LookupBit(_srcLocal[sourceOperandIndex], sourceBitIndex);
+
+                        if (knownValue != 0)
+                        {
+                            lutLiteralValueTable[sourceIndex] = (knownValue == 2) ? 1ull : 0ul;
+
+                            anyOptimizationPresent = true;
+                        }
+                    }
+                }
+
+                if (anyOptimizationPresent)
+                {
+                    _optimizations.push_back(std::pair<size_t, LutLiteralValueTable>(dstBitIndex, lutLiteralValueTable));
+                }
+            }
+
+            // Modify _tempOp based on constant inputs
+            for (const auto& p : _optimizations)
+            {
+                assert(p.first < _tempOp._flags._lut._numDestinationBits);
+                LutEntry& le = _tempOp._flags._lut._lutEntries[p.first];
+
+                SetConstantLutSources(_tempOp, le, p.second);
+            }
+
+            // Determine which output bits are constant
+            for (size_t i = 0; i < _tempOp._flags._lut._numDestinationBits; i++)
+            {
+                const LutEntry& lutEntry = _tempOp._flags._lut._lutEntries[i];
+
+                if (lutEntry.IsConstantZero())
+                {
+                    SetConstantBit(i, false);
+                }
+                else if (lutEntry.IsConstantOne())
+                {
+                    SetConstantBit(i, true);
+                }
+            }
+
+            result = true;
+        }
+
+        return result;
+    }
+
+    // The reference's operationCb
+    void ProcessOperation(const Operation& inputOp, const bool isFinalPass, const bool allowNewLuts)
+    {
+        // Record that nothing is known about all destination registers
+        bool hasFifoDst = false;
+
+        for (const DestinationOperand& dstOp : inputOp._dst)
+        {
+            if (DestinationOperandType::Register == dstOp.Type())
+            {
+                const size_t registerIndex = dstOp.GetAccessedRegister()._registerIndex;
+
+                if (IsLocalRegisterType(_program._registerTable[registerIndex]._type))
+                {
+                    // Prepare numbered every local register that is written
+                    const uint32_t local = _numbering.Find(registerIndex);
+
+                    SetBit(_keysWork.data(), local);
+
+                    ZeroFact(local);
+                }
+            }
+            else
+            {
+                assert(DestinationOperandType::Fifo == dstOp.Type());
+                hasFifoDst = true;
+            }
+        }
+
+        // Only consider operations that act on local registers
+        if (!OperationUsesOnlyLocalReg(_program, inputOp))
+        {
+            return;
+        }
+
+        // Optimization assumes all destinations are registers
+        if (hasFifoDst)
+        {
+            return;
+        }
+
+        // Only analyze/transform operations that can be converted to Opcode::Lut
+        // and additions
+        const bool isAdd =
+            (Opcode::BinaryOp == inputOp._opcode) && (ParseTreeBinaryOpTypeAdd == inputOp._flags._binaryOpType);
+
+        if (!CanOpcodeBeLoweredToLut(inputOp._opcode) && !isAdd)
+        {
+            return;
+        }
+
+        // Determine which destination bits are constant.
+        // They are collected apart from the working map, because the destination can be a source.
+        // (Sized for the destination when there is exactly one, which is asserted
+        // only after the evaluation, as in the reference.)
+        _optimizations.clear();
+
+        const size_t dstWidth = (1 == inputOp._dst.size()) ? inputOp._dst[0].Width(_program) : 0;
+
+        const size_t numDstWords = (dstWidth + 63) / 64;
+
+        _constantKnown.assign(numDstWords, 0);
+        _constantValue.assign(numDstWords, 0);
+
+        if (EvaluateLut(inputOp))
+        {
+        }
+        else if (isAdd)
+        {
+            assert(_optimizations.empty());
+
+            EvalAdd(inputOp);
+        }
+
+        // Update the working map
+        assert(1 == inputOp._dst.size());
+
+        const size_t dstRegisterIndex = inputOp._dst[0].GetAccessedRegister()._registerIndex;
+
+        const uint32_t dstLocal = _numbering.Find(dstRegisterIndex);
+
+        if (AnyBit(_constantKnown.data(), numDstWords))
+        {
+            std::copy(_constantKnown.begin(), _constantKnown.end(), _known.begin() + _regWordOffset[dstLocal]);
+            std::copy(_constantValue.begin(), _constantValue.end(), _value.begin() + _regWordOffset[dstLocal]);
+
+            Activate(dstLocal);
+        }
+
+        if (isFinalPass && _constantBitMap)
+        {
+            // Store information about constant output values
+            std::map<size_t, bool> constantBits;
+
+            for (size_t i = 0; i < dstWidth; i++)
+            {
+                if (TestBit(_constantKnown.data(), i))
+                {
+                    constantBits.emplace_hint(constantBits.end(), i, TestBit(_constantValue.data(), i));
+                }
+            }
+
+            SafeInsert(*_constantBitMap, dstRegisterIndex, constantBits);
+        }
+
+        // If some sources are known to be constant
+        // then convert the operation to a lut and
+        // bake that information in
+        if (isFinalPass && allowNewLuts && !_optimizations.empty())
+        {
+            // IR modifications only occur after data flow analysis has converged
+            Operation& nonConstInputOp = const_cast<Operation&>(inputOp);
+
+            // Convert to LUT (permanently)
+            const bool lowerResult = LowerToLut(_program, nonConstInputOp, AllocateLut);
+            assert(lowerResult);
+
+            for (const auto& p : _optimizations)
+            {
+                assert(p.first < nonConstInputOp._flags._lut._numDestinationBits);
+                LutEntry& le = nonConstInputOp._flags._lut._lutEntries[p.first];
+
+                SetConstantLutSources(nonConstInputOp, le, p.second);
+            }
+
+            _didChangeIR = true;
+        }
+    }
+
+    Program& _program;
+    ControlFlowGraph& _cfg;
+    Function& _function;
+    ConstantBitMap* const _constantBitMap;
+    const OperationEnumerationMode _enumerationMode;
+
+    bool _supported;
+    bool _didChangeIR;
+
+    std::vector<Block> _blocks;
+    std::map<BasicBlock*, size_t> _blockIndex;
+    std::vector<Edge> _edges;
+
+    LocalRegisterNumbering _numbering;
+
+    // Per numbered register: its width in bits and in words, and where its masks start in _known and _value
+    std::vector<size_t> _regWidth;
+    std::vector<size_t> _regWords;
+    std::vector<size_t> _regWordOffset;
+
+    // Words in a set of numbered registers
+    size_t _keyWords;
+
+    // Numbered registers that are not local (only renaming reaches them)
+    std::vector<BitWord> _nonLocalMask;
+    bool _anyNonLocal;
+
+    // The working map: the registers with an entry ...
+    std::vector<BitWord> _keysWork;
+    std::vector<BitWord> _keysTmp;
+
+    // ... the known bits of every numbered register and their values (a value bit is set only if known) ...
+    std::vector<BitWord> _known;
+    std::vector<BitWord> _value;
+
+    // ... and the registers that may have a known bit
+    std::vector<uint32_t> _active;
+    std::vector<uint8_t> _inActive;
+
+    // For joins: the last join that had a known bit of the register
+    std::vector<uint32_t> _stamp;
+    uint32_t _stampCounter;
+
+    // Per operation
+    Operation _tempOp;
+    std::vector<std::vector<LutEntry>> _lutScratch;
+    size_t _lutScratchUsed;
+    const AllocateLutFn _allocateScratchLut;
+    std::vector<uint32_t> _srcLocal;
+    std::vector<std::pair<size_t, LutLiteralValueTable>> _optimizations;
+    std::vector<BitWord> _constantKnown;
+    std::vector<BitWord> _constantValue;
+};
+
+// KG_BACKEND_BCP, for comparing this file's two implementations of BitConstantPropagation:
+// "reference" runs upstream's; "check" runs both analyses and fails if any block's map differs.
+enum class BitConstantPropagationMode
+{
+    Default,
+    Reference,
+    Check
+};
+
+BitConstantPropagationMode GetBitConstantPropagationMode()
+{
+    static const BitConstantPropagationMode mode = []()
+    {
+        const char* const value = std::getenv("KG_BACKEND_BCP");
+
+        if (value && (0 == strcmp(value, "reference")))
+        {
+            return BitConstantPropagationMode::Reference;
+        }
+
+        if (value && (0 == strcmp(value, "check")))
+        {
+            return BitConstantPropagationMode::Check;
+        }
+
+        return BitConstantPropagationMode::Default;
+    }();
+
+    return mode;
+}
+} // namespace
+
+// Bit-level constant propagation for lut operations
+bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
+                            ConstantBitMap* const constantBitMap)
+{
+    const BitConstantPropagationMode mode = GetBitConstantPropagationMode();
+
+    if (BitConstantPropagationMode::Reference != mode)
+    {
+        BitConstantSolver solver(program, controlFlowGraph, function, constantBitMap);
+
+        if (solver.Supported())
+        {
+            solver.Solve();
+
+            if (BitConstantPropagationMode::Check == mode)
+            {
+                BitConstantPropagationReference(
+                    program, controlFlowGraph, function, nullptr, false,
+                    [&](DataFlowAnalysis<std::map<size_t, bool>>& dfa)
+                    {
+                        for (BasicBlock& bb : function._basicBlocks)
+                        {
+                            if (dfa.GetRegisterMap(&bb) != solver.GetRegisterMap(&bb))
+                            {
+                                throw std::runtime_error("KG_BACKEND_BCP=check: BitConstantPropagation's analysis "
+                                                         "differs from the reference's in function " +
+                                                         function._name);
+                            }
+                        }
+                    });
+            }
+
+            return solver.Apply();
+        }
+    }
+
+    return BitConstantPropagationReference(program, controlFlowGraph, function, constantBitMap, true,
+                                           [](DataFlowAnalysis<std::map<size_t, bool>>&) {});
 }
 
 // input:
