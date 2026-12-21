@@ -176,6 +176,9 @@ struct PropagationSearchTestStats
     size_t _searches;
     size_t _searchesOverWorkListSize;
     size_t _iterations;
+
+    // Largest value selected for any parameter
+    size_t _largestValue;
 };
 
 // The configuration that OptimizePropagations reads, for a self test to supply
@@ -709,6 +712,11 @@ static FifoPropagations OptimizePropagationsImpl(const Propagations& inputPropag
 
                 stats._iterations += std::get<2>(p).size();
             }
+
+            for (const size_t value : optimalValues)
+            {
+                stats._largestValue = std::max(stats._largestValue, value);
+            }
         }
 
         if (searched)
@@ -773,14 +781,137 @@ size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count)
         size_t iterationCount = 0;
         size_t fifoCount = 0;
 
+        // Solves one problem with each search and compares them
+        const auto compareSearches = [&](const std::string& name, PropagationSearchSettings settings,
+                                         const Propagations& registerPropagations, const std::vector<size_t>& regWidth,
+                                         const boost::optional<size_t>& expectedLargestValue)
+        {
+            PropagationSearchTestStats stats = {};
+
+            settings._stats = &stats;
+
+            const auto registerWidthCallback = [&](const size_t i) { return regWidth.at(i); };
+
+            // The FIFOs selected, or the first line of the exception thrown
+            const auto optimize = [&](const PropagationSearchMode searchMode, FifoPropagations& result)
+            {
+                std::string error;
+
+                settings._searchMode = searchMode;
+
+                try
+                {
+                    result = OptimizePropagationsImpl(registerPropagations, registerWidthCallback, &settings);
+                }
+                catch (std::exception& e)
+                {
+                    error = e.what();
+                    error = "exception: " + error.substr(0, error.find('\n'));
+                }
+
+                return error;
+            };
+
+            FifoPropagations expected;
+            const std::string expectedError = optimize(PropagationSearchMode::Reference, expected);
+
+            FifoPropagations actual;
+            const std::string actualError = optimize(PropagationSearchMode::Grouped, actual);
+
+            // Compares each search for jointly optimized parameters, and each bound
+            FifoPropagations verified;
+            const std::string verifiedError = optimize(PropagationSearchMode::Verify, verified);
+
+            std::string failure;
+
+            if (actualError != expectedError)
+            {
+                failure = "the grouped search ended with [" + actualError + "], upstream's with [" + expectedError + "]";
+            }
+            else if (actual != expected)
+            {
+                failure = "the grouped search returned different FIFOs";
+            }
+            else if (verifiedError != expectedError)
+            {
+                failure = "the verifying search ended with [" + verifiedError + "]";
+            }
+            else if (verified != expected)
+            {
+                failure = "the verifying search returned different FIFOs";
+            }
+
+            if (failure.empty() && expectedLargestValue && (stats._largestValue != expectedLargestValue.value()))
+            {
+                failure = "the largest value selected is " + std::to_string(stats._largestValue) + ", not " +
+                          std::to_string(expectedLargestValue.value()) + ": the problem does not test what it is for";
+            }
+
+            if (failure.empty())
+            {
+                if (stats._grouped)
+                {
+                    groupedCount++;
+                }
+
+                searchCount += stats._searches;
+                searchOverWorkListSizeCount += stats._searchesOverWorkListSize;
+                iterationCount += stats._iterations;
+                fifoCount += expected.size();
+            }
+            else
+            {
+                failureCount++;
+
+                if (failureCount <= 10)
+                {
+                    std::cout << "self test: problem " << name << " failed: " << failure << "\n";
+                }
+            }
+        };
+
+        // Problems whose optimum is the last value of a range that just needs the wider type (257 and 65537 values),
+        // and one that keeps such values in the work list. The random problems below never select a value above
+        // 65535: a depth is a value only if the registers it leaves cost less than the whole FIFO, which with 4 bits
+        // per register or more leaves a quarter of the depths at most, and with 1 bit registers are the optimum.
+        // With 2 bits per register, 32 bit registers and no alignment, an even depth D has D / 2 + 3 values.
+        {
+            PropagationSearchSettings settings = {};
+
+            settings._fifoBitsPerRegister = 2;
+            settings._fifoWidthAlignment = 1;
+            settings._fifoDepthAlignment = 1;
+            settings._fifoFixedCost = 128;
+            settings._fifoMergeDistance = 0;
+            settings._maxWorkListSize = size_t(1) << 20;
+
+            compareSearches("257 values", settings, {{{0, 508}, {0}}}, {32}, size_t(256));
+            compareSearches("65537 values", settings, {{{0, 131068}, {0}}}, {32}, size_t(65536));
+
+            // Cheapest in one FIFO of the lesser depth: the last value of the second parameter (75002 values),
+            // two before the last of the first (75003 values)
+            compareSearches("two parameters of 75000 values each", settings, {{{0, 150000}, {0}}, {{0, 149998}, {1}}},
+                            {32, 32}, size_t(75001));
+
+            // A register of 2^60 - 1 bits: costs wrap around, and upstream's search ends in an internal error.
+            // The grouped search must decline: without GroupedObjective::IsSearchable's overflow check
+            // it selects FIFOs without a word (seldom so: most such problems fail in both searches)
+            settings._fifoBitsPerRegister = 16;
+            settings._fifoWidthAlignment = 32;
+            settings._fifoDepthAlignment = 16;
+            settings._fifoMergeDistance = 1;
+            settings._maxWorkListSize = 16;
+
+            compareSearches("overflow", settings, {{{1, 3}, {0, 1}}, {{4, 9}, {2, 3, 4}}, {{6, 13}, {5, 6}}},
+                            {2, 1, 5, 4, 6, (size_t(1) << 60) - 1, 3}, boost::none);
+        }
+
         for (size_t testCase = 0; testCase < count; testCase++)
         {
             std::mt19937_64 rng(seed + testCase);
 
             const auto choose = [&](const std::initializer_list<size_t> values)
             { return *(values.begin() + (rng() % values.size())); };
-
-            PropagationSearchTestStats stats = {};
 
             PropagationSearchSettings settings = {};
 
@@ -790,7 +921,6 @@ size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count)
             settings._fifoFixedCost = choose({128, 128, 128, 0, 16, 1000});
             settings._fifoMergeDistance = choose({0, 1, 2, 2, 4, 4, 6});
             settings._maxWorkListSize = choose({4, 16, 64, 256, 1024, 4096, 65536});
-            settings._stats = &stats;
 
             // Random input propagations
             size_t rangeCount = 1 + (rng() % 14);
@@ -845,78 +975,7 @@ size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count)
                 regWidth[rng() % regWidth.size()] = std::numeric_limits<size_t>::max() / choose({1, 3, 1000});
             }
 
-            const auto registerWidthCallback = [&](const size_t i) { return regWidth.at(i); };
-
-            // The FIFOs selected, or the first line of the exception thrown
-            const auto optimize = [&](const PropagationSearchMode searchMode, FifoPropagations& result)
-            {
-                std::string error;
-
-                settings._searchMode = searchMode;
-
-                try
-                {
-                    result = OptimizePropagationsImpl(registerPropagations, registerWidthCallback, &settings);
-                }
-                catch (std::exception& e)
-                {
-                    error = e.what();
-                    error = "exception: " + error.substr(0, error.find('\n'));
-                }
-
-                return error;
-            };
-
-            FifoPropagations expected;
-            const std::string expectedError = optimize(PropagationSearchMode::Reference, expected);
-
-            FifoPropagations actual;
-            const std::string actualError = optimize(PropagationSearchMode::Grouped, actual);
-
-            // Compares each search for jointly optimized parameters, and each bound
-            FifoPropagations verified;
-            const std::string verifiedError = optimize(PropagationSearchMode::Verify, verified);
-
-            std::string failure;
-
-            if (actualError != expectedError)
-            {
-                failure = "the grouped search ended with [" + actualError + "], upstream's with [" + expectedError + "]";
-            }
-            else if (actual != expected)
-            {
-                failure = "the grouped search returned different FIFOs";
-            }
-            else if (verifiedError != expectedError)
-            {
-                failure = "the verifying search ended with [" + verifiedError + "]";
-            }
-            else if (verified != expected)
-            {
-                failure = "the verifying search returned different FIFOs";
-            }
-
-            if (failure.empty())
-            {
-                if (stats._grouped)
-                {
-                    groupedCount++;
-                }
-
-                searchCount += stats._searches;
-                searchOverWorkListSizeCount += stats._searchesOverWorkListSize;
-                iterationCount += stats._iterations;
-                fifoCount += expected.size();
-            }
-            else
-            {
-                failureCount++;
-
-                if (failureCount <= 10)
-                {
-                    std::cout << "self test: problem " << (seed + testCase) << " failed: " << failure << "\n";
-                }
-            }
+            compareSearches(std::to_string(seed + testCase), settings, registerPropagations, regWidth, boost::none);
         }
 
         std::cout << "self test: " << count << " problems from seed " << seed << ": " << failureCount
