@@ -2418,6 +2418,14 @@ struct IRContext : public KnownValueContext
 
     size_t GetCallStackIndex();
 
+    // GetCallStackIndex's answer for the innermost function instance, kept by the PushPopFunctionInstance that pushed
+    // it (null when none has). An instance's call stack is its chain of unique callers, fixed once instances are
+    // enumerated, and Program::GetCallStackIndex never forgets an index, so the first answer holds for as long as the
+    // instance is on the stack. The slot lives in the RAII object and allocates nothing: allocation patterns during IR
+    // generation reach the output (GlobalDataPropagation iterates basic blocks by address).
+    static constexpr size_t c_unknownCallStackIndex = std::numeric_limits<size_t>::max();
+    size_t* _callStackIndexSlot = nullptr;
+
     const std::string GetRegisterName(const AccessedRegister ar) const;
 
     ObjectPath GetBasicBlockContainerPath();
@@ -2794,17 +2802,29 @@ class PushPopIsInSimAssert
 class PushPopFunctionInstance
 {
   public:
-    PushPopFunctionInstance(IRContext& context, const FunctionInstance& instance) : _context(context)
+    PushPopFunctionInstance(IRContext& context, const FunctionInstance& instance)
+        : _context(context), _callStackIndex(IRContext::c_unknownCallStackIndex),
+          _savedCallStackIndexSlot(context._callStackIndexSlot)
     {
         _context._functionInstanceStack.push_back(instance);
+        _context._callStackIndexSlot = &_callStackIndex;
     }
 
-    ~PushPopFunctionInstance() { _context._functionInstanceStack.pop_back(); }
+    ~PushPopFunctionInstance()
+    {
+        _context._callStackIndexSlot = _savedCallStackIndexSlot;
+        _context._functionInstanceStack.pop_back();
+    }
 
   private:
+    PushPopFunctionInstance(const PushPopFunctionInstance&);
     PushPopFunctionInstance& operator=(const PushPopFunctionInstance&);
 
     IRContext& _context;
+
+    // IRContext::GetCallStackIndex's answer for this instance (see IRContext::_callStackIndexSlot)
+    size_t _callStackIndex;
+    size_t* _savedCallStackIndexSlot;
 };
 
 // RAII class for IRContext::_nonMaskingConditionStack

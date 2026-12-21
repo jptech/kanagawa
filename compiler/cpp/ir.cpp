@@ -2253,6 +2253,13 @@ size_t IRContext::GetCallStackIndex()
     // during unit tests
     assert(_expectEmptyFunctionInstanceStack == _functionInstanceStack.empty());
 
+    // Memoised per pushed instance (see _callStackIndexSlot)
+    const bool haveSlot = !_functionInstanceStack.empty() && _callStackIndexSlot;
+    if (haveSlot && *_callStackIndexSlot != c_unknownCallStackIndex)
+    {
+        return *_callStackIndexSlot;
+    }
+
     // the first entry in this list is the outermost frame
     std::list<StackFrame> stackFrames;
 
@@ -2290,7 +2297,14 @@ size_t IRContext::GetCallStackIndex()
         callStack.push(frame);
     }
 
-    return _program->GetCallStackIndex(callStack);
+    const size_t result = _program->GetCallStackIndex(callStack);
+
+    if (haveSlot)
+    {
+        *_callStackIndexSlot = result;
+    }
+
+    return result;
 }
 
 // Returns true if the non-inline function being compiled
