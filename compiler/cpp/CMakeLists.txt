@@ -1,39 +1,9 @@
-# kgrust's own backend: upstream Kanagawa's compiler/cpp (MIT, Microsoft;
-# imported at 98a2d8c), changed here for speed and graded byte for byte
-# against the library built from the untouched submodule
-# (scripts/backend-ab.py; docs/backend-journal.md).
-#
-# A project of its own, so that a change to the backend recompiles the
-# backend alone: LLVM, MLIR and CIRCT come prebuilt from the tree
-# scripts/build-backend.sh made (KG_LLVM_BUILD, default target/backend),
-# their headers from the submodule's sources (KANAGAWA_SOURCE_DIR).
-# Driven by scripts/build-backend-fork.sh.
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
 
-cmake_minimum_required(VERSION 3.30)
-project(kgrust_backend_fork LANGUAGES C CXX)
-
-set(KG_LLVM_BUILD "" CACHE PATH "A finished scripts/build-backend.sh build tree (target/backend)")
-set(KANAGAWA_SOURCE_DIR "" CACHE PATH "The upstream kanagawa checkout that tree was built from")
-if(NOT EXISTS "${KG_LLVM_BUILD}/llvm/lib/libCIRCTHW.a")
-  message(FATAL_ERROR "No LLVM/CIRCT build at KG_LLVM_BUILD=${KG_LLVM_BUILD}. Run scripts/build-backend.sh first.")
-endif()
-if(NOT EXISTS "${KANAGAWA_SOURCE_DIR}/thirdparty/circt/include")
-  message(FATAL_ERROR "No CIRCT sources under KANAGAWA_SOURCE_DIR=${KANAGAWA_SOURCE_DIR}.")
-endif()
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED True)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-# release: as upstream ships (no consistency checks); local: with them.
-set(BUILD_CHANNEL "release" CACHE STRING "release or local")
-# Extra flags for an experiment (-O3, -flto=thin, -fprofile-use=…), on top of the build type's.
-set(KG_BACKEND_CXX_FLAGS "" CACHE STRING "Extra C++ flags for the backend's own sources")
-set(KG_BACKEND_LINK_FLAGS "" CACHE STRING "Extra link flags for the backend library")
-
-cmake_policy(SET CMP0167 NEW)
-find_package(Boost 1.88 CONFIG REQUIRED HINTS ${Boost_DIR} ${Boost_DIR}/lib/cmake)
-find_package(Threads REQUIRED)
+# kanagawa_lib - The Kanagawa compiler back-end as a shared library.
+# This library is linked with the front-end code to produce the final
+# kanagawa executable.
 
 set(CPP_SOURCES
     backend_common.cpp
@@ -70,137 +40,244 @@ set(CPP_SOURCES
     verilog.cpp
 )
 
-# Stop CMake from auto-including pch.h, so that source files stay valid C++.
+# Compiler settings for building Kanagawa C++
+
+# Stop CMake from auto-including pch.h
+# to ensure that source files are always valid C++
 set(CMAKE_CXX_COMPILE_OPTIONS_USE_PCH "")
 
-# Upstream's flags for this compiler (its compiler/cpp/CMakeLists.txt), but
-# line tables in place of full debug information: enough for a profiler and
-# a stack trace, and the library links in seconds.
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set(CMAKE_CXX_FLAGS "-DNDEBUG -DBOOST_USES_XMM -gline-tables-only ${KG_BACKEND_CXX_FLAGS}")
-else()
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DNDEBUG -g1 ${KG_BACKEND_CXX_FLAGS}")
+# Required to link a dynamic library with a static library
+if(UNIX)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
-set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2")
-# Clang's default, said aloud: placement's floats (place.cpp) round as
-# upstream's only while `a * b + c` fuses within an expression and never
-# across two.
+
+# Default / common MSVC settings
+include(${CMAKE_SOURCE_DIR}/build/cmake/msvc.cmake)
+
+if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /DNOMINMAX /DWIN32_LEAN_AND_MEAN /W3 /WX /wd4244 /wd4624 /wd4146 /w15032 /wd4319 /wd4297 /wd4091 /wd4834 /wd4018 /wd4996 /wd4267 /wd4244 /DBOOST_INTERPROCESS_DETAIL_STD_FWD_HPP /DBOOST_ALL_NO_LIB /fp:strict" )
+    set(CMAKE_CXX_FLAGS "${CMAKE_C_FLAGS} /DNOMINMAX /DWIN32_LEAN_AND_MEAN /W3 /WX /wd4244 /wd4624 /wd4146 /w15032 /wd4319 /wd4297 /wd4091 /wd4834 /wd4018 /wd4996 /wd4267 /wd4244 /DBOOST_INTERPROCESS_DETAIL_STD_FWD_HPP /DBOOST_ALL_NO_LIB /fp:strict" )
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /GR /EHsc /bigobj /MP4")
+endif()
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    set(CMAKE_CXX_FLAGS "-fstandalone-debug -DNDEBUG -DBOOST_USES_XMM")
+endif()
+
+# Clang's default, stated explicitly: place.cpp's floating-point results match
+# the original code only while `a * b + c` fuses within one expression and
+# never across two.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=on")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=on")
 endif()
 
 add_library(kanagawa_lib SHARED ${CPP_SOURCES})
+
+# Change the actual library filename to "kanagawa.dll" on Windows, "libkanagawa.so" (on Linux), etc.
 set_target_properties(kanagawa_lib PROPERTIES
-    OUTPUT_NAME "kanagawa-backend"
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/dist/bin"
-    CXX_VISIBILITY_PRESET default
-    VISIBILITY_INLINES_HIDDEN ON
+    OUTPUT_NAME ${KANAGAWA_SHARED_LIBRARY_NAME}
 )
+
 if(BUILD_CHANNEL STREQUAL "release" OR BUILD_CHANNEL STREQUAL "nightly")
-  target_compile_definitions(kanagawa_lib PRIVATE KANAGAWA_SKIP_CONSISTENCY_CHECKS=1)
-endif()
-target_compile_definitions(kanagawa_lib PRIVATE "BOOST_STACKTRACE_USE_ADDR2LINE")
-if(APPLE)
-  target_compile_definitions(kanagawa_lib PRIVATE "BOOST_STACKTRACE_GNU_SOURCE_NOT_REQUIRED")
+    target_compile_definitions(kanagawa_lib PRIVATE KANAGAWA_SKIP_CONSISTENCY_CHECKS=1)
 endif()
 
+target_include_directories(kanagawa_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Enable pre-compiled headers for faster builds
 target_precompile_headers(kanagawa_lib PRIVATE [["pch.h"]])
 set_source_files_properties(platform.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(stack_trace.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
-# The headers, in the order the unified build gives them.
-set(_circt "${KANAGAWA_SOURCE_DIR}/thirdparty/circt")
-target_include_directories(kanagawa_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(kanagawa_lib SYSTEM PRIVATE
-    "${KG_LLVM_BUILD}/llvm/tools/mlir/include"
-    "${_circt}/llvm/mlir/include"
-    "${KG_LLVM_BUILD}/llvm/include"
-    "${_circt}/llvm/llvm/include"
-    "${_circt}/include"
-    "${KG_LLVM_BUILD}/llvm/tools/circt/include"
-)
+# Adds Boost to the include path
+target_link_libraries(kanagawa_lib PRIVATE Boost::headers)
 
-target_link_libraries(kanagawa_lib PRIVATE Boost::headers Threads::Threads)
-
-# What the unified build's link line resolves upstream's library list to
-# (build.ninja, the kanagawa_lib link), as archives of the prebuilt tree.
-set(KG_LLVM_LIBS
-    CIRCTCombTransforms CIRCTExportVerilog CIRCTHWToSV CIRCTHWArithToHW 
-    CIRCTKanagawaTransforms CIRCTSeqTransforms CIRCTSeqToSV CIRCTPipelineToHW 
-    CIRCTPipelineTransforms CIRCTSVTransforms CIRCTHWArith MLIROptLib CIRCTOM CIRCTVerif 
-    MLIREmitCDialect CIRCTKanagawa CIRCTCFToHandshake CIRCTTransforms LLVMBitWriter 
-    CIRCTPipelineOps CIRCTSSP CIRCTScheduling CIRCTDebug MLIRBytecodeWriter 
-    MLIRBytecodeOpInterface MLIRDebug MLIRObservers MLIRPluginsLib CIRCTHWTransforms 
-    CIRCTOpCountAnalysis MLIRControlFlowTransforms MLIRBufferizationTransforms 
-    MLIRBufferizationDialect MLIRSparseTensorDialect MLIRAffineToStandard 
-    MLIRAffineTransforms MLIRMemRefUtils MLIRSCFUtils MLIRVectorUtils MLIRAffineUtils 
-    MLIRAffineAnalysis MLIRSCFDialect MLIRMemorySlotUtils MLIRVectorDialect 
-    MLIRMaskableOpInterface MLIRMaskingOpInterface MLIRTensorDialect 
-    MLIRParallelCombiningOpInterface MLIRAffineDialect MLIRMemRefDialect MLIRArithUtils 
-    MLIRDialectUtils MLIRComplexDialect MLIRIndexingMapOpInterface MLIRVectorInterfaces 
-    CIRCTHandshakeToDC CIRCTDC CIRCTHandshake CIRCTESI CIRCTMSFTTransforms CIRCTMSFT 
-    MLIRControlFlowDialect MLIRTranslateLib MLIRFuncDialect CIRCTSV CIRCTSeq MLIRArithDialect 
-    MLIRCastInterfaces CIRCTLTL CIRCTComb CIRCTEmit CIRCTHW MLIRInferIntRangeCommon 
-    MLIRShapedOpInterfaces CIRCTSupport MLIRTransforms MLIRUBDialect MLIRMemorySlotInterfaces 
-    MLIRRuntimeVerifiableOpInterface MLIRMemOpInterfaces MLIRTransformUtils MLIRRewrite 
-    MLIRRewritePDL MLIRPDLToPDLInterp MLIRPDLInterpDialect MLIRPDLDialect 
-    MLIRSubsetOpInterface MLIRValueBoundsOpInterface MLIRDestinationStyleOpInterface 
-    MLIRParser MLIRBytecodeReader MLIRAsmParser MLIRPass MLIRAnalysis MLIRViewLikeInterface 
-    MLIRLoopLikeInterface MLIRControlFlowInterfaces MLIRFunctionInterfaces MLIRCallInterfaces 
-    MLIRDataLayoutInterfaces MLIRPresburger MLIRInferStridedMetadataInterface 
-    MLIRInferIntRangeInterface MLIRIRDL MLIRInferTypeOpInterface MLIRSideEffectInterfaces 
-    MLIRDialect MLIRRemarkStreamer MLIRIR MLIRSupport LLVMAnalysis LLVMProfileData 
-    LLVMSymbolize LLVMDebugInfoGSYM LLVMDebugInfoPDB LLVMDebugInfoCodeView LLVMDebugInfoMSF 
-    LLVMDebugInfoBTF LLVMDebugInfoDWARF LLVMObject LLVMIRReader LLVMAsmParser LLVMBitReader 
-    LLVMTextAPI LLVMMCParser LLVMFrontendHLSL LLVMCore LLVMRemarks LLVMBitstreamReader LLVMMC 
-    LLVMDebugInfoDWARFLowLevel LLVMBinaryFormat LLVMTargetParser LLVMSupport LLVMDemangle 
-)
-set(_archives)
-foreach(_lib IN LISTS KG_LLVM_LIBS)
-  set(_archive "${KG_LLVM_BUILD}/llvm/lib/lib${_lib}.a")
-  if(NOT EXISTS "${_archive}")
-    message(FATAL_ERROR "${_archive} is missing from the prebuilt tree")
-  endif()
-  list(APPEND _archives "${_archive}")
-endforeach()
-if(APPLE)
-  target_link_libraries(kanagawa_lib PRIVATE ${_archives})
-else()
-  target_link_libraries(kanagawa_lib PRIVATE -Wl,--start-group ${_archives} -Wl,--end-group)
+if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
+    # Ensure that interface functions are exported
+    target_compile_definitions(kanagawa_lib PRIVATE "EXPORT_API")
 endif()
-# kgrust: export only the C API (the `API` functions of parse_tree.h and
-# internal_tests.h, which kg-backend-sys binds, and the self-test of
-# local_data_propagation.h, which scripts/backend-bnb-selftest.py calls) instead of every LLVM, MLIR
-# and CIRCT symbol in the archives. dlopen then binds and coalesces a few
-# dozen symbols, not ~28,000: it drops from ~59M to ~14M instructions, about
-# 40% of a trivial program's backend run (docs/backend-notes/ir-generation.md).
-# Nothing reads the internal symbols from outside; the stack traces in
-# internal-error messages symbolise from the debug info, not the exports.
+
+if(WIN32)
+    target_link_libraries(kanagawa_lib PUBLIC ntdll.lib)
+endif()
+
+# Make boost stack trace print function names in addition to addresses
+target_compile_definitions(kanagawa_lib PRIVATE "BOOST_STACKTRACE_USE_ADDR2LINE")
+
 if(APPLE)
-  set(_exports "${CMAKE_CURRENT_BINARY_DIR}/kanagawa_lib.exports")
-  set(_export_names)
-  foreach(_header parse_tree.h internal_tests.h local_data_propagation.h)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}")
-    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}" _decls REGEX "^[ \t]*API [^(]*[A-Za-z_0-9]+\\(")
-    foreach(_decl IN LISTS _decls)
-      string(REGEX MATCH "([A-Za-z_0-9]+)\\(" _match "${_decl}")
-      list(APPEND _export_names "_${CMAKE_MATCH_1}")
+    target_compile_definitions(kanagawa_lib PRIVATE "BOOST_STACKTRACE_GNU_SOURCE_NOT_REQUIRED")
+endif()
+
+# Export only the C API (the `API` functions in these headers) instead of every
+# LLVM, MLIR and CIRCT symbol in the archives: loading the library then binds a
+# few dozen symbols, not ~28,000 (doc/backend-perf/notes/ir-generation.md).
+if(APPLE)
+    set(_exports "${CMAKE_CURRENT_BINARY_DIR}/kanagawa_lib.exports")
+    set(_export_names)
+    foreach(_header parse_tree.h internal_tests.h local_data_propagation.h)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}")
+        file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}" _decls REGEX "^[ \t]*API [^(]*[A-Za-z_0-9]+\\(")
+        foreach(_decl IN LISTS _decls)
+            string(REGEX MATCH "([A-Za-z_0-9]+)\\(" _match "${_decl}")
+            list(APPEND _export_names "_${CMAKE_MATCH_1}")
+        endforeach()
     endforeach()
-  endforeach()
-  list(REMOVE_DUPLICATES _export_names)
-  # Declared in parse_tree.h and never defined (kg-backend-sys knows it).
-  list(REMOVE_ITEM _export_names _ParseStages)
-  list(LENGTH _export_names _export_count)
-  if(_export_count LESS 80)
-    message(FATAL_ERROR "found only ${_export_count} API functions to export")
-  endif()
-  list(JOIN _export_names "\n" _export_text)
-  file(WRITE "${_exports}" "${_export_text}\n")
-  target_link_options(kanagawa_lib PRIVATE "LINKER:-exported_symbols_list,${_exports}")
-  set_property(TARGET kanagawa_lib APPEND PROPERTY LINK_DEPENDS "${_exports}")
+    list(REMOVE_DUPLICATES _export_names)
+    # Declared in parse_tree.h but never defined.
+    list(REMOVE_ITEM _export_names _ParseStages)
+    list(LENGTH _export_names _export_count)
+    if(_export_count LESS 80)
+        message(FATAL_ERROR "Found only ${_export_count} API functions to export")
+    endif()
+    list(JOIN _export_names "\n" _export_text)
+    file(WRITE "${_exports}" "${_export_text}\n")
+    target_link_options(kanagawa_lib PRIVATE "LINKER:-exported_symbols_list,${_exports}")
+    set_property(TARGET kanagawa_lib APPEND PROPERTY LINK_DEPENDS "${_exports}")
 endif()
 
-if(KG_BACKEND_LINK_FLAGS)
-  separate_arguments(_link_flags NATIVE_COMMAND "${KG_BACKEND_LINK_FLAGS}")
-  target_link_options(kanagawa_lib PRIVATE ${_link_flags})
+# Link with pthread library for threading support
+target_link_libraries(kanagawa_lib PRIVATE Threads::Threads)
+
+# Add CIRCT targets/library dependencies
+target_link_libraries(kanagawa_lib PRIVATE
+    CIRCTComb
+    CIRCTCombTransforms
+    CIRCTExportVerilog
+    CIRCTHW
+    CIRCTHWToSV
+    CIRCTHWArith
+    CIRCTHWArithToHW
+    CIRCTHWTransforms
+    CIRCTKanagawa
+    CIRCTKanagawaTransforms
+    CIRCTMSFT
+    CIRCTMSFTTransforms
+    CIRCTSeq
+    CIRCTSeqTransforms
+    CIRCTSeqToSV
+    CIRCTPipelineOps
+    CIRCTPipelineToHW
+    CIRCTPipelineTransforms
+    CIRCTSV
+    CIRCTSVTransforms
+    CIRCTHWArith
+    CIRCTTransforms
+    MLIRIR
+    MLIRMemRefDialect
+    MLIROptLib
+    MLIRParser
+    MLIRFuncDialect
+    MLIRSupport
+    MLIRTransforms
+    CIRCTOM
+    CIRCTVerif
+    CIRCTLTL
+    MLIREmitCDialect
+    CIRCTKanagawa
+    CIRCTCFToHandshake
+    MLIRMaskableOpInterface
+    MLIRMaskingOpInterface
+    CIRCTDC
+    CIRCTTransforms
+    MLIRSCFDialect
+    MLIRParallelCombiningOpInterface
+    MLIRMemRefDialect
+    MLIRDialectUtils
+    MLIRArithUtils
+    LLVMBitWriter
+    LLVMProfileData
+    LLVMSymbolize
+    LLVMObject
+    LLVMIRReader
+    LLVMAsmParser
+    LLVMBitReader
+    LLVMTextAPI
+    MLIRShapedOpInterfaces
+    MLIRValueBoundsOpInterface
+    MLIRDestinationStyleOpInterface
+    CIRCTPipelineOps
+    CIRCTESI
+    MLIRControlFlowDialect
+    MLIRTranslateLib
+    MLIRArithDialect
+    MLIRCastInterfaces
+    MLIRInferIntRangeCommon
+    MLIRUBDialect
+    CIRCTSSP
+    LLVMCore
+    LLVMBinaryFormat
+    LLVMRemarks
+    LLVMBitstreamReader
+    LLVMTargetParser
+    CIRCTScheduling
+    MLIRFuncDialect
+    CIRCTSeq
+    CIRCTSV
+    CIRCTComb
+    CIRCTHW
+    CIRCTSupport
+    CIRCTDebug
+    CIRCTEmit
+    MLIRTransforms
+    MLIRMemorySlotInterfaces
+    MLIRRuntimeVerifiableOpInterface
+    MLIRTransformUtils
+    MLIRRewrite
+    MLIRPDLToPDLInterp
+    MLIRPDLInterpDialect
+    MLIRPDLDialect
+    MLIRRewritePDL
+    MLIRParser
+    MLIRBytecodeReader
+    MLIRAsmParser
+    MLIRBytecodeWriter
+    MLIRBytecodeOpInterface
+    MLIRDebug
+    MLIRObservers
+    MLIRPluginsLib
+    MLIRPass
+    MLIRAnalysis
+    MLIRControlFlowInterfaces
+    MLIRViewLikeInterface
+    MLIRCallInterfaces
+    MLIRLoopLikeInterface
+    MLIRFunctionInterfaces
+    MLIRInferIntRangeInterface
+    MLIRDataLayoutInterfaces
+    MLIRPresburger
+    MLIRInferTypeOpInterface
+    MLIRSideEffectInterfaces
+    MLIRDialect
+    MLIRIR
+    MLIRSupport
+    LLVMSupport
+    LLVMDemangle
+)
+
+# Add CIRCT include directories
+get_target_property(CIRCT_INCLUDES CIRCTHW INCLUDE_DIRECTORIES)
+target_include_directories(kanagawa_lib PUBLIC "${CIRCT_INCLUDES}")
+
+# This is needed to avoid generator expressions in OUTPUT
+set(KANAGAWA_LIB_NAME "${CMAKE_SHARED_LIBRARY_PREFIX}${KANAGAWA_SHARED_LIBRARY_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+set(KANAGAWA_LIB_DEST "${BUILD_OUTPUT_BIN_DIR}/${KANAGAWA_LIB_NAME}")
+
+# Copy the shared library into the dest/bin directory
+add_custom_command(TARGET kanagawa_lib POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<SHELL_PATH:${BUILD_OUTPUT_BIN_DIR}>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:kanagawa_lib>"
+        "${BUILD_OUTPUT_BIN_DIR}/$<TARGET_FILE_NAME:kanagawa_lib>"
+  # Re-run when the actual built lib changes, and only after the exe exists (dir ready)
+    VERBATIM
+)
+
+if (MSVC AND CMAKE_BUILD_TYPE MATCHES "Debug|RelWithDebInfo")
+    add_custom_command(TARGET kanagawa_lib POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<SHELL_PATH:${BUILD_OUTPUT_BIN_DIR}>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_PDB_FILE:kanagawa_lib>"
+            "${BUILD_OUTPUT_BIN_DIR}/$<TARGET_FILE_BASE_NAME:kanagawa_lib>.pdb"
+        VERBATIM
+    )
 endif()
