@@ -17,7 +17,13 @@ time alone, with the same compiler and flags on both sides:
 | `numeric/float.k` | 14.07 s | 3.04 s | 4.6× |
 | `processor/risc-v.k` | 172 s | 18.8 s | 9.2× |
 
-These times have not been taken again since later upstream changes were merged.
+These times have not been taken again since upstream 1.4.0 was merged. The
+output has: on 2026-12-23, against unmodified upstream `f9cdc53`, 3,053 recorded
+programs gave the same result (37 differing only in the comment order described
+below, 260 failing identically in both), as did 96 `--mem-to-reg` programs against
+upstream patched to number in creation order. Summed CPU time over the 3,053 was
+1,680 s for upstream and 234 s here. The largest RISC-V programs were not in that
+run.
 
 ## Output
 
