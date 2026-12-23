@@ -866,7 +866,7 @@ ObjectiveFunctionBounds GroupedObjective::Evaluate(const IntegerParameterVector&
 }
 
 // The grouped search replaces the callback search only where it can be shown to take the same decisions.
-// This function checks the premises of that argument (docs/backend-notes/branch-and-bound.md):
+// This function checks the premises of that argument (doc/backend-perf/notes/branch-and-bound.md):
 //
 // 1. No sum that either search computes can wrap around, so the bounds are the natural numbers they stand for,
 //    and std::numeric_limits<size_t>::max() is not a bound of any vector.

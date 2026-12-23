@@ -199,7 +199,7 @@ void IntegerBranchAndBoundSparse(const std::vector<size_t>& parameterRanges,
 //
 // with every sum taken modulo 2^64, exactly as a callback written with size_t would compute it.
 // The search can then bound a vector from the vector it refines in constant time,
-// where the callback visits every parameter (docs/backend-notes/branch-and-bound.md).
+// where the callback visits every parameter (doc/backend-perf/notes/branch-and-bound.md).
 struct GroupedObjective
 {
     static constexpr uint32_t c_noGroup = 0xffffffffu;
@@ -272,7 +272,7 @@ void IntegerBranchAndBoundSparseObserved(const std::vector<size_t>& parameterRan
                                          const SearchObserver* const observer);
 
 // Counters and timers of OptimizePropagations and the grouped search, printed to stderr when the process exits.
-// Compiled in with -DKG_BNB_STATS (scripts/build-backend-fork.sh --cxx-flags -DKG_BNB_STATS), otherwise no code.
+// Compiled in with -DKG_BNB_STATS (as an extra compiler flag), otherwise no code.
 #ifdef KG_BNB_STATS
 struct GroupedSearchStats
 {

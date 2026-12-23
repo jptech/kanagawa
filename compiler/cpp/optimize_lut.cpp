@@ -2692,7 +2692,7 @@ namespace
 // - The work list pops the block that comes first in a reverse post-order of the graph, where
 //   the reference pops the block at the lowest heap address.
 //
-// docs/backend-notes/bit-constant-propagation.md has the argument for why the maps are the same.
+// doc/backend-perf/notes/bit-constant-propagation.md has the argument for why the maps are the same.
 // ---------------------------------------------------------------------------------------------
 
 using BitWord = uint64_t;

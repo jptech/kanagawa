@@ -1,0 +1,53 @@
+# The faster backend
+
+This fork of [microsoft/kanagawa](https://github.com/microsoft/kanagawa)
+carries a faster version of the C++ backend (`compiler/cpp`). It is not a
+Microsoft release. The language, frontend and libraries are upstream's.
+
+## Results
+
+Measured 2026-12-21 on a 16-core M3 Max, on top of upstream `98a2d8c`. Backend
+time alone, with the same compiler and flags on both sides:
+
+| Program | Upstream | This fork | |
+|---|---|---|---|
+| `data/cache.k` | 4.98 s | 0.97 s | 5.1× |
+| `data/bits.k` | 3.50 s | 0.61 s | 5.7× |
+| `data/array.k` | 9.36 s | 1.78 s | 5.3× |
+| `numeric/float.k` | 14.07 s | 3.04 s | 4.6× |
+| `processor/risc-v.k` | 172 s | 18.8 s | 9.2× |
+
+These times have not been taken again since later upstream changes were merged.
+
+## Output
+
+The aim is output identical to upstream's. Known differences:
+
+- **`--mem-to-reg` numbering.** Upstream numbers these memories in an order
+  that follows heap addresses, so it can vary between builds. This fork uses
+  creation order. `KG_BACKEND_STABLE_ORDER=0` restores upstream's order.
+- **Order of source locations in comments.** It varies between upstream's own
+  runs, and still does here.
+
+Tested on macOS (Apple silicon) only. Linux and Windows are untested.
+
+## Switches
+
+Behaviour that upstream does not have is behind `KG_BACKEND_*` environment
+variables, documented where they are read (start at `compiler/cpp/kg_switches.h`).
+
+## Branches
+
+- `main` mirrors upstream and takes no commits of its own.
+- `jptech/perf-work` is where this work happens. Update it by merging `main`.
+- The tag `perf-base-98a2d8c` is the backend exactly as it was measured above.
+  It builds only with kgrust's scripts; later commits build normally.
+
+## Background
+
+[`notes/`](notes/README.md) explains the individual changes, and
+[`journal.md`](journal.md) is the chronological record. Both were written in
+[kgrust](https://github.com/jptech/kgrust), where the work began, and are kept
+as written: `backend/cpp` there is `compiler/cpp` here, and the `scripts/`,
+`backend/` and `docs/plans/` paths and most commit hashes they cite refer to a
+kgrust branch that is not published.

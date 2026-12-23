@@ -1,5 +1,8 @@
 # Kanagawa: Wavefront Threading for Hardware Design
 
+> **This is a fork** of [microsoft/kanagawa](https://github.com/microsoft/kanagawa) with a faster compiler backend, and is not a Microsoft release.
+> See [doc/backend-perf](doc/backend-perf/README.md) for what changed, measurements and known differences.
+
 Kanagawa is a high-level, imperative programming language for hardware design.
 It introduces **Wavefront Threading**, a new execution model that makes concurrency explicit, enabling efficient and predictable parallel hardware.
 

@@ -576,7 +576,7 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
     return didChangeIR;
 }
 
-// kgrust: dead-operation liveness, restructured (docs/backend-journal.md,
+// kgrust: dead-operation liveness, restructured (doc/backend-perf/journal.md,
 // 2026-12-21 §4). What it computes is upstream's, unchanged: the least
 // fixed point of
 //

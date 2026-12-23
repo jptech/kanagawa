@@ -2122,7 +2122,7 @@ using RegisterDistanceMap = std::map<size_t, size_t>;
 // (--mem-to-reg). Upstream's is the order of the blocks' addresses — the
 // allocator's, and with a thread pool having run before it, not quite the
 // same every run. Under KG_BACKEND_STABLE_ORDER it is the order the blocks
-// were created in (docs/backend-journal.md, 2026-12-21 section 8).
+// were created in (doc/backend-perf/journal.md, 2026-12-21 section 8).
 static bool BasicBlockCreatedBefore(const BasicBlock* const lhs, const BasicBlock* const rhs)
 {
     if (kg::StableOrder() && (lhs->_indexWithinFunction != rhs->_indexWithinFunction))

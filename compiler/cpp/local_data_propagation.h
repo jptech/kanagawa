@@ -34,7 +34,7 @@ FifoPropagations OptimizePropagations(const Propagations& propagations, const Re
 
 extern "C"
 {
-    // Solves random problems with upstream's search and with the grouped search (scripts/backend-bnb-selftest.py)
+    // Solves random problems with upstream's search and with the grouped search (kgrust's scripts/backend-bnb-selftest.py)
     // Returns the number of problems for which they disagree
     // (API: the library exports only what is declared so, backend/cpp/CMakeLists.txt)
     API size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count);

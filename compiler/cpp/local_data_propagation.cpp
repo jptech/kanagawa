@@ -123,7 +123,7 @@ Propagations GetDataPropagations(const Program& program, BasicBlock& basicBlock,
     return propagations;
 }
 
-// KG_BACKEND_BNB selects how OptimizePropagations searches (docs/backend-notes/branch-and-bound.md):
+// KG_BACKEND_BNB selects how OptimizePropagations searches (doc/backend-perf/notes/branch-and-bound.md):
 //   (unset)    the grouped search (same decisions as the callback search, far less work)
 //   reference  upstream's callback search
 //   check      both, and an exception if they decompose the problem differently or select different values
@@ -749,7 +749,7 @@ FifoPropagations OptimizePropagations(const Propagations& inputPropagations, con
 }
 
 // Random problems for OptimizePropagations, each solved by upstream's callback search and by the grouped search
-// (scripts/backend-bnb-selftest.py). Small work list sizes make most problems exceed them, which is the path
+// (kgrust's scripts/backend-bnb-selftest.py). Small work list sizes make most problems exceed them, which is the path
 // where the two searches differ most in how they work.
 // Returns the number of problems for which the two searches disagree in any way
 size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count)

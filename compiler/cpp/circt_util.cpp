@@ -2990,7 +2990,7 @@ std::string MlirModule::Generate()
     // verified before ExportVerilog and after it, so that invalid IR from a
     // pass is still rejected with upstream's message, though with the
     // diagnostics of the module at that point rather than those of the first
-    // pass that broke it (docs/backend-notes/output-stage.md, "What is not
+    // pass that broke it (doc/backend-perf/notes/output-stage.md, "What is not
     // identical").
     pm.enableVerifier(VerifyAllPasses());
 

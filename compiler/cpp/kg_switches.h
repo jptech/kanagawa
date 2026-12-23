@@ -2,7 +2,7 @@
 // from the environment. A switch that makes the fork do something upstream
 // does not is off unless set to something other than "0" or the empty
 // string; the one exception is said where it is declared.
-// (docs/backend-journal.md lists them and what each is for.)
+// (doc/backend-perf/journal.md lists them and what each is for.)
 
 #pragma once
 
