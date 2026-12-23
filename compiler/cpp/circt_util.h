@@ -6,6 +6,7 @@
 #include <circt/Dialect/HW/HWOps.h>
 #include <circt/Dialect/Kanagawa/KanagawaOps.h>
 #include <circt/Dialect/Pipeline/PipelineOps.h>
+#include <circt/Dialect/SV/SVOps.h>
 #include <circt/Dialect/Seq/SeqTypes.h>
 #include <circt/Support/LLVM.h>
 #include <mlir/IR/Value.h>
@@ -327,11 +328,11 @@ class ModuleDeclarationHelper
 
     std::string AssignPortOptional(const std::string& portName);
 
-    // Returns the InOut-typed sv::LogicOp value for an output port's net.
+    // Returns the sv::VarOp handle (!sv.var) backing an output port.
     // AssignPort() must have been called first for this port.
-    mlir::Value GetOutputNetInOutValue(const std::string& portName) const;
+    mlir::Value GetOutputVarValue(const std::string& portName) const;
 
-    void AddTypedefs(const std::string& typeScopeName);
+    void AddTypedefs(const std::string& packageName);
 
     void RegisterNamedType(const Type* kanagawaType);
 
@@ -415,14 +416,14 @@ class ModuleDeclarationHelper
     std::map<std::string, size_t> _portNameToIndex;
     std::map<std::string, mlir::Value> _outputValues;
 
-    // Maps port name to the InOut-typed sv::LogicOp value for the output net
-    std::map<std::string, mlir::Value> _outputNetInOutValues;
+    // Maps port name to the sv::VarOp handle (!sv.var) backing the output port
+    std::map<std::string, mlir::Value> _outputVarValues;
 
     // Maps port name to mlir operation which represents the port
     std::map<std::string, mlir::Value> _inputPortOps;
     std::map<std::string, mlir::Value> _outputPortOps;
 
-    circt::hw::TypeScopeOp _typeScopeOp;
+    circt::sv::PackageOp _packageOp;
 
     // Maps Kanagawa Type* to hw::TypeAliasType for named types
     std::map<const Type*, mlir::Type> _typeAliasCache;
