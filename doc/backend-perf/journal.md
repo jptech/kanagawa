@@ -1205,7 +1205,7 @@ at the same time. Ryzen 9 7950X, Windows 11, seconds, medians of five; one run e
 | `float.k` | 39.8 | 6.07 | 1.57 | 1.27 | 31x |
 | `risc-v.k` | 512 | 35.3 | 8.1 | 7.1 | 72x |
 
-By geometric mean 3.5x over the start, 4.2x with LTO and profile, and 31x over upstream. Over the
+By geometric mean 3.5x over the start, 4.1x with LTO and profile, and that 31x over upstream. Over the
 first four, with LTO and profile and `KG_THREADS`: 3.1x with 1, 3.3x with 2, 3.7x with 4, 3.9x with
 8, 4.0x without a limit. With 1, peak memory is below the start's (`float.k` 511 against 753 MB).
 
@@ -1216,7 +1216,7 @@ first four, with LTO and profile and `KG_THREADS`: 3.1x with 1, 3.3x with 2, 3.7
 **Threads.** `KG_BACKEND_THREADS` limits those that work at the same time, the main one included;
 with 1 none is started. Every stage takes its threads from one allowance (`thread_allowance.h`),
 since stages overlap. No result may depend on how many a stage got. A pool never has more than 8:
-more gained nothing and cost 86 to 116 MB.
+more gained nothing, and the cap saved 86 to 116 MB.
 
 **LTO and a profile** (clang-cl 22, ThinLTO, trained on the library and the logic tests without
 the programs timed here) give 1.2x for whole compiles. The scripts are not in this repository.
@@ -1230,8 +1230,15 @@ programs of `output-stage.md` §9 that the base does not finish in 20 minutes; o
 reference's frontend. The internal tests pass.
 
 **Linux.** This tree and the base were built with g++ 13 on Ubuntu 24.04 and given the same 2,839
-recordings: 0 differ. (724 differ between Linux and Windows, in both alike: file names in the path
-length report, and hashes in names. Not looked into.) The Linux times were not measured.
+recordings: 0 differ. The Linux times were not measured.
+
+**Linux and Windows do not write the same**, before this round or after it: 724 of the 2,839
+differ. `ClampStringLength` ends a name that is too long with its `std::hash`, which is another
+number in each standard library. With those numbers masked in the files 143 still differ. Of these
+two kinds were seen: memory files that have such a name, and in `cache.k` the inputs of an arbiter
+in another order, probably sorted by such names. The other `.sv` files were not looked at. A hash
+of our own would end the first and perhaps the second, and change every such name: the
+maintainer's decision.
 
 **Two faults that the round made and found**, both in threads. A compile could hang as it ended
 (`output-stage.md` §8), which the corpus showed once: 22 of 6,000 runs with 48 at a time. The

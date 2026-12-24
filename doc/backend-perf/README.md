@@ -26,7 +26,7 @@ upstream patched to number in creation order. Summed CPU time over the 3,053 was
 run.
 
 A second round, on Windows, is on top of that. Whole compiles, kgrust as frontend, on a Ryzen 9
-7950X on 2026-12-24, against upstream 1.4.0 as shipped: 14× to 72×, and 4.2× over where the round
+7950X on 2026-12-24, against upstream 1.4.0 as shipped: 14× to 72×, and 4.1× over where the round
 began ([the table and how it was graded](journal.md#2026-12-24-22-round-2-on-windows)).
 
 ### Measuring it
