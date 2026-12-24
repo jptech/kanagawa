@@ -3002,6 +3002,9 @@ class ModuleShards
         Split();
     }
 
+    // The operations outside modules, first of all the kanagawa.design
+    mlir::ModuleOp Rest() { return _rest; }
+
     // Contains the shards
     mlir::ModuleOp Holder() { return _holder; }
 
@@ -3204,6 +3207,52 @@ class ModuleShards
     std::vector<Module> _modules;
 };
 
+// What circt::kanagawa::PathOp::canonicalize does, for all paths of a design at once: a path of one step down is replaced
+// by the instance it leads to. The canonicalizer looks for the instance among all operations of the container, for
+// every path again, which made it most of the time that cache.k spent there.
+// The container is searched once here. As the paths are replaced in the canonicalizer's order, the instances have their
+// uses in the same order too.
+void ResolvePathsToInstances(mlir::ModuleOp module)
+{
+    for (circt::kanagawa::DesignOp design : module.getOps<circt::kanagawa::DesignOp>())
+    {
+        for (circt::kanagawa::ContainerOp container : design.getOps<circt::kanagawa::ContainerOp>())
+        {
+            // The first operation of each name, as ScopeOpInterface::lookupInnerSym finds it
+            llvm::DenseMap<mlir::StringAttr, mlir::Operation *> symbols;
+
+            for (circt::hw::InnerSymbolOpInterface op :
+                 container.getBodyBlock()->getOps<circt::hw::InnerSymbolOpInterface>())
+            {
+                if (const mlir::StringAttr name = op.getInnerNameAttr())
+                {
+                    symbols.try_emplace(name, op);
+                }
+            }
+
+            for (circt::kanagawa::PathOp path :
+                 llvm::make_early_inc_range(container.getOps<circt::kanagawa::PathOp>()))
+            {
+                const mlir::ArrayAttr steps = path.getPathAttr();
+                const auto firstStep = mlir::cast<circt::kanagawa::PathStepAttr>(steps[0]);
+
+                if ((steps.size() != 1) || (firstStep.getDirection() != circt::kanagawa::PathDirection::Child))
+                {
+                    continue;
+                }
+
+                // The canonicalizer asserts that there is an instance: a path without one is left for it to reject
+                if (auto instance = mlir::dyn_cast_or_null<circt::kanagawa::ContainerInstanceOp>(
+                        symbols.lookup(firstStep.getChild().getAttr())))
+                {
+                    path.replaceAllUsesWith(instance.getResult());
+                    path.erase();
+                }
+            }
+        }
+    }
+}
+
 // The number of threads to lower the design with, 0 for none but the caller's
 unsigned MlirThreadCount(const size_t operationCount)
 {
@@ -3385,6 +3434,8 @@ std::string MlirModule::Generate()
     if (useShards)
     {
         ModuleShards shards(_mlirModule);
+
+        ResolvePathsToInstances(shards.Rest());
 
         mlir::LogicalResult result =
             runPasses([&](mlir::PassManager &pm) { addContainerPasses(pm.nest<mlir::ModuleOp>()); }, shards.Holder());
