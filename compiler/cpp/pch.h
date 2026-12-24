@@ -33,7 +33,10 @@
 #include <unordered_set>
 #include <vector>
 
+#include <boost/container/flat_set.hpp>
 #include <boost/container/list.hpp>
+#include <boost/container/map.hpp>
+#include <boost/container/small_vector.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <boost/optional.hpp>
 #include <boost/optional/optional_io.hpp>
@@ -140,9 +143,9 @@ inline void bit_unset(mp_int& val, const size_t bitIndex)
 
 inline std::string Filename(const std::string& path) { return path.substr(path.find_last_of("/\\") + 1); }
 
-// Looks up a value in a map, throws an exception if the key is not present
-template <typename KeyType, typename ValueType>
-inline const ValueType& SafeLookup(const std::map<KeyType, ValueType>& mapIn, const KeyType& key)
+// Looks up a value in a map (std::map or boost::container::map), throws an exception if the key is not present
+template <typename KeyType, typename ValueType, template <typename...> class MapType, typename... Rest>
+inline const ValueType& SafeLookup(const MapType<KeyType, ValueType, Rest...>& mapIn, const KeyType& key)
 {
     const auto it = mapIn.find(key);
     if (it == mapIn.end())
@@ -178,9 +181,10 @@ inline ValueType LookupWithDefault(const std::map<KeyType, ValueType>& mapIn, co
     }
 }
 
-// Inserts an item into a map.  Throws an exception if the map already contains the key
-template <typename KeyType, typename ValueType>
-inline void SafeInsert(std::map<KeyType, ValueType>& mapIn, const KeyType& key, const ValueType& value)
+// Inserts an item into a map (std::map or boost::container::map).
+// Throws an exception if the map already contains the key
+template <typename KeyType, typename ValueType, template <typename...> class MapType, typename... Rest>
+inline void SafeInsert(MapType<KeyType, ValueType, Rest...>& mapIn, const KeyType& key, const ValueType& value)
 {
     const auto insertResult = mapIn.insert(std::pair<KeyType, ValueType>(key, value));
     if (!insertResult.second)

@@ -14251,7 +14251,7 @@ SetOperationLocation::SetOperationLocation(OperationList& ops, const Location& l
     _locations.insert(LocationToFileAndLineNumber(location));
 }
 
-SetOperationLocation::SetOperationLocation(OperationList& ops, const std::set<FileAndLineNumber>& locations)
+SetOperationLocation::SetOperationLocation(OperationList& ops, const LocationSet& locations)
     : _context(nullptr), _startBlock(nullptr), _ops(ops), _beginSize(ops.size())
 {
     _locations = locations;

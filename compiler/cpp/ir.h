@@ -46,7 +46,8 @@ static const size_t c_defaultMemoryReadLatency = 2;
 typedef std::map<size_t, size_t> FifoOffsetMap;
 
 // Maps 1 register index to another
-typedef std::map<size_t, size_t> RegisterIndexMap;
+// Not a std::map because each operation has two of these, nearly always empty, and an empty std::map can allocate memory
+typedef boost::container::map<size_t, size_t> RegisterIndexMap;
 
 using RegisterSet = std::set<size_t>;
 
@@ -1254,6 +1255,20 @@ struct QueueRegisters
     std::vector<size_t>* _offsets;
 };
 
+// The source locations of an operation. It behaves like the std::set it converts to and from, but does not allocate
+// memory for a single location, which is what nearly every operation has.
+class LocationSet : public boost::container::small_flat_set<FileAndLineNumber, 1>
+{
+  public:
+    LocationSet() = default;
+
+    LocationSet(const std::set<FileAndLineNumber>& locations) { insert(locations.begin(), locations.end()); }
+
+    operator std::set<FileAndLineNumber>() const { return std::set<FileAndLineNumber>(begin(), end()); }
+};
+
+inline void Union(LocationSet& result, const LocationSet& src) { result.insert(src.begin(), src.end()); }
+
 // A single operation
 struct Operation
 {
@@ -1293,7 +1308,7 @@ struct Operation
 
     uint64_t _signExtendSourceMask;
 
-    std::set<FileAndLineNumber> _locations;
+    LocationSet _locations;
 
     std::vector<SourceOperand> _src;
     std::vector<DestinationOperand> _dst;
@@ -2576,7 +2591,7 @@ class SetOperationLocation
   public:
     SetOperationLocation(IRContext& context, const Location& location);
     SetOperationLocation(OperationList& ops, const Location& location);
-    SetOperationLocation(OperationList& ops, const std::set<FileAndLineNumber>& locations);
+    SetOperationLocation(OperationList& ops, const LocationSet& locations);
     SetOperationLocation(OperationList& ops, const Location& location, const size_t callStackIndex);
     SetOperationLocation(OperationList& ops, const Operation& srcOp);
     ~SetOperationLocation();
@@ -2586,7 +2601,7 @@ class SetOperationLocation
     BasicBlock* _startBlock;
     OperationList& _ops;
     size_t _beginSize;
-    std::set<FileAndLineNumber> _locations;
+    LocationSet _locations;
 };
 
 // RAII class for IRContext::_writtenRegisters
