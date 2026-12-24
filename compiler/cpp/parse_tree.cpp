@@ -6345,6 +6345,12 @@ mp_int Widen(const Literal& srcIn, const bool signExtend, const size_t dstWidth)
 // Sets all high bits to 0
 mp_int Truncate(const mp_int& src, const size_t numBits)
 {
+    // Most values already fit
+    if (src.is_zero() || ((src.sign() > 0) && (msb(src) < numBits)))
+    {
+        return src;
+    }
+
     const mp_int mask = (mp_int(1) << numBits) - 1;
 
     return src & mask;

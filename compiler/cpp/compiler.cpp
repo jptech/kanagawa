@@ -2174,9 +2174,9 @@ void Compiler::RegisterObjectPath(const std::string& name, const ObjectPath& pat
 
 void Compiler::FreeCleanupList(ParseTreeCleanupList& cleanupList)
 {
-    for (const DestroyFunction& fn : cleanupList)
+    for (const CleanupEntry& entry : cleanupList)
     {
-        fn();
+        entry.second(entry.first);
     }
 
     cleanupList.clear();

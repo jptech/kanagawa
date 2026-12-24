@@ -974,6 +974,11 @@ AllocatedRegister* ArrayType::AllocateRegisters(Program& program, const Register
 
     const size_t totalCount = GetTotalCount();
 
+    const std::string elementTypeName = _elementType->GetName();
+    const size_t elementWidth = _elementType->GetBitWidth();
+
+    elements.reserve(totalCount);
+
     for (size_t i = 0; i < totalCount; ++i)
     {
         // Append the element index to the name
@@ -983,13 +988,15 @@ AllocatedRegister* ArrayType::AllocateRegisters(Program& program, const Register
         const std::string elementSourceName = source._name + elementSubscript;
         const std::string elementScope = source._scope + elementSubscript;
 
-        const ObjectPath elementPath = AppendToPath(containerPath, "element_" + std::to_string(i));
+        // Local registers do not keep their path
+        const ObjectPath elementPath = (RegisterType::Local == registerType)
+                                           ? ObjectPath()
+                                           : AppendToPath(containerPath, "element_" + std::to_string(i));
 
-        SourceVariable elementSource(elementSourceName, elementScope, _elementType->GetName(),
-                                               _elementType->GetBitWidth(), source._declaredLocation);
+        SourceVariable elementSource(elementSourceName, elementScope, elementTypeName, elementWidth,
+                                     source._declaredLocation);
         elementSource._container = container;
-        elementSource._container->_members.push_back(
-            {elementSourceName, _elementType->GetName(), 0, _elementType->GetBitWidth()});
+        elementSource._container->_members.push_back({elementSourceName, elementTypeName, 0, elementWidth});
 
         elements.push_back(
             _elementType->AllocateRegisters(program, registerType, elementName, elementPath, elementSource));
@@ -1107,6 +1114,8 @@ AllocatedRegister* AllocateClassStructRegisters(Program& program, const Register
 
     program._objectNameToContainers[name] = container;
 
+    memberRegisters.reserve(members.size());
+
     // It is important that members stay in the same order
     // To ensure that the VisitRegisters() functions run in the correct order
     for (const auto& entry : members)
@@ -1125,9 +1134,7 @@ AllocatedRegister* AllocateClassStructRegisters(Program& program, const Register
             const_cast<DeclareNode*>(declareNode)->SetAllocatedRegisterForObject(allocatedRegister, name);
         }
 
-        const AllocatedStructRegister::EntryType member(memberName, allocatedRegister);
-
-        memberRegisters.push_back(member);
+        memberRegisters.emplace_back(memberName, allocatedRegister);
     }
 
     return g_compiler->Create<AllocatedStructRegister>(registerType, type, memberRegisters);
@@ -4234,16 +4241,20 @@ const AllocatedRegister* DeclareNode::AllocateRegistersInternal(Program& program
     SourceLocation sourceLocation = {static_cast<size_t>(GetLocation()._fileIndex),
                                                static_cast<size_t>(GetLocation()._beginLine),
                                                static_cast<size_t>(GetLocation()._beginColumn)};
-    SourceVariable source(GetFlattenedName(), scopeName, GetDeclaredType()->GetName(),
-                                    GetDeclaredType()->GetBitWidth(), sourceLocation);
+    SourceVariable source(GetFlattenedName(), scopeName, type->GetName(), type->GetBitWidth(), sourceLocation);
     if (container)
     {
-        container->_members.push_back(
-            {GetFlattenedName(), GetDeclaredType()->GetName(), 0, GetDeclaredType()->GetBitWidth()});
+        container->_members.push_back({source._name, source._dataType, 0, source._bitSize});
         source._container = container;
     }
 
-    ObjectPath path = AppendToPath(containerPath, GetDeclaredName());
+    // Local registers do not keep their path
+    ObjectPath path;
+
+    if ((RegisterType::Local != registerType) || !instanceNamePrefix.empty())
+    {
+        path = AppendToPath(containerPath, GetDeclaredName());
+    }
 
     // For static objects, prepend the instance name to the container name
     if (!instanceNamePrefix.empty())

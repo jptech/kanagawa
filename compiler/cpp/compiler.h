@@ -205,8 +205,9 @@ class Compiler
 
     void CheckStartingGlobalWrites(const Program& program);
 
-    using DestroyFunction = std::function<void(void)>;
-    using ParseTreeCleanupList = std::list<DestroyFunction>;
+    // An object, and the function that destroys it
+    using CleanupEntry = std::pair<void*, void (*)(void*)>;
+    using ParseTreeCleanupList = std::vector<CleanupEntry>;
 
     void FreeCleanupList(ParseTreeCleanupList& cleanupList);
 
@@ -355,16 +356,16 @@ template <typename T, typename... ConstructorArgsT> T* Compiler::Create(const Co
     T* const result = new T(args...);
 
     // Remember that the object should be destroyed
-    const DestroyFunction destroyFunction = [result]() { delete result; };
+    const CleanupEntry cleanupEntry(result, [](void* const p) { delete static_cast<T*>(p); });
 
     // Types created during parsing are not destroyed
     if (_doneParsing && !std::is_base_of_v<Type, T>)
     {
-        _temporaryParseTreeCleanupList.push_back(destroyFunction);
+        _temporaryParseTreeCleanupList.push_back(cleanupEntry);
     }
     else
     {
-        _permanentParseTreeCleanupList.push_back(destroyFunction);
+        _permanentParseTreeCleanupList.push_back(cleanupEntry);
     }
 
     return result;
