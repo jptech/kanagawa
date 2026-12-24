@@ -32,6 +32,7 @@
 #include <circt/Dialect/Seq/SeqPasses.h>
 #include <circt/Support/LoweringOptions.h>
 #include <circt/Support/Passes.h>
+#include <llvm/Support/Parallel.h>
 #include <mlir/IR/Threading.h>
 #include <mlir/IR/Verifier.h>
 #include <mlir/Parser/Parser.h>
@@ -3395,6 +3396,11 @@ std::vector<std::string> MlirModule::Generate()
     {
         threadPool = CreateMlirThreadPool(threadCount);
         context->setThreadPool(*threadPool);
+
+        // LowerSeqToSV would start a thread per core besides (circt::transformReduce), which live until the process ends.
+        // On Windows the destructor that stops them then waits for ever if not all had started: they are gone by then.
+        // With this strategy the pass uses the thread it runs in.
+        llvm::parallel::strategy = llvm::hardware_concurrency(1);
     }
 
     ExitScope stopThreads(
