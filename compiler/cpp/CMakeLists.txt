@@ -281,3 +281,26 @@ if (MSVC AND CMAKE_BUILD_TYPE MATCHES "Debug|RelWithDebInfo")
         VERBATIM
     )
 endif()
+
+# The Windows heap was 27-36% of the backend's time on the programs of
+# doc/backend-perf. LLVM carries rpmalloc for the same reason: its sources, in
+# this library alone, replace malloc and operator new, which the static C
+# runtime allows. Memory never crosses the C API, so the process that loads the
+# library keeps its own heap. Costs 100-150 MB of peak memory on most programs.
+if(WIN32)
+    option(KANAGAWA_RPMALLOC "Allocate with LLVM's rpmalloc instead of the Windows heap" ON)
+    set(KANAGAWA_LLVM_SUPPORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/circt/llvm/llvm/lib/Support"
+        CACHE PATH "LLVM's lib/Support, which holds rpmalloc")
+endif()
+
+if(WIN32 AND KANAGAWA_RPMALLOC)
+    enable_language(C)
+    set(_rpmalloc "${KANAGAWA_LLVM_SUPPORT_DIR}/rpmalloc")
+    add_library(kanagawa_rpmalloc OBJECT "${_rpmalloc}/rpmalloc.c")
+    set_target_properties(kanagawa_rpmalloc PROPERTIES C_STANDARD 11)
+    target_compile_definitions(kanagawa_rpmalloc PRIVATE ENABLE_OVERRIDE=1 ENABLE_PRELOAD=1)
+    target_compile_options(kanagawa_rpmalloc PRIVATE /WX- /W0
+        $<$<C_COMPILER_ID:MSVC>:/std:c11 /experimental:c11atomics>)
+    target_sources(kanagawa_lib PRIVATE allocator.cpp $<TARGET_OBJECTS:kanagawa_rpmalloc>)
+    set_source_files_properties(allocator.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON INCLUDE_DIRECTORIES "${_rpmalloc}")
+endif()
