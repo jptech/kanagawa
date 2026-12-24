@@ -2936,6 +2936,9 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
     bool printStageBeforeStartCondition = false;
     std::list<Stage>::iterator startConditionStageIt;
 
+    std::vector<size_t> readSet;
+    std::vector<size_t> writeSet;
+
     while (!operations.empty())
     {
         Stage stage = {};
@@ -2956,9 +2959,6 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
             const Operation* const op = *it;
 
             // Get the set of registers accessed by this operation
-            std::vector<size_t> readSet;
-            std::vector<size_t> writeSet;
-
             GetAccessedRegisters(*op, readSet, writeSet);
 
             // Check for RAW hazards
@@ -3044,7 +3044,7 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
 
         if (!stage._operations.empty())
         {
-            basicBlock._stages.push_back(stage);
+            basicBlock._stages.push_back(std::move(stage));
 
             if (startConditionStage)
             {
@@ -3079,12 +3079,12 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
         if (printStageBeforeStartCondition)
         {
             // Insert print stage before start condition stage
-            basicBlock._stages.insert(startConditionStageIt, printStage);
+            basicBlock._stages.insert(startConditionStageIt, std::move(printStage));
         }
         else
         {
             // Insert print stage at the end of thee pipeline stage
-            basicBlock._stages.push_back(printStage);
+            basicBlock._stages.push_back(std::move(printStage));
         }
     }
 
@@ -3372,9 +3372,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
     // The only stages in the basic block at this point are Enqueue stages added by AppendStage
     // Those must appear at the end of the basic block
-    std::list<Stage> appendedStages = basicBlock._stages;
+    std::list<Stage> appendedStages;
 
-    basicBlock._stages.clear();
+    appendedStages.swap(basicBlock._stages);
 
     assert(0 == basicBlock.GetNextAtomicSequenceNumber());
 
@@ -3626,7 +3626,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
     }
 
     // Stage barriers
-    for (auto it = basicBlock._operations.begin(); it != basicBlock._operations.end(); ++it)
+    ConstraintScheduler::node_t barrierNode = 0;
+
+    for (auto it = basicBlock._operations.begin(); it != basicBlock._operations.end(); ++it, ++barrierNode)
     {
         const Operation& op = *it;
 
@@ -3639,27 +3641,20 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
             // These operations are treated as barriers
             assert(!inAtomicBlock);
 
+            // Nodes are numbered in the order of the operations
             // All preceding operations must run before the barrier (or at the same time)
-            for (auto it2 = basicBlock._operations.begin(); it2 != it; ++it2)
+            for (ConstraintScheduler::node_t otherNode = 0; otherNode < barrierNode; otherNode++)
             {
-                const Operation& otherOp = *it2;
-
                 // "before stage barrier": begin = srcPipelineStage
-                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, &otherOp),
-                                              SafeLookup(operationToNode, &op), 0);
+                scheduler.AddOffsetConstraint(otherNode, barrierNode, 0);
             }
 
             // All following operations must run after the barrier
-            auto it2 = it;
-            ++it2;
-
-            for (/*nothing*/; it2 != basicBlock._operations.end(); ++it2)
+            for (ConstraintScheduler::node_t otherNode = barrierNode + 1; otherNode < operationToNode.size();
+                 otherNode++)
             {
-                const Operation& otherOp = *it2;
-
                 // "after stage barrier": begin = srcPipelineStage + 1
-                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, &op),
-                                              SafeLookup(operationToNode, &otherOp), 1);
+                scheduler.AddOffsetConstraint(barrierNode, otherNode, 1);
             }
         }
     }
@@ -4459,6 +4454,6 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
         stage._atomicSequence =
             isFixedLatency ? basicBlock.GetCurrAtomicSequenceNumber() : basicBlock.GetNextAtomicSequenceNumber();
 
-        basicBlock._stages.push_back(stage);
+        basicBlock._stages.push_back(std::move(stage));
     }
 }
