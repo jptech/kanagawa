@@ -5,13 +5,14 @@
 
 #include "json_value.h"
 #include "output_timing.h"
+#include "text_file_stream.h"
 
 class JsonWriter
 {
   public:
     JsonWriter(const std::string& fileName)
     {
-        OpenOutputFileStream(_outputStream, fileName.c_str(), false);
+        _outputFile.Open(fileName.c_str());
         _document = JsonValue::CreateObject();
     }
 
@@ -20,7 +21,7 @@ class JsonWriter
         OutputStageTimer timer("Output: JSON serialise and write");
 
         std::string jsonString = _document.ToString(true);
-        _outputStream.write(jsonString.c_str(), jsonString.length());
+        _outputFile.Str().write(jsonString.c_str(), jsonString.length());
     }
 
     JsonValue SerializeString(const std::string& s)
@@ -68,5 +69,5 @@ class JsonWriter
     JsonValue _document;
 
   private:
-    std::ofstream _outputStream;
+    TextFileStream _outputFile;
 };
