@@ -50,6 +50,61 @@ bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
 bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
                             ConstantBitMap* const constantBitMap, ChangedBlocks* const changedBlocks = nullptr);
 
+// A T for each register index. Begin sets all of them back to T(), without visiting them
+template <typename T> class RegisterMap
+{
+  public:
+    void Begin(const size_t registerCount)
+    {
+        if (_entries.size() < registerCount)
+        {
+            _entries.resize(registerCount);
+        }
+
+        _epoch++;
+
+        if (0 == _epoch)
+        {
+            std::fill(_entries.begin(), _entries.end(), Entry());
+            _epoch = 1;
+        }
+
+        _overflow.clear();
+    }
+
+    T& Get(const size_t registerIndex)
+    {
+        if (registerIndex >= _entries.size())
+        {
+            // An index outside of the register table
+            return _overflow[registerIndex];
+        }
+
+        Entry& entry = _entries[registerIndex];
+
+        if (entry._epoch != _epoch)
+        {
+            entry._value = T();
+            entry._epoch = _epoch;
+        }
+
+        return entry._value;
+    }
+
+  private:
+    struct Entry
+    {
+        T _value;
+
+        // The value counts if this is RegisterMap::_epoch
+        uint32_t _epoch = 0;
+    };
+
+    std::vector<Entry> _entries;
+    uint32_t _epoch = 0;
+    std::map<size_t, T> _overflow;
+};
+
 // Counts the number of reads for each  register read by a basic block
 typedef std::map<size_t, size_t> RegisterReadCountMap;
 
@@ -143,8 +198,8 @@ void CollectPerStageLineNumberInfo(const Program& program, BasicBlock& basicBloc
 
 void Optimize(IRContext& context);
 
-bool RemoveDeadOperations(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                          const OperationEnumerationMode mode, ChangedBlocks* const changedBlocks = nullptr);
+bool RemoveDeadOperations(Program& program, Function& function, const OperationEnumerationMode mode,
+                          ChangedBlocks* const changedBlocks = nullptr);
 
 bool DecomposeSelect(Program& program, BasicBlock& basicBlock, OperationList::iterator it, const size_t threshold);
 

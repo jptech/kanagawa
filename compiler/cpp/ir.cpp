@@ -14641,6 +14641,259 @@ void PushPredicateOrLiteralOne(IRContext& context, Operation& op)
     }
 }
 
+namespace
+{
+// kgrust: decides quickly that ValidateLocalsAreWritten has nothing to report, which is always unless there is a bug.
+//
+// A register is live-in to a block (ComputeLiveInMap) if an operation reads it, or if it is live-in to a successor, and
+// no earlier operation of the block writes it. That is found in one pass over the operations, then registers which are
+// live-in to a block are followed to its predecessors.
+//
+// Returns false if a register is not written, and for anything that the ControlFlowGraph constructor rejects or that
+// this does not handle: the caller then finds out in the original way.
+bool AreLocalsWritten(const Program& program, Function& function,
+                      const std::unordered_set<const BasicBlock*>& returnSites)
+{
+    // An enqueue operation. Operations of a function are numbered from 1 in the order of ForEachOperationForward,
+    // one block after the other
+    struct Jump
+    {
+        const Operation* _operation;
+        size_t _operationIndex;
+        size_t _blockIndex;
+
+        // Registers that are not live before the operation, whatever follows it
+        std::vector<size_t> _notLive;
+    };
+
+    struct BlockState
+    {
+        // Indices into jumps. Not in _jumpsTo: jumps that pass no register on
+        std::vector<size_t> _jumpsFrom;
+        std::vector<size_t> _jumpsTo;
+
+        // The last block with a jump to this one, + 1
+        size_t _lastPredecessor = 0;
+
+        std::unordered_set<size_t> _liveIn;
+    };
+
+    struct RegisterState
+    {
+        // The operation that writes the register. 0 if there is none
+        uint32_t _writer = 0;
+        uint32_t _writerBlock = 0;
+    };
+
+    // Kept between calls, because it has the size of the register table
+    static thread_local RegisterMap<RegisterState> registers;
+
+    registers.Begin(program._registerTable.size());
+
+    std::vector<BlockState> blocks;
+    std::unordered_map<const BasicBlock*, size_t> blockIndices;
+    std::vector<Jump> jumps;
+
+    for (const BasicBlock& basicBlock : function._basicBlocks)
+    {
+        blockIndices.emplace(&basicBlock, blocks.size());
+        blocks.emplace_back();
+    }
+
+    // (block, register) that were added to BlockState::_liveIn, and have not been followed to the predecessors
+    std::vector<std::pair<size_t, size_t>> workList;
+
+    const auto addLiveIn = [&](const size_t blockIndex, const size_t registerIndex)
+    {
+        if (blocks[blockIndex]._liveIn.insert(registerIndex).second)
+        {
+            workList.emplace_back(blockIndex, registerIndex);
+        }
+    };
+
+    // Called for a register which is live at an operation: an operand, or live-in to the successor of a jump
+    const auto addLive = [&](const size_t blockIndex, const size_t operationIndex, const size_t registerIndex)
+    {
+        const RegisterState& registerState = registers.Get(registerIndex);
+
+        if ((registerState._writer != 0) && (registerState._writerBlock == blockIndex) &&
+            (registerState._writer < operationIndex))
+        {
+            return;
+        }
+
+        for (const size_t jumpIndex : blocks[blockIndex]._jumpsFrom)
+        {
+            const Jump& jump = jumps[jumpIndex];
+
+            if ((jump._operationIndex <= operationIndex) &&
+                (jump._notLive.end() != std::find(jump._notLive.begin(), jump._notLive.end(), registerIndex)))
+            {
+                return;
+            }
+        }
+
+        addLiveIn(blockIndex, registerIndex);
+    };
+
+    bool isSupported = true;
+
+    size_t operationIndex = 0;
+    size_t blockIndex = 0;
+
+    for (BasicBlock& basicBlock : function._basicBlocks)
+    {
+        const auto callback = [&](const Operation& op)
+        {
+            operationIndex++;
+
+            if (op._getSuccessorBlock)
+            {
+                if (Opcode::Enqueue != op._opcode)
+                {
+                    isSupported = false;
+                    return;
+                }
+
+                const BasicBlock* const successor = op._getSuccessorBlock();
+
+                Jump jump = {&op, operationIndex, blockIndex, {}};
+
+                // See GetLiveInToSuccessor
+                if (!IsAsyncCallEntryPoint(*successor))
+                {
+                    for (const size_t registerIndex : successor->_forcedDeadInReg)
+                    {
+                        jump._notLive.push_back(MapOriginalToRenamedRegisterIndex(op, registerIndex));
+                    }
+
+                    if ((op._flags._enqueue._type == EnqueueType::ContextSaverCaller) &&
+                        (successor->_invocationInstanceRegisterIndex))
+                    {
+                        jump._notLive.push_back(
+                            MapOriginalToRenamedRegisterIndex(op, *successor->_invocationInstanceRegisterIndex));
+                    }
+                }
+
+                if ((successor->_function == &function) && (returnSites.end() != returnSites.find(successor)))
+                {
+                    for (const size_t registerIndex : successor->_returnValueReg)
+                    {
+                        jump._notLive.push_back(MapOriginalToRenamedRegisterIndex(op, registerIndex));
+                    }
+                }
+
+                if (successor->_function == &function)
+                {
+                    const auto it = blockIndices.find(successor);
+
+                    if (it == blockIndices.end())
+                    {
+                        isSupported = false;
+                        return;
+                    }
+
+                    BlockState& successorState = blocks[it->second];
+
+                    if (successorState._lastPredecessor == (blockIndex + 1))
+                    {
+                        // 2 jumps to the same basic block
+                        isSupported = false;
+                    }
+
+                    successorState._lastPredecessor = blockIndex + 1;
+
+                    if (!IsAsyncCallEntryPoint(*successor))
+                    {
+                        successorState._jumpsTo.push_back(jumps.size());
+                    }
+                }
+
+                blocks[blockIndex]._jumpsFrom.push_back(jumps.size());
+                jumps.push_back(std::move(jump));
+
+                if (!IsAsyncCallEntryPoint(*successor))
+                {
+                    for (const size_t registerIndex : successor->_liveInReg)
+                    {
+                        addLive(blockIndex, operationIndex, MapOriginalToRenamedRegisterIndex(op, registerIndex));
+                    }
+                }
+            }
+
+            for (const SourceOperand& srcOp : op._src)
+            {
+                if (SourceOperandType::Register == srcOp.Type())
+                {
+                    const AccessedRegister& reg = srcOp.GetAccessedRegister();
+
+                    if (IsLocalRegister(program, reg))
+                    {
+                        addLive(blockIndex, operationIndex, reg._registerIndex);
+                    }
+                }
+            }
+
+            for (const DestinationOperand& dstOp : op._dst)
+            {
+                if (DestinationOperandType::Register == dstOp.Type())
+                {
+                    const size_t registerIndex = dstOp.GetAccessedRegister()._registerIndex;
+
+                    const RegisterType registerType = program._registerTable[registerIndex]._type;
+
+                    if (IsLocalRegisterType(registerType))
+                    {
+                        RegisterState& registerState = registers.Get(registerIndex);
+
+                        if ((RegisterType::Local != registerType) || (registerState._writer != 0))
+                        {
+                            // Renaming ensures that a register is written once
+                            isSupported = false;
+                        }
+
+                        registerState._writer = static_cast<uint32_t>(operationIndex);
+                        registerState._writerBlock = static_cast<uint32_t>(blockIndex);
+                    }
+                }
+            }
+        };
+
+        ForEachOperationForward(basicBlock, callback);
+
+        blockIndex++;
+    }
+
+    if (!isSupported || (operationIndex > std::numeric_limits<uint32_t>::max()))
+    {
+        return false;
+    }
+
+    while (!workList.empty())
+    {
+        const std::pair<size_t, size_t> blockAndRegister = workList.back();
+        workList.pop_back();
+
+        for (const size_t jumpIndex : blocks[blockAndRegister.first]._jumpsTo)
+        {
+            const Jump& jump = jumps[jumpIndex];
+
+            addLive(jump._blockIndex, jump._operationIndex,
+                    MapOriginalToRenamedRegisterIndex(*jump._operation, blockAndRegister.second));
+        }
+    }
+
+    // The registers that will be written by the caller
+    const std::list<size_t>& callerProvided = function._basicBlocks.front()._liveInReg;
+
+    return std::all_of(blocks.front()._liveIn.begin(), blocks.front()._liveIn.end(),
+                       [&](const size_t registerIndex) {
+                           return callerProvided.end() !=
+                                  std::find(callerProvided.begin(), callerProvided.end(), registerIndex);
+                       });
+}
+} // namespace
+
 // Verify that all local registers ready by a function are either written by that function before being
 // read, or will be written by the caller.
 // Called before scheduling.
@@ -14654,6 +14907,11 @@ void ValidateLocalsAreWritten(const Program& program, Function& function)
     for (const ContextSaver& contextSaver : program._contextSavers)
     {
         returnSites.insert(contextSaver._afterCall);
+    }
+
+    if (AreLocalsWritten(program, function, returnSites))
+    {
+        return;
     }
 
     // Build the control flow graph

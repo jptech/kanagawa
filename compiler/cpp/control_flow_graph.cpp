@@ -83,10 +83,30 @@ ControlFlowGraphPrePipeline::ControlFlowGraphPrePipeline(Function& function, con
     for (BasicBlock& block : function._basicBlocks)
     {
         // Renamed versions of all written registers
-        RegisterSet renamedWrittenRegisters;
+        std::vector<size_t> renamedWrittenRegisters;
 
         // Original versions of all renamed registers
-        RegisterSet originalWrittenRegisters;
+        std::vector<size_t> originalWrittenRegisters;
+
+        // Number of elements at the start of renamedWrittenRegisters which are known to be in ascending order
+        size_t sortedCount = 0;
+
+        const auto sortWrittenRegisters = [&]()
+        {
+            if (sortedCount != renamedWrittenRegisters.size())
+            {
+                std::sort(renamedWrittenRegisters.begin(), renamedWrittenRegisters.end());
+
+                sortedCount = renamedWrittenRegisters.size();
+
+                // Renaming ensures that a basic block writes each register once
+                if (renamedWrittenRegisters.end() !=
+                    std::adjacent_find(renamedWrittenRegisters.begin(), renamedWrittenRegisters.end()))
+                {
+                    throw RuntimeErrorWithTrace("Item already exists in a set");
+                }
+            }
+        };
 
         const auto callback = [&](const Operation& op)
         {
@@ -103,7 +123,7 @@ ControlFlowGraphPrePipeline::ControlFlowGraphPrePipeline(Function& function, con
 
                     if (IsLocalRegisterType(registerType))
                     {
-                        SafeInsert(renamedWrittenRegisters, registerIndex);
+                        renamedWrittenRegisters.push_back(registerIndex);
                     }
                 }
             }
@@ -122,13 +142,18 @@ ControlFlowGraphPrePipeline::ControlFlowGraphPrePipeline(Function& function, con
 
                     SafeInsert(_predecessorToSuccessorTable, key, op._reverseRenamingTable);
 
-                    for (const size_t renamed : renamedWrittenRegisters)
-                    {
-                        const auto it = op._reverseRenamingTable.find(renamed);
+                    sortWrittenRegisters();
 
-                        if (it != op._reverseRenamingTable.end())
+                    // Both are in ascending order
+                    auto it = renamedWrittenRegisters.begin();
+
+                    for (const auto& p : op._reverseRenamingTable)
+                    {
+                        it = std::lower_bound(it, renamedWrittenRegisters.end(), p.first);
+
+                        if ((it != renamedWrittenRegisters.end()) && (*it == p.first))
                         {
-                            originalWrittenRegisters.insert(it->second);
+                            originalWrittenRegisters.push_back(p.second);
                         }
                     }
                 }
@@ -137,20 +162,27 @@ ControlFlowGraphPrePipeline::ControlFlowGraphPrePipeline(Function& function, con
 
         ForEachOperationForward(block, callback, mode);
 
-        SafeInsert(_originalWrittenRegisters, &block, originalWrittenRegisters);
+        sortWrittenRegisters();
 
-        SafeInsert(_renamedWrittenRegisters, &block, renamedWrittenRegisters);
+        std::sort(originalWrittenRegisters.begin(), originalWrittenRegisters.end());
+        originalWrittenRegisters.erase(std::unique(originalWrittenRegisters.begin(), originalWrittenRegisters.end()),
+                                       originalWrittenRegisters.end());
+
+        _originalWrittenRegisters.emplace(&block, std::move(originalWrittenRegisters));
+
+        _renamedWrittenRegisters.emplace(&block, std::move(renamedWrittenRegisters));
     }
 }
 
 boost::optional<size_t>
 ControlFlowGraphPrePipeline::RenameLocalImpl(BasicBlock* const predecessor, BasicBlock* const successor,
-                                             const size_t registerIndexInSource, const RegisterSet& registersToSkip,
+                                             const size_t registerIndexInSource,
+                                             const std::vector<size_t>& registersToSkip,
                                              const std::map<RenamingTableKey, RegisterIndexMap>& bbPairToRenamingTable)
 {
     boost::optional<size_t> result;
 
-    if (registersToSkip.end() != registersToSkip.find(registerIndexInSource))
+    if (std::binary_search(registersToSkip.begin(), registersToSkip.end(), registerIndexInSource))
     {
         // LocalToPredecessor: This is an renamed version of a register written by successor
         // LocalToSuccessor: This is an un-renamed version of a register written by predecessor

@@ -599,204 +599,143 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
 //
 // where an operation is live by its opcode, or because it writes a register
 // in the set gathered below it — there is no kill, and an operation once
-// live stays live. Every transfer is monotone, so the fixed point does not
-// depend on the order blocks are visited in; upstream visited them in the
-// order of their heap addresses, which made the cost (not the result) a
-// draw: 1.3–5 s for the same pass on the same input. Here:
+// live stays live. What one register makes live does not depend on which
+// others are in the set, so instead of visiting blocks until their sets stop
+// growing, each register is followed once from every place it becomes live:
 //
-// - blocks are visited successors-first (a post-order of the control flow
-//   graph taken in block-list order), so a chain converges in one sweep;
-// - the per-visit set is a stamp per register index and a vector, not a
-//   std::set rebuilt and compared at every visit;
-// - the solver keeps its state, so RemoveUnusedGlobals continues each
-//   function's solution as globals become live instead of solving the whole
-//   program again per round, and applies from the converged state.
+// - up its block, to the operations that write it: these become live, and
+//   so do the registers they read;
+// - to the start of the block, and from there across each enqueue to the
+//   block, renamed.
+//
+// Without a kill, liveIn(b) holds nearly every register that b or a block
+// below it reads, tens of thousands in a large function. A register is not
+// followed out of its block if nothing is left for it to reach: every
+// operation that writes it has been reached, and no enqueue renames it. That
+// is the case for almost all of them.
 namespace
 {
-// Set membership by register index without clearing between uses.
-class RegisterMarks
-{
-  public:
-    void Begin(const size_t registerCount)
-    {
-        if (_stamps.size() < registerCount)
-        {
-            _stamps.resize(registerCount, 0);
-        }
-
-        _epoch++;
-
-        if (0 == _epoch)
-        {
-            std::fill(_stamps.begin(), _stamps.end(), 0);
-            _epoch = 1;
-        }
-
-        _overflow.clear();
-    }
-
-    bool Test(const size_t registerIndex) const
-    {
-        if (registerIndex < _stamps.size())
-        {
-            return _stamps[registerIndex] == _epoch;
-        }
-
-        return _overflow.end() != _overflow.find(registerIndex);
-    }
-
-    // Returns true if the register was not already in the set
-    bool Set(const size_t registerIndex)
-    {
-        if (registerIndex < _stamps.size())
-        {
-            if (_stamps[registerIndex] == _epoch)
-            {
-                return false;
-            }
-
-            _stamps[registerIndex] = _epoch;
-
-            return true;
-        }
-
-        // An index outside of the register table (upstream's std::set took any value)
-        return _overflow.insert(registerIndex).second;
-    }
-
-  private:
-    std::vector<uint32_t> _stamps;
-    uint32_t _epoch = 0;
-    std::set<size_t> _overflow;
-};
-
-// What a DeadOperationSolver needs only while it visits a block. Its size is
-// that of the whole program's register table, so solvers that live at the same
-// time (RemoveUnusedGlobals has one per function) share one.
-struct DeadOperationScratch
-{
-    // The registers live at the point reached in the block being visited
-    RegisterMarks _marks;
-    std::vector<uint32_t> _liveRegisters;
-};
-
 class DeadOperationSolver
 {
   public:
-    DeadOperationSolver(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                        const OperationEnumerationMode mode,
-                        const std::function<bool(const Operation&)>& isLiveOperationCb,
-                        const std::function<void(const Operation&)>& notifyLiveOpCb, DeadOperationScratch& scratch)
-        : _program(program), _controlFlowGraph(controlFlowGraph), _function(function), _mode(mode),
-          _isLiveOperationCb(isLiveOperationCb), _notifyLiveOpCb(notifyLiveOpCb), _marks(scratch._marks),
-          _liveRegisters(scratch._liveRegisters)
+    // liveGlobals: null if every WriteGlobal is live. Otherwise a WriteGlobal is live if the global is in the set, and
+    // the globals that live operations read are added to it
+    DeadOperationSolver(Program& program, const OperationEnumerationMode mode, std::set<size_t>* const liveGlobals)
+        : _program(program), _mode(mode), _liveGlobals(liveGlobals), _registers(GetRegisterStates())
     {
-        ComputeVisitOrder();
+        _registers.Begin(program._registerTable.size());
     }
 
-    // Upstream starts with every block in the working set
-    void QueueAll()
+    // Functions are independent of each other, but for the live globals
+    void AddFunction(Function& function)
     {
-        for (size_t i = 0; i < _blocks.size(); i++)
+        const size_t firstBlock = _blocks.size();
+
+        for (BasicBlock& basicBlock : function._basicBlocks)
         {
-            Queue(i);
+            _blockIndex.emplace(&basicBlock, _blocks.size());
+
+            _blocks.emplace_back();
+            _blocks.back()._basicBlock = &basicBlock;
         }
-    }
 
-    void Queue(BasicBlock* const basicBlock) { Queue(_blockIndex.at(basicBlock)); }
-
-    bool HasWork() const { return !_heap.empty(); }
-
-    // Until convergence
-    void Solve()
-    {
-        const auto callback = [this](Operation& op) { VisitOperation(op); };
-
-        while (!_heap.empty())
+        for (size_t blockIndex = firstBlock; blockIndex < _blocks.size(); blockIndex++)
         {
-            std::pop_heap(_heap.begin(), _heap.end(), std::greater<size_t>());
-            const size_t rank = _heap.back();
-            _heap.pop_back();
+            BasicBlock& basicBlock = *_blocks[blockIndex]._basicBlock;
 
-            const size_t blockIndex = _rankToBlock[rank];
-            BlockState& state = _blocks[blockIndex];
-            state._queued = false;
+            _blocks[blockIndex]._firstOperation = _operations.size();
 
-            BasicBlock* const basicBlock = state._basicBlock;
+            ForEachOperationForward(
+                basicBlock, [&](Operation& op) { AddOperation(op, function, blockIndex); }, _mode);
 
-            // The set of live registers, relative to the current basic block
-            _marks.Begin(_program._registerTable.size());
-            _liveRegisters.clear();
+            _blocks[blockIndex]._endOperation = _operations.size();
 
             if (OperationEnumerationMode::Scheduled == _mode)
             {
                 // add clock gate registers
-                for (const Stage& stage : basicBlock->_stages)
+                for (const Stage& stage : basicBlock._stages)
                 {
                     for (const auto& p : stage._clockGates)
                     {
                         for (const size_t registerIndex : p.second)
                         {
-                            AddLive(registerIndex);
+                            AddLive(registerIndex, blockIndex, _operations.size());
                         }
                     }
                 }
             }
+        }
 
-            // Iterate through all operations in the basic block (in reverse order)
-            ForEachOperationReverse(*basicBlock, callback, _mode);
+        _functions.push_back(FunctionRange{firstBlock, _blocks.size()});
+    }
 
-            // If the set of live input registers for this basic block has changed since this last time it was
-            // computed then add all predecessor blocks to the working set
-            bool changed = _liveRegisters.size() != state._liveIn.size();
-
-            if (!changed)
+    // Until convergence, once all functions have been added
+    void Solve()
+    {
+        while (true)
+        {
+            if (!_liveRegisters.empty())
             {
-                for (const size_t registerIndex : state._liveIn)
+                const LiveRegister liveRegister = _liveRegisters.back();
+                _liveRegisters.pop_back();
+
+                Follow(liveRegister);
+            }
+            else if (!_newlyLiveGlobals.empty())
+            {
+                const size_t registerIndex = _newlyLiveGlobals.back();
+                _newlyLiveGlobals.pop_back();
+
+                RegisterState& registerState = _registers.Get(registerIndex);
+
+                for (uint32_t i = registerState._firstWriter; i != c_none; i = _writers[i]._next)
                 {
-                    if (!_marks.Test(registerIndex))
+                    if (Opcode::WriteGlobal == _operations[_writers[i]._operation]._operation->_opcode)
                     {
-                        changed = true;
-                        break;
+                        Reach(registerState, _writers[i]);
+
+                        MarkLive(_writers[i]._operation);
                     }
                 }
             }
-
-            if (changed)
+            else
             {
-                for (const size_t predecessor : state._predecessors)
-                {
-                    Queue(predecessor);
-                }
-
-                state._liveIn.assign(_liveRegisters.begin(), _liveRegisters.end());
+                break;
             }
         }
     }
 
-    // Modifies the IR according to the converged solution
+    // Modifies the IR of a function according to the converged solution. Functions are numbered in the order they were
+    // added.
     // Returns true if an operation was removed. changedBlocks also gets the blocks where an operation only lost operands
-    bool Apply(ChangedBlocks* const changedBlocks)
+    bool Apply(const size_t functionIndex, ChangedBlocks* const changedBlocks)
     {
-        assert(_heap.empty());
+        assert(_liveRegisters.empty() && _newlyLiveGlobals.empty());
 
         Program& program = _program;
-        Function& function = _function;
         const OperationEnumerationMode mode = _mode;
-        std::unordered_set<const Operation*>& liveOperations = _liveOperations;
-        std::map<size_t, std::set<size_t>>& liveLocalDataPropagationSources = _liveLocalDataPropagationSources;
-        std::map<const Operation*, std::set<size_t>>& liveLoadMemoryDestinations = _liveLoadMemoryDestinations;
+
+        const FunctionRange& functionRange = _functions.at(functionIndex);
 
         bool didChangeIR = false;
 
-        // Modify {Enqueue,Dequeue}Registers based on liveLocalDataPropagationSources
-        // Modify LoadMemory destination registers based on liveLoadMemoryDestinations
-        for (BasicBlock& basicBlock : function._basicBlocks)
+        // Modify {Enqueue,Dequeue}Registers based on _liveLocalDataPropagationSources
+        // Modify LoadMemory destination registers based on _liveLoadMemoryDestinations
+        for (size_t blockIndex = functionRange._firstBlock; blockIndex < functionRange._endBlock; blockIndex++)
         {
+            const BlockState& state = _blocks[blockIndex];
+
+            if (!state._canHaveDeadOperands)
+            {
+                continue;
+            }
+
             bool didChangeBlock = false;
 
-            const auto callback = [&](Operation& op)
+            for (size_t operationIndex = state._firstOperation; operationIndex < state._endOperation; operationIndex++)
             {
+                Operation& op = *_operations[operationIndex]._operation;
+
                 const bool isEnqueue = Opcode::EnqueueRegisters == op._opcode;
                 const bool isDequeue = Opcode::DequeueRegisters == op._opcode;
 
@@ -808,7 +747,7 @@ class DeadOperationSolver
                     assert(!isEnqueue || (op._flags._queueRegisters._offsets->size() == op._src.size()));
                     assert(!isDequeue || (op._flags._queueRegisters._offsets->size() == op._dst.size()));
 
-                    const std::set<size_t>& liveOperands = liveLocalDataPropagationSources[fifo];
+                    const std::set<size_t>& liveOperands = _liveLocalDataPropagationSources[{functionIndex, fifo}];
 
                     size_t runningOffset = 0;
 
@@ -840,7 +779,7 @@ class DeadOperationSolver
                     if (op._flags._queueRegisters._offsets->empty())
                     {
                         // If no operands remain, then remove the operation
-                        liveOperations.erase(&op);
+                        _operations[operationIndex]._isLive = false;
                     }
 
                     assert(!isEnqueue || (op._flags._queueRegisters._offsets->size() == op._src.size()));
@@ -848,7 +787,7 @@ class DeadOperationSolver
                 }
                 else if (Opcode::LoadMemory == op._opcode)
                 {
-                    const std::set<size_t>& liveOperands = liveLoadMemoryDestinations[&op];
+                    const std::set<size_t>& liveOperands = _liveLoadMemoryDestinations[&op];
 
                     for (size_t i = 0; i < op._dst.size(); i++)
                     {
@@ -866,24 +805,41 @@ class DeadOperationSolver
                         }
                     }
                 }
-            };
-
-            ForEachOperationForward(basicBlock, callback, mode);
+            }
 
             if (didChangeBlock && changedBlocks)
             {
-                changedBlocks->Add(basicBlock);
+                changedBlocks->Add(*state._basicBlock);
             }
         }
 
         // The computation has converged, now remove dead operations
-        for (BasicBlock& basicBlock : function._basicBlocks)
+        for (size_t blockIndex = functionRange._firstBlock; blockIndex < functionRange._endBlock; blockIndex++)
         {
+            const BlockState& state = _blocks[blockIndex];
+
+            BasicBlock& basicBlock = *state._basicBlock;
+
+            const auto firstOperation = _operations.begin() + state._firstOperation;
+            const auto endOperation = _operations.begin() + state._endOperation;
+
+            if (std::all_of(firstOperation, endOperation, [](const OperationState& op) { return op._isLive; }))
+            {
+                continue;
+            }
+
             bool didChangeBlock = false;
+
+            // The predicate is called for one operation after another
+            auto it = firstOperation;
 
             const auto predicate = [&](const Operation& op)
             {
-                const bool isLive = liveOperations.end() != liveOperations.find(&op);
+                assert(it->_operation == &op);
+
+                const bool isLive = it->_isLive;
+
+                ++it;
 
                 didChangeBlock = didChangeBlock || !isLive;
 
@@ -924,168 +880,131 @@ class DeadOperationSolver
     }
 
   private:
+    static const uint32_t c_none = std::numeric_limits<uint32_t>::max();
+
+    // The blocks of a function
+    struct FunctionRange
+    {
+        size_t _firstBlock;
+        size_t _endBlock;
+    };
+
+    // An operation that enqueues to a block
+    struct Predecessor
+    {
+        const Operation* _operation;
+        size_t _operationIndex;
+        size_t _blockIndex;
+    };
+
     struct BlockState
     {
         BasicBlock* _basicBlock = nullptr;
 
-        // The set the of registers which are live at the begining of the basic block
-        std::vector<uint32_t> _liveIn;
+        // Range of the block's operations in _operations
+        size_t _firstOperation = 0;
+        size_t _endOperation = 0;
 
-        // Indices of predecessor blocks, in the order of the block list
-        std::vector<size_t> _predecessors;
+        std::vector<Predecessor> _predecessors;
 
-        // Position in the visit order: successors before predecessors where the graph allows
-        size_t _rank = 0;
-
-        bool _queued = false;
+        // True if there are operations of which only some operands can be dead
+        bool _canHaveDeadOperands = false;
     };
 
-    void Queue(const size_t blockIndex)
+    struct OperationState
     {
-        BlockState& state = _blocks[blockIndex];
+        Operation* _operation;
 
-        if (!state._queued)
-        {
-            state._queued = true;
-            _heap.push_back(state._rank);
-            std::push_heap(_heap.begin(), _heap.end(), std::greater<size_t>());
-        }
+        uint32_t _blockIndex;
+
+        bool _isLive;
+    };
+
+    // A destination operand which makes the operation live if the register is live below
+    struct Writer
+    {
+        uint32_t _operation;
+
+        uint32_t _destOperandIndex;
+
+        // The next one with the same register
+        uint32_t _next;
+
+        // True if the operation is known to be live because of this operand
+        bool _isReached;
+    };
+
+    struct RegisterState
+    {
+        // List of all operands that write the register
+        uint32_t _firstWriter = c_none;
+
+        // Number of them which have not been reached
+        uint32_t _pendingWriterCount = 0;
+
+        // True if an enqueue passes the register on under another name
+        bool _isRenamed = false;
+    };
+
+    // A register that is live in a block, above the operation _operations[_end]
+    struct LiveRegister
+    {
+        size_t _registerIndex;
+        size_t _blockIndex;
+        size_t _endOperation;
+    };
+
+    // The state of a solver by register index. It has the size of the whole program's register table, so the solvers of
+    // a thread, of which one exists at a time, share it
+    static RegisterMap<RegisterState>& GetRegisterStates()
+    {
+        static thread_local RegisterMap<RegisterState> registers;
+
+        return registers;
     }
 
-    // Post-order over successor edges, roots and edges taken in block-list
-    // order: nothing here depends on an address.
-    void ComputeVisitOrder()
+    void AddOperation(Operation& op, const Function& function, const size_t blockIndex)
     {
-        _blocks.reserve(_function._basicBlocks.size());
+        const size_t operationIndex = _operations.size();
 
-        for (BasicBlock& basicBlock : _function._basicBlocks)
-        {
-            _blockIndex.emplace(&basicBlock, _blocks.size());
+        assert(operationIndex < c_none);
 
-            BlockState state;
-            state._basicBlock = &basicBlock;
-            _blocks.push_back(std::move(state));
-        }
-
-        std::vector<std::vector<size_t>> successors(_blocks.size());
-
-        for (size_t i = 0; i < _blocks.size(); i++)
-        {
-            for (BasicBlock* const successor : _controlFlowGraph.GetSuccessors(_blocks[i]._basicBlock))
-            {
-                successors[i].push_back(_blockIndex.at(successor));
-            }
-
-            std::sort(successors[i].begin(), successors[i].end());
-
-            for (BasicBlock* const predecessor : _controlFlowGraph.GetPredecessors(_blocks[i]._basicBlock))
-            {
-                _blocks[i]._predecessors.push_back(_blockIndex.at(predecessor));
-            }
-
-            std::sort(_blocks[i]._predecessors.begin(), _blocks[i]._predecessors.end());
-        }
-
-        std::vector<uint8_t> visited(_blocks.size(), 0);
-
-        // (block, next successor to descend into)
-        std::vector<std::pair<size_t, size_t>> stack;
-
-        _rankToBlock.reserve(_blocks.size());
-
-        for (size_t root = 0; root < _blocks.size(); root++)
-        {
-            if (visited[root])
-            {
-                continue;
-            }
-
-            visited[root] = 1;
-            stack.emplace_back(root, 0);
-
-            while (!stack.empty())
-            {
-                const size_t blockIndex = stack.back().first;
-
-                if (stack.back().second < successors[blockIndex].size())
-                {
-                    const size_t successor = successors[blockIndex][stack.back().second];
-
-                    stack.back().second++;
-
-                    if (!visited[successor])
-                    {
-                        visited[successor] = 1;
-                        stack.emplace_back(successor, 0);
-                    }
-                }
-                else
-                {
-                    _blocks[blockIndex]._rank = _rankToBlock.size();
-                    _rankToBlock.push_back(blockIndex);
-                    stack.pop_back();
-                }
-            }
-        }
-    }
-
-    void AddLive(const size_t registerIndex)
-    {
-        if (_marks.Set(registerIndex))
-        {
-            assert(registerIndex <= std::numeric_limits<uint32_t>::max());
-
-            _liveRegisters.push_back(static_cast<uint32_t>(registerIndex));
-        }
-    }
-
-    void VisitOperation(const Operation& op)
-    {
-        // Determine if this operation is live
-        bool liveOperation = false;
+        _operations.push_back(OperationState{&op, static_cast<uint32_t>(blockIndex), false});
 
         if (op._getSuccessorBlock)
         {
             // This is an enqueue operation
-            // Lookup the variables that are live-in at the start of the destination basic block
             BasicBlock* const successor = op._getSuccessorBlock();
 
             // A block of another function has no solution here: only its forced live-ins count
-            const auto it = _blockIndex.find(successor);
-
-            if (it != _blockIndex.end())
+            if (successor->_function == &function)
             {
-                const RegisterIndexMap& renamingTable = op._renamingTable;
+                _blocks[_blockIndex.at(successor)]._predecessors.push_back(
+                    Predecessor{&op, operationIndex, blockIndex});
 
-                if (renamingTable.empty())
+                for (const auto& p : op._renamingTable)
                 {
-                    for (const uint32_t registerIndex : _blocks[it->second]._liveIn)
-                    {
-                        AddLive(registerIndex);
-                    }
-                }
-                else
-                {
-                    for (const uint32_t registerIndex : _blocks[it->second]._liveIn)
-                    {
-                        // If a register is live-in at the successor
-                        // then it is live-in at the enqueue
-                        AddLive(MapOriginalToRenamedRegisterIndex(op, registerIndex));
-                    }
+                    _registers.Get(p.first)._isRenamed = true;
                 }
             }
 
             for (const size_t registerIndex : successor->_liveInReg)
             {
-                // Also include registers which are forced live-in at the successor
-                AddLive(MapOriginalToRenamedRegisterIndex(op, registerIndex));
+                // Registers which are forced live-in at the successor are live at the enqueue
+                AddLive(MapOriginalToRenamedRegisterIndex(op, registerIndex), blockIndex, operationIndex + 1);
             }
         }
 
-        if (_isLiveOperationCb(op))
+        if ((Opcode::EnqueueRegisters == op._opcode) || (Opcode::DequeueRegisters == op._opcode) ||
+            (Opcode::LoadMemory == op._opcode))
+        {
+            _blocks[blockIndex]._canHaveDeadOperands = true;
+        }
+
+        if (IsLiveByItself(op))
         {
             // Some operations are live based on the opcode only
-            liveOperation = true;
+            MarkLive(operationIndex);
         }
         else
         {
@@ -1096,75 +1015,178 @@ class DeadOperationSolver
 
                 if (DestinationOperandType::Register == destOp.Type())
                 {
-                    const AccessedRegister& reg = destOp.GetAccessedRegister();
+                    RegisterState& registerState = _registers.Get(destOp.GetAccessedRegister()._registerIndex);
 
-                    if (_marks.Test(reg._registerIndex))
-                    {
-                        liveOperation = true;
+                    assert(_writers.size() < c_none);
 
-                        if (Opcode::DequeueRegisters == op._opcode)
-                        {
-                            const size_t fifo = op._flags._queueRegisters._fifoIndex;
+                    _writers.push_back(Writer{static_cast<uint32_t>(operationIndex),
+                                              static_cast<uint32_t>(destOperandIndex), registerState._firstWriter,
+                                              false});
 
-                            _liveLocalDataPropagationSources[fifo].insert(destOperandIndex);
-                        }
-                        else if (Opcode::LoadMemory == op._opcode)
-                        {
-                            _liveLoadMemoryDestinations[&op].insert(destOperandIndex);
-                        }
-                    }
+                    registerState._firstWriter = static_cast<uint32_t>(_writers.size() - 1);
+                    registerState._pendingWriterCount++;
                 }
                 else
                 {
                     // FIFO writes are always live
                     assert(DestinationOperandType::Fifo == destOp.Type());
 
-                    liveOperation = true;
+                    MarkLive(operationIndex);
                 }
             }
-        }
-
-        // If the operation is live, then the sources must be live too
-        if (liveOperation)
-        {
-            for (const SourceOperand& sourceOp : op._src)
-            {
-                if (sourceOp.Type() == SourceOperandType::Register)
-                {
-                    AddLive(sourceOp.GetAccessedRegister()._registerIndex);
-                }
-            }
-
-            _liveOperations.insert(&op);
-
-            _notifyLiveOpCb(op);
         }
     }
 
+    bool IsLiveByItself(const Operation& op) const
+    {
+        if (_liveGlobals && (Opcode::WriteGlobal == op._opcode))
+        {
+            // WriteGlobal operations are considered live if and only if the global
+            // is already known to be live
+            assert(1 == op._dst.size());
+            const size_t registerIndex = op._dst[0].GetAccessedRegister()._registerIndex;
+
+            return _liveGlobals->end() != _liveGlobals->find(registerIndex);
+        }
+        else
+        {
+            return IsLiveOperation(op);
+        }
+    }
+
+    // If the operation is live, then the sources must be live too
+    void MarkLive(const size_t operationIndex)
+    {
+        OperationState& operationState = _operations[operationIndex];
+
+        if (operationState._isLive)
+        {
+            return;
+        }
+
+        operationState._isLive = true;
+
+        for (const SourceOperand& sourceOp : operationState._operation->_src)
+        {
+            if (SourceOperandType::Register == sourceOp.Type())
+            {
+                const size_t registerIndex = sourceOp.GetAccessedRegister()._registerIndex;
+
+                if (_liveGlobals && (RegisterType::Global == _program._registerTable[registerIndex]._type) &&
+                    _liveGlobals->insert(registerIndex).second)
+                {
+                    _newlyLiveGlobals.push_back(registerIndex);
+                }
+
+                AddLive(registerIndex, operationState._blockIndex, operationIndex);
+            }
+        }
+    }
+
+    void AddLive(const size_t registerIndex, const size_t blockIndex, const size_t endOperation)
+    {
+        _liveRegisters.push_back(LiveRegister{registerIndex, blockIndex, endOperation});
+    }
+
+    void Reach(RegisterState& registerState, Writer& writer)
+    {
+        if (!writer._isReached)
+        {
+            writer._isReached = true;
+
+            registerState._pendingWriterCount--;
+        }
+    }
+
+    void Follow(const LiveRegister& liveRegister)
+    {
+        RegisterState& registerState = _registers.Get(liveRegister._registerIndex);
+
+        if (0 != registerState._pendingWriterCount)
+        {
+            for (uint32_t i = registerState._firstWriter; i != c_none; i = _writers[i]._next)
+            {
+                Writer& writer = _writers[i];
+
+                if (!writer._isReached && (writer._operation < liveRegister._endOperation) &&
+                    (_operations[writer._operation]._blockIndex == liveRegister._blockIndex))
+                {
+                    Reach(registerState, writer);
+
+                    const Operation& op = *_operations[writer._operation]._operation;
+
+                    if (Opcode::DequeueRegisters == op._opcode)
+                    {
+                        const size_t functionIndex = GetFunctionIndex(liveRegister._blockIndex);
+
+                        const size_t fifo = op._flags._queueRegisters._fifoIndex;
+
+                        _liveLocalDataPropagationSources[{functionIndex, fifo}].insert(writer._destOperandIndex);
+                    }
+                    else if (Opcode::LoadMemory == op._opcode)
+                    {
+                        _liveLoadMemoryDestinations[&op].insert(writer._destOperandIndex);
+                    }
+
+                    MarkLive(writer._operation);
+                }
+            }
+        }
+
+        if ((0 == registerState._pendingWriterCount) && !registerState._isRenamed)
+        {
+            // Nothing is left to reach
+            return;
+        }
+
+        if (_liveIn[liveRegister._blockIndex].insert(liveRegister._registerIndex).second)
+        {
+            // If a register is live-in at the successor
+            // then it is live-in at the enqueue
+            for (const Predecessor& predecessor : _blocks[liveRegister._blockIndex]._predecessors)
+            {
+                AddLive(MapOriginalToRenamedRegisterIndex(*predecessor._operation, liveRegister._registerIndex),
+                        predecessor._blockIndex, predecessor._operationIndex + 1);
+            }
+        }
+    }
+
+    size_t GetFunctionIndex(const size_t blockIndex) const
+    {
+        const auto it = std::upper_bound(_functions.begin(), _functions.end(), blockIndex,
+                                         [](const size_t blockIndex, const FunctionRange& functionRange)
+                                         { return blockIndex < functionRange._endBlock; });
+
+        return it - _functions.begin();
+    }
+
     Program& _program;
-    ControlFlowGraph& _controlFlowGraph;
-    Function& _function;
     const OperationEnumerationMode _mode;
-    const std::function<bool(const Operation&)>& _isLiveOperationCb;
-    const std::function<void(const Operation&)>& _notifyLiveOpCb;
+    std::set<size_t>* const _liveGlobals;
 
+    std::vector<FunctionRange> _functions;
     std::vector<BlockState> _blocks;
-    std::unordered_map<BasicBlock*, size_t> _blockIndex;
-    std::vector<size_t> _rankToBlock;
+    std::unordered_map<const BasicBlock*, size_t> _blockIndex;
 
-    // Min-heap of the ranks of queued blocks
-    std::vector<size_t> _heap;
+    // In the order of ForEachOperationForward, one block after the other
+    std::vector<OperationState> _operations;
 
-    // See DeadOperationScratch: nothing is kept here between two blocks
-    RegisterMarks& _marks;
-    std::vector<uint32_t>& _liveRegisters;
+    std::vector<Writer> _writers;
 
-    // This is global, once an operation is marked live, it stays that way
-    std::unordered_set<const Operation*> _liveOperations;
+    RegisterMap<RegisterState>& _registers;
+
+    // For each block, the registers which are live at its beginning and were followed to its predecessors
+    std::unordered_map<size_t, std::unordered_set<size_t>> _liveIn;
+
+    // Work to do: registers which became live, and are to be followed
+    std::vector<LiveRegister> _liveRegisters;
+
+    // Work to do: globals which became live, and whose WriteGlobal operations are live for that
+    std::vector<size_t> _newlyLiveGlobals;
 
     // For EnqueueRegisters/DequeueRegisters
-    // maps fifo index to set of operands that are live
-    std::map<size_t, std::set<size_t>> _liveLocalDataPropagationSources;
+    // maps function and fifo index to set of operands that are live
+    std::map<std::pair<size_t, size_t>, std::set<size_t>> _liveLocalDataPropagationSources;
 
     // Maps LoadMemory operation to set of destination operand indices which are live
     std::map<const Operation*, std::set<size_t>> _liveLoadMemoryDestinations;
@@ -1172,41 +1194,22 @@ class DeadOperationSolver
 } // namespace
 
 // Called before scheduling
-bool RemoveDeadOperationsImpl(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                              const OperationEnumerationMode mode,
-                              const std::function<bool(const Operation&)>& isLiveOperationCb,
-                              const std::function<void(const Operation&)>& notifyLiveOpCb, const bool allowIRChanges,
-                              ChangedBlocks* const changedBlocks)
+// Returns true if an operation was removed. changedBlocks also gets the blocks where an operation only lost operands
+bool RemoveDeadOperations(Program& program, Function& function, const OperationEnumerationMode mode,
+                          ChangedBlocks* const changedBlocks)
 {
-    DeadOperationScratch scratch;
+    DeadOperationSolver solver(program, mode, nullptr);
 
-    DeadOperationSolver solver(program, controlFlowGraph, function, mode, isLiveOperationCb, notifyLiveOpCb, scratch);
-
-    solver.QueueAll();
+    solver.AddFunction(function);
     solver.Solve();
 
-    // If IR changes are not allowed, then early-out
-    if (!allowIRChanges)
-    {
-        return false;
-    }
-
-    return solver.Apply(changedBlocks);
-}
-
-bool RemoveDeadOperations(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                          const OperationEnumerationMode mode, ChangedBlocks* const changedBlocks)
-{
-    return RemoveDeadOperationsImpl(
-        program, controlFlowGraph, function, mode, IsLiveOperation, [](const Operation&) {}, true, changedBlocks);
+    return solver.Apply(0, changedBlocks);
 }
 
 // Removes global variables which are unused
 // This includes global variables which are used only to compute a new value
 // for that same global variable
-// getControlFlowGraph: returns the current graph of a function
-bool RemoveUnusedGlobals(Program& program, const std::function<ControlFlowGraph&(Function&)>& getControlFlowGraph,
-                         ChangedBlocks& changedBlocks)
+bool RemoveUnusedGlobals(Program& program, ChangedBlocks& changedBlocks)
 {
     // All variables which can be inspected are live
     std::set<size_t> liveGlobalVariables;
@@ -1258,133 +1261,24 @@ bool RemoveUnusedGlobals(Program& program, const std::function<ControlFlowGraph&
     // until a round found no new live global, then once more to apply.
     // WriteGlobal is the only operation whose liveness depends on the set of
     // live globals, and everything is monotone, so the same fixed point is
-    // reached by solving each function once and then revisiting only the
-    // blocks that write a global found live since.
-    const std::function<bool(const Operation&)> isLiveOperation = [&](const Operation& op)
-    {
-        if (Opcode::WriteGlobal == op._opcode)
-        {
-            // WriteGlobal operations are considered live if and only if the global
-            // is already known to be live
-            assert(1 == op._dst.size());
-            const size_t registerIndex = op._dst[0].GetAccessedRegister()._registerIndex;
-
-            return liveGlobalVariables.end() != liveGlobalVariables.find(registerIndex);
-        }
-        else
-        {
-            return IsLiveOperation(op);
-        }
-    };
-
-    // Globals found live and not yet handed to the blocks that write them
-    std::vector<size_t> newlyLiveGlobals;
-
-    const std::function<void(const Operation&)> notifyLiveOp = [&](const Operation& op)
-    {
-        for (const SourceOperand& srcOp : op._src)
-        {
-            // If any source is a global variable
-            // then mark it as live
-            if (SourceOperandType::Register == srcOp.Type())
-            {
-                const size_t registerIndex = srcOp.GetAccessedRegister()._registerIndex;
-
-                const RegisterDescription& rd = program._registerTable[registerIndex];
-
-                if (RegisterType::Global == rd._type)
-                {
-                    if (liveGlobalVariables.insert(registerIndex).second)
-                    {
-                        newlyLiveGlobals.push_back(registerIndex);
-                    }
-                }
-            }
-        }
-    };
-
-    DeadOperationScratch scratch;
-
-    // One per function
-    std::vector<std::unique_ptr<DeadOperationSolver>> solvers;
-
-    // Global register index -> the blocks holding a WriteGlobal of it
-    std::unordered_map<size_t, std::vector<std::pair<size_t, BasicBlock*>>> globalWriters;
+    // reached by one solver for all functions, which adds to the set.
+    DeadOperationSolver solver(program, OperationEnumerationMode::Unscheduled, &liveGlobalVariables);
 
     for (Function& function : program._functions)
     {
-        const size_t functionIndex = solvers.size();
-
-        solvers.push_back(std::make_unique<DeadOperationSolver>(program, getControlFlowGraph(function), function,
-                                                                OperationEnumerationMode::Unscheduled, isLiveOperation,
-                                                                notifyLiveOp, scratch));
-
-        for (BasicBlock& basicBlock : function._basicBlocks)
-        {
-            const auto callback = [&](Operation& op)
-            {
-                if (Opcode::WriteGlobal == op._opcode)
-                {
-                    const size_t registerIndex = op._dst[0].GetAccessedRegister()._registerIndex;
-
-                    std::vector<std::pair<size_t, BasicBlock*>>& writers = globalWriters[registerIndex];
-
-                    if (writers.empty() || (writers.back() != std::make_pair(functionIndex, &basicBlock)))
-                    {
-                        writers.emplace_back(functionIndex, &basicBlock);
-                    }
-                }
-            };
-
-            ForEachOperationForward(basicBlock, callback, OperationEnumerationMode::Unscheduled);
-        }
-
-        solvers.back()->QueueAll();
+        solver.AddFunction(function);
     }
 
-    // Run until convergence
-    do
-    {
-        for (const std::unique_ptr<DeadOperationSolver>& solver : solvers)
-        {
-            if (solver->HasWork())
-            {
-                solver->Solve();
-            }
-        }
-
-        if (newlyLiveGlobals.empty())
-        {
-            // The set of global variables has converged
-            break;
-        }
-
-        for (const size_t registerIndex : newlyLiveGlobals)
-        {
-            const auto it = globalWriters.find(registerIndex);
-
-            if (it != globalWriters.end())
-            {
-                for (const auto& functionAndBlock : it->second)
-                {
-                    solvers[functionAndBlock.first]->Queue(functionAndBlock.second);
-                }
-            }
-        }
-
-        newlyLiveGlobals.clear();
-    } while (true);
+    solver.Solve();
 
     bool didChangeIR = false;
 
     // Now modify the IR
-    for (std::unique_ptr<DeadOperationSolver>& solver : solvers)
+    for (size_t functionIndex = 0; functionIndex < program._functions.size(); functionIndex++)
     {
-        const bool result = solver->Apply(&changedBlocks);
+        const bool result = solver.Apply(functionIndex, &changedBlocks);
 
         didChangeIR = didChangeIR || result;
-
-        solver.reset();
     }
 
     return didChangeIR;
@@ -6159,15 +6053,12 @@ void Optimize(IRContext& context)
 
     const size_t phaseCount = static_cast<size_t>(OptimizationPhase::Count);
 
-    const auto getControlFlowGraph = [&](Function& function) -> ControlFlowGraph&
-    { return history.GetControlFlowGraph(function); };
-
     const GlobalOptimization globalOptimizations[] = {
         {[&](ChangedBlocks& changedBlocks) { return SubstituteLiterals(program, changedBlocks); }, "SubstituteLiterals",
          true},
         {[&](ChangedBlocks& changedBlocks) { return MemToArray(program, changedBlocks); }, "MemToArray",
          codeGenConfig._optimize > 0 && g_compiler->IsCompilingToVerilog()},
-        {[&](ChangedBlocks& changedBlocks) { return RemoveUnusedGlobals(program, getControlFlowGraph, changedBlocks); },
+        {[&](ChangedBlocks& changedBlocks) { return RemoveUnusedGlobals(program, changedBlocks); },
          "RemoveUnusedGlobals", codeGenConfig._optimize > 0},
     };
 
@@ -6433,7 +6324,7 @@ void Optimize(IRContext& context)
 
                         // Remove dead code is always run so that operations on RegisterType::BitBucket types are
                         // eliminated from codegen output Dead codegen is not written to DebugSymbols
-                        {PerFunction{Reads::FunctionAndGraph, [&](ChangedBlocks& changedBlocks) { return RemoveDeadOperations(program, controlFlowGraph, function, OperationEnumerationMode::Unscheduled, &changedBlocks); }}, "RemoveDeadOperations", true}, // Must come near the end, to ensure operation count changes
+                        {PerFunction{Reads::Function, [&](ChangedBlocks& changedBlocks) { return RemoveDeadOperations(program, function, OperationEnumerationMode::Unscheduled, &changedBlocks); }}, "RemoveDeadOperations", true}, // Must come near the end, to ensure operation count changes
                     };
                     // clang-format on
 

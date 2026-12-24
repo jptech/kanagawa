@@ -4211,9 +4211,10 @@ void GenerateLoops(Program& program, BasicBlock& basicBlock)
 void RemoveDeadOperationsFromFunction(Function& function, Program& program, OperationEnumerationMode mode,
                                       ControlFlowGraphPhase phase)
 {
+    // Only for what the constructor verifies
     ControlFlowGraph cfg(function, program, mode, phase);
 
-    while (RemoveDeadOperations(program, cfg, function, mode))
+    while (RemoveDeadOperations(program, function, mode))
     {
         // run until convergence
     }

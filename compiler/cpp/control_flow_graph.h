@@ -22,7 +22,8 @@ struct LocalRenamingToSuccessor
 {
     bool _othersPassThrough = false;
 
-    const RegisterSet* _dropped = nullptr;
+    // Ascending
+    const std::vector<size_t>* _dropped = nullptr;
 
     // (index in the predecessor, index in the successor), ascending by the first
     std::vector<std::pair<size_t, size_t>> _renamed;
@@ -94,12 +95,14 @@ class ControlFlowGraphPrePipeline : public ControlFlowGraphImpl
     using RenamingTableKey = std::pair<BasicBlock*, BasicBlock*>;
 
     boost::optional<size_t> RenameLocalImpl(BasicBlock* const predecessor, BasicBlock* const successor,
-                                            const size_t registerIndexInSource, const RegisterSet& registersToSkip,
+                                            const size_t registerIndexInSource,
+                                            const std::vector<size_t>& registersToSkip,
                                             const std::map<RenamingTableKey, RegisterIndexMap>& bbPairToRenamingTable);
 
-    std::map<BasicBlock*, RegisterSet> _originalWrittenRegisters;
+    // Register indices are in ascending order
+    std::map<BasicBlock*, std::vector<size_t>> _originalWrittenRegisters;
 
-    std::map<BasicBlock*, RegisterSet> _renamedWrittenRegisters;
+    std::map<BasicBlock*, std::vector<size_t>> _renamedWrittenRegisters;
 
     // Maps original variable index in successor to variable index in predecessor
     std::map<RenamingTableKey, RegisterIndexMap> _successorToPredecessorTable;
