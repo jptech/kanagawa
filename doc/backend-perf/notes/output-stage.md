@@ -250,6 +250,8 @@ which only feeds the already-nondeterministic location order (§6).
 `target/scratch/threaded-export.patch` (worktree-local, not committed). Worth one more
 measurement on a quiet machine, with `--jobs 1`, before discarding for good.
 
+**2026-12-24: threads did land, after the modules were taken apart** (§8).
+
 ## 5. JSON output: serialised into one string, values moved instead of copied (2026-12-21)
 
 **What upstream does.** `RtlMap.json` and every `.pdrpt` report are `JsonValue` trees
@@ -403,3 +405,50 @@ construction ~19%).
    parent walk per operand); `AttachNameHintToValue` builds `std::string("sv.namehint")`
    per call; `resource_usage.cpp`/`serialize_ir.cpp` JSON trees could get the same
    `std::move` treatment as RtlMap (only matter with `--resource-usage` etc.).
+
+## 8. Modules apart, and in parallel (2026-12-24, Windows)
+
+§4 stopped at the passes that are declared on `builtin.module`. Each `hw.module` now has a
+`builtin.module` of its own while they run (`ModuleShards`, `circt_util.cpp`), so all of them
+are nested passes. What makes that the same computation, and what does not:
+
+- `hw.module` is isolated from above, and the greedy driver's worklist, the constants that
+  folding hoists, CSE's scopes and every partial conversion stay inside one module anyway.
+- `LowerESIBundles` and `LowerESIPorts` are the exceptions: they change a module's ports and
+  all its instances, and crash on an instance whose module is absent (the instance graph has a
+  null node). They run on the modules with ESI ports and their users, put back together. The
+  bundle pass also rewrites *every* operation greedily, with region simplification; leaving
+  that out for the other modules changes the output.
+- `LowerSeqToSV` replaces the `hw.module` operation when it converts clock ports: no pointer
+  to one survives the passes.
+- The first canonicalizer matters for modules that never see a container: blocks are modules
+  from the start, so the shards have to exist before the first pass, not after
+  `KanagawaContainersToHW`.
+
+**Threads.** Eight: `float.k` gains 1.35 / 1.44 / 1.45 / 1.45x with 4 / 8 / 16 / 32, and each
+costs memory (peak commit 782 → 1010 MB with 8, 1282 with 32). A design of under 3,000
+operations gets none: a syntax-suite program takes as long as before. The largest module is one
+piece of work, 30% of `cache.k`'s text, 11% of `float.k`'s, 27% of risc-v's, 59% of `bits.k`'s,
+so it bounds the rest. It can be anywhere in the design (223rd of 358, 108th of 219, 140th of
+468, 13th of 40), so the threads are given the modules by size; lowering them from the last one
+on, and exporting them in either direction, was slower. `KG_BACKEND_MLIR_THREADS` sets the
+number, 0 for none. LLVM's thread pool is not usable as it is: threads get the executable's
+default stack (1 MB; `designated_initializer.k` and `compare_operand_width.k` at `-O0` overflow
+it), `llvm::thread` with a size *commits* it on Windows, and a thread that waits for its group
+may start any other task.
+
+An exception must not leave a task of MLIR's `parallelFor`: the deferred `std::async` behind it
+keeps it, and nobody asks. So no `assert` of ours in one, as it throws in release builds.
+
+**Medians**, seconds, interleaved runs. The first five columns are from one session (16 runs of
+`cache.k`, 6 of `float.k`), each later pair of columns from another:
+
+| | before | modules in parallel | paths | strings, JSON | files | reports beside | symbols | largest first |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cache.k`, whole backend | 1.110 | 0.877 | 0.826 | 0.785 | 0.768 | 0.757 → 0.747 | 0.747 → 0.740 | 0.751 → 0.722 |
+| `float.k`, whole backend | 3.531 | 2.334 | 2.336 | 2.303 | 2.226 | 2.226 → 2.216 | 2.216 → 2.191 | 2.188 → 2.113 |
+
+**Not done, because it is not exact**: verifying the pipelines with the rest of the module
+instead of each after `addPipelineSrcs` (0.006 s of `cache.k`, 0.02 of `float.k`). A pipeline
+that is invalid would be printed after the ones behind it have changed, and the `.sv` would have
+one line break more.
