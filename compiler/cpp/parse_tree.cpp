@@ -7993,8 +7993,28 @@ std::string PrettyToIdentifier(const std::string& str)
 {
     std::string result = str;
 
+    // Every character in the string is in this set (which can also have characters that are no longer there).
+    // Most replacements have nothing to replace: they are for a character the string does not have.
+    std::bitset<256> characters;
+
+    const auto addCharacters = [&](const std::string& s)
+    {
+        for (const char c : s)
+        {
+            characters.set(static_cast<unsigned char>(c));
+        }
+    };
+
+    addCharacters(str);
+
     for (const auto& replacement : g_replacementTable)
     {
+        if (!std::all_of(replacement._original.begin(), replacement._original.end(),
+                         [&](const char c) { return characters.test(static_cast<unsigned char>(c)); }))
+        {
+            continue;
+        }
+
         // Make all possible replacements
         while (true)
         {
@@ -8002,9 +8022,9 @@ std::string PrettyToIdentifier(const std::string& str)
 
             if (location != std::string::npos)
             {
-                result.erase(location, replacement._original.size());
+                result.replace(location, replacement._original.size(), replacement._modified);
 
-                result.insert(location, replacement._modified);
+                addCharacters(replacement._modified);
             }
             else
             {

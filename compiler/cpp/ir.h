@@ -2116,9 +2116,23 @@ struct Program
     // Maps index to function that defines a global view
     std::map<size_t, OperationList> _globalViewFunctions;
 
+    // A call stack: its innermost frame, and the stack of the frames outside that one. Equal stacks are the same
+    // node, so finding a stack that has one more frame than a known one compares a single frame.
+    struct CallStackNode
+    {
+        size_t _callers; // index into _callStackNodes
+        StackFrame _frame;
+        std::optional<size_t> _index; // GetCallStackIndex's answer, once it has been asked
+    };
+
+    // The empty call stack
+    static constexpr size_t c_emptyCallStackNode = 0;
+
+    std::vector<CallStackNode> _callStackNodes = {{c_emptyCallStackNode, StackFrame(std::string(), 0, 0, 0), {}}};
+    std::map<std::pair<size_t, StackFrame>, size_t> _callStackToNode; // (_callers, _frame) -> node
+
     // Call stacks, identified by index
-    std::map<CallStack, size_t> _callStackToIndex;
-    std::map<size_t, CallStack> _indexToCallStack;
+    std::vector<size_t> _indexToCallStackNode;
 
     // Information about which bits are constant in each register/wire
     ConstantBitMap _constantBits;
@@ -2133,13 +2147,19 @@ struct Program
 
     size_t _stringAllocationLocation;
 
-    size_t GetCallStackIndex(const CallStack& callStack);
+    // Returns the node of the call stack that has one more (innermost) frame than another one
+    size_t GetCallStackNode(const size_t callers, const StackFrame& frame);
+
+    // Indices are handed out in the order in which this function first sees each call stack
+    size_t GetCallStackIndex(const size_t callStackNode);
 
     size_t GetCallstackIndexForFunction(const Function& function, const Location& location);
 
-    const CallStack& GetCallstackFromIndex(const size_t index) const;
+    CallStack GetCallstackFromIndex(const size_t index) const;
 
     CallStack GetLimitedCallstackFromIndex(const size_t index) const;
+
+    CallStack GetInnermostFrames(const size_t index, const size_t frameLimit) const;
 
     Placement::Vec2 GetBasicBlockPosition(const BasicBlock* const basicBlock) const
     {
@@ -2420,6 +2440,12 @@ struct IRContext : public KnownValueContext
     std::string GetObjectName();
 
     size_t GetCallStackIndex();
+
+    // Returns the call stack outside of a function instance (a node of Program::_callStackNodes)
+    size_t GetCallersCallStackNode(const FunctionInstance& instance);
+
+    // GetCallersCallStackNode's answers. Instances and their callers are fixed once they are enumerated.
+    std::map<FunctionInstance, size_t> _callersCallStackNodes;
 
     // GetCallStackIndex's answer for the innermost function instance, kept by the PushPopFunctionInstance that pushed
     // it (null when none has). An instance's call stack is its chain of unique callers, fixed once instances are

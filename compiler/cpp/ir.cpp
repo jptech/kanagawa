@@ -2260,49 +2260,51 @@ size_t IRContext::GetCallStackIndex()
         return *_callStackIndexSlot;
     }
 
-    // the first entry in this list is the outermost frame
-    std::list<StackFrame> stackFrames;
+    size_t callStackNode = Program::c_emptyCallStackNode;
 
     if (!_functionInstanceStack.empty())
     {
-        FunctionInstanceEnumerator::InstanceAndLocation instAndLocation(
-            _functionInstanceStack.back(), _functionInstanceStack.back()._functionNode->GetLocation());
+        const FunctionInstance& instance = _functionInstanceStack.back();
+        assert(instance._functionNode);
 
-        while (true)
-        {
-            // Add one frame to the call stack
-            assert(instAndLocation.first._functionNode);
-            stackFrames.push_front(
-                StackFrame(instAndLocation.first.GetUnmangledObjectAndFunctionName(), instAndLocation.second));
-
-            // Move to the next frame
-            const std::optional<FunctionInstanceEnumerator::InstanceAndLocation> nextInst =
-                g_compiler->GetFunctionInstanceEnumerator().GetCaller(instAndLocation.first);
-
-            if (nextInst)
-            {
-                instAndLocation = *nextInst;
-            }
-            else
-            {
-                break;
-            }
-        }
+        callStackNode = _program->GetCallStackNode(
+            GetCallersCallStackNode(instance),
+            StackFrame(instance.GetUnmangledObjectAndFunctionName(), instance._functionNode->GetLocation()));
     }
 
-    CallStack callStack;
-
-    for (const StackFrame& frame : stackFrames)
-    {
-        callStack.push(frame);
-    }
-
-    const size_t result = _program->GetCallStackIndex(callStack);
+    const size_t result = _program->GetCallStackIndex(callStackNode);
 
     if (haveSlot)
     {
         *_callStackIndexSlot = result;
     }
+
+    return result;
+}
+
+size_t IRContext::GetCallersCallStackNode(const FunctionInstance& instance)
+{
+    const auto it = _callersCallStackNodes.find(instance);
+    if (it != _callersCallStackNodes.end())
+    {
+        return it->second;
+    }
+
+    size_t result = Program::c_emptyCallStackNode;
+
+    const std::optional<FunctionInstanceEnumerator::InstanceAndLocation> caller =
+        g_compiler->GetFunctionInstanceEnumerator().GetCaller(instance);
+
+    if (caller)
+    {
+        assert(caller->first._functionNode);
+
+        result = _program->GetCallStackNode(
+            GetCallersCallStackNode(caller->first),
+            StackFrame(caller->first.GetUnmangledObjectAndFunctionName(), caller->second));
+    }
+
+    _callersCallStackNodes.emplace(instance, result);
 
     return result;
 }
@@ -2335,66 +2337,70 @@ class PushPopReturnValueRegister
     const AllocatedRegister* _saved;
 };
 
-size_t Program::GetCallStackIndex(const CallStack& callStack)
+size_t Program::GetCallStackNode(const size_t callers, const StackFrame& frame)
 {
-    assert(_callStackToIndex.size() == _indexToCallStack.size());
+    assert(callers < _callStackNodes.size());
 
-    size_t result = 0;
+    const auto insertResult = _callStackToNode.emplace(std::make_pair(callers, frame), _callStackNodes.size());
 
-    const auto it = _callStackToIndex.find(callStack);
-    if (it == _callStackToIndex.end())
+    if (insertResult.second)
     {
-        result = _callStackToIndex.size();
-        SafeInsert(_callStackToIndex, callStack, result);
-        SafeInsert(_indexToCallStack, result, callStack);
-    }
-    else
-    {
-        result = it->second;
+        _callStackNodes.push_back({callers, frame, {}});
     }
 
-    return result;
+    return insertResult.first->second;
+}
+
+size_t Program::GetCallStackIndex(const size_t callStackNode)
+{
+    assert(callStackNode < _callStackNodes.size());
+
+    std::optional<size_t>& index = _callStackNodes[callStackNode]._index;
+
+    if (!index)
+    {
+        index = _indexToCallStackNode.size();
+        _indexToCallStackNode.push_back(callStackNode);
+    }
+
+    return *index;
 }
 
 // Used in cases where there are no inline calls, just 1 non-inline function
 size_t Program::GetCallstackIndexForFunction(const Function& function, const Location& location)
 {
-    CallStack stack;
-    stack.push(StackFrame(function._unmangledName, location));
-    return GetCallStackIndex(stack);
+    return GetCallStackIndex(GetCallStackNode(c_emptyCallStackNode, StackFrame(function._unmangledName, location)));
 }
 
-const CallStack& Program::GetCallstackFromIndex(const size_t index) const
+CallStack Program::GetCallstackFromIndex(const size_t index) const
 {
-    return SafeLookup(_indexToCallStack, index);
+    return GetInnermostFrames(index, std::numeric_limits<size_t>::max());
 }
 
 CallStack Program::GetLimitedCallstackFromIndex(const size_t index) const
 {
-    CallStack fullStack = GetCallstackFromIndex(index);
+    return GetInnermostFrames(index, GetCodeGenConfig()._maxStackDepth);
+}
 
-    std::list<StackFrame> frames;
+// Returns a call stack without the outermost frames that exceed a limit
+CallStack Program::GetInnermostFrames(const size_t index, const size_t frameLimit) const
+{
+    assert(index < _indexToCallStackNode.size());
 
-    const size_t frameLimit = GetCodeGenConfig()._maxStackDepth;
+    // Innermost frame first
+    std::vector<const StackFrame*> frames;
 
-    for (size_t i = 0; i < frameLimit; i++)
+    for (size_t node = _indexToCallStackNode[index]; (node != c_emptyCallStackNode) && (frames.size() < frameLimit);
+         node = _callStackNodes[node]._callers)
     {
-        if (fullStack.empty())
-        {
-            break;
-        }
-        else
-        {
-            frames.push_front(fullStack.top());
-            fullStack.pop();
-        }
+        frames.push_back(&_callStackNodes[node]._frame);
     }
 
     CallStack result;
 
-    for (const StackFrame& frame : frames)
+    for (auto it = frames.rbegin(); it != frames.rend(); ++it)
     {
-        result.push(frame);
+        result.push(**it);
     }
 
     assert(result.size() <= frameLimit);
