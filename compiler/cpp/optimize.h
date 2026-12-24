@@ -26,10 +26,29 @@ inline bool IsLocalRegister(const Program& program, const AccessedRegister& reg)
     return IsLocalRegister(program, reg._registerIndex);
 }
 
-bool FixupLutOps(Program& program, Function& function);
-bool PackLuts(Program& program, Function& function, const size_t phaseIndex);
+// The basic blocks that an optimization changed, for optimizations that work on more than one.
+// A block may be listed more than once
+class ChangedBlocks
+{
+  public:
+    void Add(BasicBlock& basicBlock)
+    {
+        // Optimizations change one block after another
+        if (_blocks.empty() || (_blocks.back() != &basicBlock))
+        {
+            _blocks.push_back(&basicBlock);
+        }
+    }
+
+    const std::vector<BasicBlock*>& Blocks() const { return _blocks; }
+
+  private:
+    std::vector<BasicBlock*> _blocks;
+};
+
+bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex);
 bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                            ConstantBitMap* const constantBitMap);
+                            ConstantBitMap* const constantBitMap, ChangedBlocks* const changedBlocks = nullptr);
 
 // Counts the number of reads for each  register read by a basic block
 typedef std::map<size_t, size_t> RegisterReadCountMap;
@@ -111,12 +130,12 @@ class LocalDefUseTracker
 };
 
 bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                         const OperationEnumerationMode mode);
+                         const OperationEnumerationMode mode, ChangedBlocks* const changedBlocks = nullptr);
 
 OperationList ReduceBinaryOp(Program& program, const AccessedRegister& srcReg, const ParseTreeBinaryOpType reduceOp,
                              const DestinationOperand& dstOp, const Operation& srcLocationOp);
 
-bool RemoveDeadJumps(Function& function);
+bool RemoveDeadJumps(Function& function, ChangedBlocks* const changedBlocks = nullptr);
 
 void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock);
 
@@ -125,7 +144,7 @@ void CollectPerStageLineNumberInfo(const Program& program, BasicBlock& basicBloc
 void Optimize(IRContext& context);
 
 bool RemoveDeadOperations(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                          const OperationEnumerationMode mode);
+                          const OperationEnumerationMode mode, ChangedBlocks* const changedBlocks = nullptr);
 
 bool DecomposeSelect(Program& program, BasicBlock& basicBlock, OperationList::iterator it, const size_t threshold);
 

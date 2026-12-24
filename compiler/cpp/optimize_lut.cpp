@@ -2254,31 +2254,16 @@ bool FixupLutOps(BasicBlock& basicBlock)
     return didChangeIR;
 }
 
-bool FixupLutOps(Program& program, Function& function)
-{
-    bool didChangeIR = false;
-
-    for (BasicBlock& basicBlock : function._basicBlocks)
-    {
-        if (FixupLutOps(basicBlock))
-        {
-            didChangeIR = true;
-        }
-    }
-
-    return didChangeIR;
-}
-
 // Bit-level constant propagation for lut operations: upstream's implementation, unchanged but for
-// its last two parameters. It is what BitConstantSolver (below) must agree with, it runs
+// its last three parameters. It is what BitConstantSolver (below) must agree with, it runs
 // when a function has a shape the solver does not cover, and KG_BACKEND_BCP selects it or
 // checks the solver against it.
 // applyResults: false to stop once the analysis has converged, leaving the IR alone.
 // afterAnalysis: called with the converged analysis.
 template <typename AfterAnalysis>
 bool BitConstantPropagationReference(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                                     ConstantBitMap* const constantBitMap, const bool applyResults,
-                                     const AfterAnalysis& afterAnalysis)
+                                     ConstantBitMap* const constantBitMap, ChangedBlocks* const changedBlocks,
+                                     const bool applyResults, const AfterAnalysis& afterAnalysis)
 {
     // Maps bit index to known value
     using BitToValue = std::map<size_t, bool>;
@@ -2667,8 +2652,18 @@ bool BitConstantPropagationReference(Program& program, ControlFlowGraph& control
         // This will be modified
         dfa_t::RegToT regToBitToValue = dfa.GetRegisterMap(&bb);
 
+        const bool didChangePreviousBlocks = didChangeIR;
+        didChangeIR = false;
+
         ForEachOperationForward(
             bb, [&](Operation& op) { operationCb(op, regToBitToValue, true, insertLuts); }, enumerationMode);
+
+        if (didChangeIR && changedBlocks)
+        {
+            changedBlocks->Add(bb);
+        }
+
+        didChangeIR = didChangeIR || didChangePreviousBlocks;
     }
 
     return didChangeIR;
@@ -2940,10 +2935,14 @@ class BitConstantSolver
     }
 
     // The reference's sweep once the analysis has converged
-    bool Apply()
+    bool Apply(ChangedBlocks* const changedBlocks)
     {
+        bool didChangeAnyBlock = false;
+
         for (Block& block : _blocks)
         {
+            _didChangeIR = false;
+
             // Only insert new lut operations when
             // when the optimization level is > 1
             // and the device supports LUTs
@@ -2965,9 +2964,19 @@ class BitConstantSolver
                 *block._bb, [&](Operation& op) { ProcessOperation(op, true, insertLuts); }, _enumerationMode);
 
             ClearFacts();
+
+            if (_didChangeIR)
+            {
+                didChangeAnyBlock = true;
+
+                if (changedBlocks)
+                {
+                    changedBlocks->Add(*block._bb);
+                }
+            }
         }
 
-        return _didChangeIR;
+        return didChangeAnyBlock;
     }
 
     // The map stored for a block, in the reference's form (for the check against it)
@@ -4292,7 +4301,7 @@ BitConstantPropagationMode GetBitConstantPropagationMode()
 
 // Bit-level constant propagation for lut operations
 bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                            ConstantBitMap* const constantBitMap)
+                            ConstantBitMap* const constantBitMap, ChangedBlocks* const changedBlocks)
 {
     const BitConstantPropagationMode mode = GetBitConstantPropagationMode();
 
@@ -4307,7 +4316,7 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
             if (BitConstantPropagationMode::Default != mode)
             {
                 BitConstantPropagationReference(
-                    program, controlFlowGraph, function, nullptr, false,
+                    program, controlFlowGraph, function, nullptr, nullptr, false,
                     [&](DataFlowAnalysis<std::map<size_t, bool>>& dfa)
                     {
                         for (BasicBlock& bb : function._basicBlocks)
@@ -4322,7 +4331,7 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
                     });
             }
 
-            return solver.Apply();
+            return solver.Apply(changedBlocks);
         }
 
         if (BitConstantPropagationMode::Coverage == mode)
@@ -4332,7 +4341,7 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
         }
     }
 
-    return BitConstantPropagationReference(program, controlFlowGraph, function, constantBitMap, true,
+    return BitConstantPropagationReference(program, controlFlowGraph, function, constantBitMap, changedBlocks, true,
                                            [](DataFlowAnalysis<std::map<size_t, bool>>&) {});
 }
 
@@ -4343,7 +4352,7 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
 // output:
 // x = lut(y, z)
 // w = lut(y, z)
-bool PackLuts(Program& program, Function& function, const size_t phaseIndex)
+bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
 {
     // During the initial optimization phase, no luts are added to the IR
     // this enables one set of optimizations to converge without luts
@@ -4377,80 +4386,77 @@ bool PackLuts(Program& program, Function& function, const size_t phaseIndex)
     // This algorithm relies on the fact that the LUT opcode is marked that it can be lower to a LUT
     assert(CanOpcodeBeLoweredToLut(Opcode::Lut));
 
-    for (BasicBlock& basicBlock : function._basicBlocks)
+    // Maps register index to operation that wrote to that register (the operation must be one that can be lowered
+    // to a LUT) and a token that identifies WAW hazards
+    LocalDefUseTracker lutWriteMap(program, basicBlock);
+
+    for (Operation& op : basicBlock._operations)
     {
-        // Maps register index to operation that wrote to that register (the operation must be one that can be lowered
-        // to a LUT) and a token that identifies WAW hazards
-        LocalDefUseTracker lutWriteMap(program, basicBlock);
+        // Update def-use tracker
+        lutWriteMap.HandleOperation(op, CanOpcodeBeLoweredToLut(op._opcode));
 
-        for (Operation& op : basicBlock._operations)
+        if (CanOpcodeBeLoweredToLut(op._opcode))
         {
-            // Update def-use tracker
-            lutWriteMap.HandleOperation(op, CanOpcodeBeLoweredToLut(op._opcode));
+            // The do/while loop runs multiple times
+            // in case multiple sources can be merged in
+            bool makingProgress = false;
 
-            if (CanOpcodeBeLoweredToLut(op._opcode))
+            std::set<const Operation*> prevOperationSet;
+
+            do
             {
-                // The do/while loop runs multiple times
-                // in case multiple sources can be merged in
-                bool makingProgress = false;
+                makingProgress = false;
 
-                std::set<const Operation*> prevOperationSet;
-
-                do
+                // See if any sources were written by lut operations
+                for (size_t srcOpIdx = 0; srcOpIdx < op._src.size(); ++srcOpIdx)
                 {
-                    makingProgress = false;
+                    const SourceOperand& srcOp = op._src[srcOpIdx];
 
-                    // See if any sources were written by lut operations
-                    for (size_t srcOpIdx = 0; srcOpIdx < op._src.size(); ++srcOpIdx)
+                    if (SourceOperandType::Register == srcOp.Type())
                     {
-                        const SourceOperand& srcOp = op._src[srcOpIdx];
+                        const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
 
-                        if (SourceOperandType::Register == srcOp.Type())
+                        const Operation* const prevOperation = lutWriteMap.GetDef(srcReg);
+
+                        // Count the number of reads of the sources
+                        // This affects merging (to avoid duplicating logic in multiple consumers)
+                        const size_t numReads = lutWriteMap.GetUseCount(srcReg);
+                        assert(numReads > 0);
+
+                        // There are multiple consumers of the output of the previous operation then don't merge
+                        // Merging with multiple consumers would cause the producer logic to be duplicated at each
+                        // consumer
+                        if ((prevOperation != nullptr) && (numReads == 1))
                         {
-                            const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
+                            // This optimization should only apply to locals, not globals
+                            assert(IsLocalRegisterType(program._registerTable[srcReg]._type));
 
-                            const Operation* const prevOperation = lutWriteMap.GetDef(srcReg);
+                            // Operations should only be placed in the def-use tracker
+                            // if they can be lowered to a LUT operation
+                            assert(CanOpcodeBeLoweredToLut(prevOperation->_opcode));
 
-                            // Count the number of reads of the sources
-                            // This affects merging (to avoid duplicating logic in multiple consumers)
-                            const size_t numReads = lutWriteMap.GetUseCount(srcReg);
-                            assert(numReads > 0);
+                            // Renaming ensures that none of the sources of prevOperation have been overwritten
+                            assert(OperationUsesOnlyLocalSrcReg(program, *prevOperation));
 
-                            // There are multiple consumers of the output of the previous operation then don't merge
-                            // Merging with multiple consumers would cause the producer logic to be duplicated at each
-                            // consumer
-                            if ((prevOperation != nullptr) && (numReads == 1))
+                            // Only process each unique previous operation once - to avoid processing the same
+                            // prev/curr pair over and over
+                            if ((prevOperationSet.end() == prevOperationSet.find(prevOperation)) &&
+                                CombineLuts(program, op, *prevOperation, srcOpIdx, maxLutSources))
                             {
-                                // This optimization should only apply to locals, not globals
-                                assert(IsLocalRegisterType(program._registerTable[srcReg]._type));
+                                // If CombineLuts succeeded, then op._src was changed
+                                // so the for loop is now invalid
+                                makingProgress = true;
 
-                                // Operations should only be placed in the def-use tracker
-                                // if they can be lowered to a LUT operation
-                                assert(CanOpcodeBeLoweredToLut(prevOperation->_opcode));
+                                didChangeIR = true;
 
-                                // Renaming ensures that none of the sources of prevOperation have been overwritten
-                                assert(OperationUsesOnlyLocalSrcReg(program, *prevOperation));
+                                prevOperationSet.insert(prevOperation);
 
-                                // Only process each unique previous operation once - to avoid processing the same
-                                // prev/curr pair over and over
-                                if ((prevOperationSet.end() == prevOperationSet.find(prevOperation)) &&
-                                    CombineLuts(program, op, *prevOperation, srcOpIdx, maxLutSources))
-                                {
-                                    // If CombineLuts succeeded, then op._src was changed
-                                    // so the for loop is now invalid
-                                    makingProgress = true;
-
-                                    didChangeIR = true;
-
-                                    prevOperationSet.insert(prevOperation);
-
-                                    break;
-                                }
+                                break;
                             }
                         }
                     }
-                } while (makingProgress);
-            }
+                }
+            } while (makingProgress);
         }
     }
 
