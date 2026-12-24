@@ -6315,6 +6315,23 @@ void Optimize(IRContext& context)
 
                     const bool allowLutCSE = phaseIndex == static_cast<size_t>(OptimizationPhase::LutCommonSub);
 
+                    const auto computeClockGating = [&](ChangedBlocks& changedBlocks)
+                    {
+                        const bool didChangeIR =
+                            ComputeClockGating(program, function, OperationEnumerationMode::Unscheduled, nullptr);
+
+                        if (didChangeIR)
+                        {
+                            // It does not tell which basic blocks it changed
+                            for (BasicBlock& basicBlock : function._basicBlocks)
+                            {
+                                changedBlocks.Add(basicBlock);
+                            }
+                        }
+
+                        return didChangeIR;
+                    };
+
                     // Keep the formatting of this table spreedsheet-like, for easier reference.
                     // clang-format off
                     const FunctionOptimization functionOptimizations[] = {
@@ -6343,7 +6360,7 @@ void Optimize(IRContext& context)
 
                         // Must come after ConditionalIgnoreConstantProp (assumes no literals in ConditionalIgnore
                         // operations)
-                        {PerFunction{Reads::Function, [&](ChangedBlocks&) { return ComputeClockGating(program, function, OperationEnumerationMode::Unscheduled, nullptr); }}, "ComputeClockGating", codeGenConfig._optimize > 0},
+                        {PerFunction{Reads::Function, computeClockGating}, "ComputeClockGating", codeGenConfig._optimize > 0},
 
                         // Do not run if slow-optimizations are disabled.  Do not generate luts in the initial phase
                         // Also, do not decompose wide selects before constant propagation has converged
