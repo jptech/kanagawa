@@ -27,10 +27,9 @@ enum class PathLengthTupleElement
     Count
 };
 
-void WritePathLengthReport(const std::string& fileName, const Program& program)
+// The destination is that of a JsonWriter: a file name, or a pointer to a string
+template <typename DestinationT> void BuildPathLengthReport(const DestinationT& destination, const Program& program)
 {
-    OutputStageTimer timer("Output report: path length (inclusive)");
-
     const size_t ColumnCount = static_cast<size_t>(PathLengthTupleElement::Count);
     const size_t PathElementCount = static_cast<size_t>(PathLengthPathElement::Count);
 
@@ -54,7 +53,7 @@ void WritePathLengthReport(const std::string& fileName, const Program& program)
           {0, 1, 2, 3, 4},
           {ReportBuilderT::AggregationRule::Max, ReportBuilderT::AggregationRule::Max}}});
 
-    ReportBuilderT report(fileName, columns, pathElementNames, projections);
+    ReportBuilderT report(destination, columns, pathElementNames, projections);
 
     for (const Function& function : program._functions)
     {
@@ -130,4 +129,37 @@ void WritePathLengthReport(const std::string& fileName, const Program& program)
             }
         }
     }
+}
+
+PathLengthReport::PathLengthReport(const Program& program)
+    : _program(program), _text(std::async(std::launch::async,
+                                          [&program]()
+                                          {
+                                              std::string text;
+                                              BuildPathLengthReport(&text, program);
+                                              return text;
+                                          }))
+{
+}
+
+void PathLengthReport::Write(const std::string& fileName)
+{
+    OutputStageTimer timer("Output report: path length (inclusive)");
+
+    std::string text;
+
+    try
+    {
+        text = _text.get();
+    }
+    catch (...)
+    {
+        // Once more, to fail in the thread and at the point that this report was written in without the other thread
+        BuildPathLengthReport(fileName, _program);
+        return;
+    }
+
+    TextFileStream file;
+    file.Open(fileName.c_str());
+    file.Str().write(text.c_str(), text.length());
 }

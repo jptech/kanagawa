@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <future>
+
 #include "json_value.h"
 #include "output_timing.h"
 #include "text_file_stream.h"
@@ -16,12 +18,23 @@ class JsonWriter
         _document = JsonValue::CreateObject();
     }
 
+    // Assigns the document to a string instead
+    JsonWriter(std::string* const destination) : _destination(destination) { _document = JsonValue::CreateObject(); }
+
     ~JsonWriter()
     {
         OutputStageTimer timer("Output: JSON serialise and write");
 
-        std::string jsonString = _document.ToString(true);
-        _outputFile.Str().write(jsonString.c_str(), jsonString.length());
+        std::string jsonString = _serialized.valid() ? _serialized.get() : _document.ToString(true);
+
+        if (_destination)
+        {
+            *_destination = std::move(jsonString);
+        }
+        else
+        {
+            _outputFile.Str().write(jsonString.c_str(), jsonString.length());
+        }
     }
 
     JsonValue SerializeString(const std::string& s)
@@ -65,9 +78,23 @@ class JsonWriter
         _document.AddMember(name, std::move(value));
     }
 
+    // Serialises the document in another thread. It is complete: nothing can be added after this
+    void StartSerializing()
+    {
+        _serialized = std::async(std::launch::async,
+                                 [this]()
+                                 {
+                                     const JsonValue document = std::move(_document);
+
+                                     return document.ToString(true);
+                                 });
+    }
+
   protected:
     JsonValue _document;
 
   private:
     TextFileStream _outputFile;
+    std::string* const _destination = nullptr;
+    std::future<std::string> _serialized;
 };

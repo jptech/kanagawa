@@ -703,6 +703,17 @@ public:
 
     ~VerilogCompiler()
     {
+        if (!_rtlMapComplete)
+        {
+            CompleteRtlMap();
+        }
+    }
+
+    // Adds what the output stage has collected
+    void CompleteRtlMap()
+    {
+        _rtlMapComplete = true;
+
         _rtlMap.AddMember("debug_signals", std::move(_jsonDebugSignals));
         _rtlMap.AddMember("constant_signals", std::move(_jsonConstantSignals));
         _rtlMap.AddMember("global_variables", std::move(_jsonGlobalVariables));
@@ -7492,6 +7503,9 @@ public:
 
             pipelineSrcsTimer.Stop();
 
+            CompleteRtlMap();
+            _rtlMap.StartSerializing();
+
             // Write out the CIRCT IR.
             // When --skip-circt-lowering is requested the CIRCT MLIR file is always emitted,
             // since it is the primary output in that mode (other artifacts such as RtlMap.json
@@ -12012,6 +12026,8 @@ private:
     CompileContext _compileContext;
 
     JsonWriter _rtlMap;
+    bool _rtlMapComplete = false;
+
     std::unordered_map<size_t, GlobalRegKey> _globalRegKeys;
 
     JsonValue _jsonDebugSignals;

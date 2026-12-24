@@ -57,9 +57,11 @@ template <size_t ColumnCount, size_t PathElementCount> class ReportBuilder : pub
         return result;
     }
 
-    ReportBuilder(const std::string& fileName, const ColumnArray& columns, const PathElementNameArray& pathElementNames,
-                  const ProjectionVector& projections)
-        : JsonWriter(fileName), _pathElementNames(pathElementNames), _dataArray(JsonValue::CreateArray())
+    // The destination is that of a JsonWriter
+    template <typename DestinationT>
+    ReportBuilder(const DestinationT& destination, const ColumnArray& columns,
+                  const PathElementNameArray& pathElementNames, const ProjectionVector& projections)
+        : JsonWriter(destination), _pathElementNames(pathElementNames), _dataArray(JsonValue::CreateArray())
     {
         // Available resources
         {

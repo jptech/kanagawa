@@ -288,6 +288,14 @@ API BOOL Codegen(const char* backend, const char* output, const char* res, const
                 blockMaps = ComputeBasicBlockDebugMaps(*program);
             }
 
+            // The largest report, which takes as long to put together as writing the Verilog does
+            std::optional<PathLengthReport> pathLengthReport;
+
+            if (GetCodeGenConfig().PathLengthReportEnabled())
+            {
+                pathLengthReport.emplace(*program);
+            }
+
             if (compileToVerilog)
             {
                 CompileVerilog(svFileName.c_str(), svPackageFileName.c_str(), cppFileName.c_str(),
@@ -351,9 +359,9 @@ API BOOL Codegen(const char* backend, const char* output, const char* res, const
                 WriteClockGatingReport(clockGatingReportFileName, *program);
             }
 
-            if (GetCodeGenConfig().PathLengthReportEnabled())
+            if (pathLengthReport)
             {
-                WritePathLengthReport(pathLengthReportFileName, *program);
+                pathLengthReport->Write(pathLengthReportFileName);
             }
         }
 
