@@ -412,3 +412,24 @@ flags needs `dltest` again.
 `Placement::Sort` (unmeasured). The big costs are elsewhere: Lowering's
 optimiser passes and ScheduleBasicBlock (≈ 650 s of 1011), Write Output (257 s),
 and `hash_table.k`'s LocalDataPropagation.
+
+## 2026-12-24: round 2, on Windows
+
+- **`kind_cast<const X*>(p)`** stands for `dynamic_cast` on the classes of the parse tree and of
+  types, which carry a tag. Those classes are final; a new one needs an entry in `NodeKind` or
+  `TypeKind`, a `c_kind` and `GetKind()`.
+- A compilation is the default pass and then one for each exported class, so work that is
+  repeated in each pass counts at least twice. `EvaluateCallbacks` walks the globals in the
+  default pass only. That relies on `kanagawa.cpp` running it first and ending on any error.
+- `GetExpressionString()` is kept in the node: not to be called before type checking and renaming
+  are finished. `TypeContext::LookupSymbol` returns a reference that is valid until the context
+  next changes.
+- `FunctionNode::Visit` pushes no scope, so that in `EvaluateCallbacks` the parameters are put
+  into the enclosing table. This is why the whole walk could be left out and single bodies not.
+- A register's `_sourceVariable` is behind a pointer (`->`), all but its `_bitSize`. A `Scope` is a
+  vector of names.
+
+Left: names and debug records built for every local temporary (a part of the 2.9% of `array.k`
+that is register allocation); the ten maps of the enumerator that are keyed by a
+`FunctionInstance`, about 1%. Otherwise the profile is flat: 13% of `array.k`, no function
+above 0.7%.

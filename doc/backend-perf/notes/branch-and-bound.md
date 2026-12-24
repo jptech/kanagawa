@@ -708,3 +708,18 @@ copy; a build failure reads as "survived"): **13 caught, 1 equivalent.**
   bounds, so in a summary it can only raise the block's highest lower bound.
   The block is then opened, its dead vectors are skipped, and its summary is
   recomputed without them: more work, the same course.
+
+## 11. Round 2, on Windows (2026-12-24)
+
+**Out of date above**: the vectors of section 4. A stored vector is a lower bound, a family and
+its last value now, 13 bytes with values of 8 bits.
+
+`PropagationSearches` (`local_data_propagation.h`) starts the searches of depth 3 and more on up
+to four threads before the pipeline loop asks for them, with the inputs it expects. A wrong guess
+costs time only; it was right for all 18 searches of `hash_table.k`, 20 of `float.k` and 6 of
+`cache.k`. This is exact because `OptimizePropagations` reads neither the program nor any global
+that changes: keep it so. It adds 56 to 68 MB on `float.k`, `hash_table.k` and `risc-v.k`.
+
+In `hash_table.k` nearly all the time is in searches that exceed the work list, in chains of 5 to
+15. Skipping the first retry after such a search is exact only if it never got as deep as the
+parameter that is removed, which is almost never.

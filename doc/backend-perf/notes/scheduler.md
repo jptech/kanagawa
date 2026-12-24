@@ -555,3 +555,20 @@ for commit C — the wrap-up came first).
    under a switch cannot silently read a cached plain run.
 7. **Parallel blocks**: last, for the reasons in section 6; at most the
    1–2% the pass still costs.
+
+## 8. Round 2, on Windows (2026-12-24)
+
+**Out of date above**: 3.2, 3.3 and part of 6. There are two schedules now, the current one and
+`_otherSchedule`; a count of the constraints that ask for a node's latest start
+(`_offsetMaxCount`); and a node that moves to an earlier stage no longer causes a complete pass.
+"Recomputing an offset maximum", listed as removed because no program used it, is a normal path.
+
+`string.k` is the best test (4,096 trials, all rejected). Tried and dropped: remembering a moved
+schedule for each stage barrier (works, far more code); one schedule in which a rejected trial is
+never undone (exact, but `bits.k` still made 1.40 M node evaluations against 0.37 M with two).
+
+**Placement** (`place.cpp`) has its pairwise loop in SSE2, with the same operations in the same
+order and none fused. Its 3,000 iterations reach neither a fixed point nor a cycle, so none can
+be left out. AVX would save a quarter of it, 0.6% of `cache.k`, for a dispatch at run time. A
+compiler that may fuse multiplications and additions still changes the results elsewhere in
+placement (`Vec2::Length`): check this before giving it `-march`.

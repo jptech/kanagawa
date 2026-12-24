@@ -14,6 +14,7 @@ own, each keeping a running log. The logs are kept as written, so they say
 | [`scheduler.md`](scheduler.md) | `schedule.cpp` |
 | [`branch-and-bound.md`](branch-and-bound.md) | `branch_and_bound.*`, `local_data_propagation.*`, `thread_pool.*` |
 | [`output-stage.md`](output-stage.md) | `verilog.cpp`, `circt_util.cpp`, the JSON writers |
+| [`optimizer.md`](optimizer.md) (round 2) | `optimize.cpp`, `optimize_lut.cpp`, `control_flow_graph.*` |
 | [`ir-generation.md`](ir-generation.md) | `ir.cpp`, `parse_tree.cpp`, `enumerate_function_instances.cpp`, `compiler.cpp`, `place.cpp` |
 
 ## What has changed since they were written

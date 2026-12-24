@@ -25,6 +25,10 @@ upstream patched to number in creation order. Summed CPU time over the 3,053 was
 1,680 s for upstream and 234 s here. The largest RISC-V programs were not in that
 run.
 
+A second round, on Windows, is on top of that. Whole compiles, kgrust as frontend, on a Ryzen 9
+7950X on 2026-12-24, against upstream 1.4.0 as shipped: 14× to 72×, and 4.2× over where the round
+began ([the table and how it was graded](journal.md#2026-12-24-22-round-2-on-windows)).
+
 ### Measuring it
 
 [`tools/perf/backend_bench.py`](../../tools/perf/backend_bench.py) times two
@@ -49,12 +53,17 @@ The aim is output identical to upstream's. Known differences:
 - **Order of source locations in comments.** It varies between upstream's own
   runs, and still does here.
 
-Tested on macOS (Apple silicon) only. Linux and Windows are untested.
+The first round was tested on macOS (Apple silicon) only, the second on Windows, and on Linux
+for its output but not its speed. The second has not been run on macOS.
 
 ## Switches
 
 Behaviour that upstream does not have is behind `KG_BACKEND_*` environment
 variables, documented where they are read (start at `compiler/cpp/kg_switches.h`).
+
+`KG_BACKEND_THREADS` is the one to know: the most threads at work at the same time, 1 for none
+beside the caller's. By default each stage uses what it has work for. The output is the same with
+any number.
 
 ## Branches
 

@@ -21,6 +21,7 @@ produced it. Branch: `backend-perf` (local, unmerged, unpushed).*
 | [2026-12-21 §19](#2026-12-21-19-is-it-good) | What each commit gained, one reverted; `assert` is live in release builds; what review and sanitizers found, and the fixes; the packaged `kg` on the fork |
 | [2026-12-21 §20](#2026-12-21-20-three-decisions) | The stable order is confirmed as the default; the merge is deferred; the lane worktrees are gone |
 | [2026-12-21 §21](#2026-12-21-21-handover) | Where to start (the plan's §0); the sanitizer and instruction-count tools are committed; the lanes' commit hashes translated |
+| [2026-12-24 §22](#2026-12-24-22-round-2-on-windows) | Round 2: rpmalloc, passes skipped, threads with one limit, the output stage in parallel, `-O0`; LTO and a profile; the same output on Linux; what is not explained |
 | [2026-12-21 §8](#2026-12-21-8-the-reference-is-not-a-function-of-its-input) | The reference's `--mem-to-reg` output follows heap addresses: grade with `--variants`, and against the determinised oracle under `KG_BACKEND_STABLE_ORDER=1`; fork-only behaviour lives behind `KG_BACKEND_*` switches |
 
 ---
@@ -1181,3 +1182,63 @@ the first is red on `syntax::memory::17` without its exemption, the second
 on upstream's null reference without its. The full runs are §19's, by the
 drafts these were made from. `backend-instructions.py`: `cache.k` 93.5 →
 12.5 billion, `bits.k` 53.9 → 8.8.
+
+---
+
+## 2026-12-24 §22. Round 2, on Windows
+
+**The ask** (the maintainer, 2026-12-24): improve the performance of frontend and backend
+together, output unchanged; merge each piece when it is reviewed; threads are welcome if the
+backend can still be told to use one, or up to N. Base: `7356e12`. Four agents, one each for the
+optimizer, lowering and scheduling, IR generation and the output stage, each on a branch, each
+then reviewed by another that tried to break it. Merged on `jptech/perf-next`, unpushed.
+
+**What came of it.** Whole compiles at `-O2`, with kgrust as frontend, which had a round of its own
+at the same time. Ryzen 9 7950X, Windows 11, seconds, medians of five; one run each for `risc-v.k`
+(with its test's mask) and for upstream, which is as shipped, with the Haskell frontend:
+
+| | upstream | before | now | now, LTO and profile | against upstream |
+|---|---:|---:|---:|---:|---:|
+| `cache.k` | 6.46 | 1.81 | 0.57 | 0.46 | 14x |
+| `bits.k` | 11.5 | 1.37 | 0.47 | 0.40 | 29x |
+| `array.k` | 34.8 | 4.11 | 1.27 | 1.09 | 32x |
+| `float.k` | 39.8 | 6.07 | 1.57 | 1.27 | 31x |
+| `risc-v.k` | 512 | 35.3 | 8.1 | 7.1 | 72x |
+
+By geometric mean 3.5x over the start, 4.2x with LTO and profile, and 31x over upstream. Over the
+first four, with LTO and profile and `KG_THREADS`: 3.1x with 1, 3.3x with 2, 3.7x with 4, 3.9x with
+8, 4.0x without a limit. With 1, peak memory is below the start's (`float.k` 511 against 753 MB).
+
+**The pieces.** The Windows heap was a third of the time: LLVM's rpmalloc, in the DLL
+(`allocator.cpp`; it changes nothing elsewhere). The rest is in the notes: `optimizer.md`,
+`scheduler.md` §8, `branch-and-bound.md` §11, `ir-generation.md`, `output-stage.md` §8 and §9.
+
+**Threads.** `KG_BACKEND_THREADS` limits those that work at the same time, the main one included;
+with 1 none is started. Every stage takes its threads from one allowance (`thread_allowance.h`),
+since stages overlap. No result may depend on how many a stage got. A pool never has more than 8:
+more gained nothing and cost 86 to 116 MB.
+
+**LTO and a profile** (clang-cl 22, ThinLTO, trained on the library and the logic tests without
+the programs timed here) give 1.2x for whole compiles. The scripts are not in this repository.
+
+**The grade.** 2,837 recorded programs against the base, exit code, streams and every file, order of
+source locations aside: 0 differ with the final code in both builds, by default, with
+`KG_BACKEND_MLIR_THREADS=8` and with `KG_BACKEND_THREADS=1`; so do `hash_table.k` and `risc-v.k`.
+With `-O0` added to each, and an earlier tree with `--code-coverage`: 0 differ, but for the three
+programs of `output-stage.md` §9 that the base does not finish in 20 minutes; of those,
+`toeplitz.k` was compared after half an hour. 25 programs give the same Verilog as with the
+reference's frontend. The internal tests pass.
+
+**Linux.** This tree and the base were built with g++ 13 on Ubuntu 24.04 and given the same 2,839
+recordings: 0 differ. (724 differ between Linux and Windows, in both alike: file names in the path
+length report, and hashes in names. Not looked into.) The Linux times were not measured.
+
+**Two faults that the round made and found**, both in threads. A compile could hang as it ended
+(`output-stage.md` §8), which the corpus showed once: 22 of 6,000 runs with 48 at a time. The
+path length report and the Verilog shared a map without a lock. A run of the corpus is too calm to
+show either: replay small programs by the thousand, more at a time than there are cores, with a
+time limit.
+
+**Not explained.** One run of `external_class.k` with `--code-coverage` and eight threads forced
+ended with an access violation, in an output stage from before the lock. 11,500 more runs of that
+library, and 10,000 of a later one, did not. **Not done**: macOS, any thread sanitizer.
