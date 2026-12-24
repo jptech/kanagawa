@@ -3,10 +3,9 @@
 
 #pragma once
 
-#include <future>
-
 #include "json_value.h"
 #include "output_timing.h"
+#include "side_task.h"
 #include "text_file_stream.h"
 
 class JsonWriter
@@ -25,7 +24,7 @@ class JsonWriter
     {
         OutputStageTimer timer("Output: JSON serialise and write");
 
-        std::string jsonString = _serialized.valid() ? _serialized.get() : _document.ToString(true);
+        std::string jsonString = _serialized.IsStarted() ? _serialized.Get() : _document.ToString(true);
 
         if (_destination)
         {
@@ -78,16 +77,16 @@ class JsonWriter
         _document.AddMember(name, std::move(value));
     }
 
-    // Serialises the document in another thread. It is complete: nothing can be added after this
+    // Serialises the document beside the caller. It is complete: nothing can be added after this
     void StartSerializing()
     {
-        _serialized = std::async(std::launch::async,
-                                 [this]()
-                                 {
-                                     const JsonValue document = std::move(_document);
+        _serialized.Start(
+            [this]()
+            {
+                const JsonValue document = std::move(_document);
 
-                                     return document.ToString(true);
-                                 });
+                return document.ToString(true);
+            });
     }
 
   protected:
@@ -96,5 +95,5 @@ class JsonWriter
   private:
     TextFileStream _outputFile;
     std::string* const _destination = nullptr;
-    std::future<std::string> _serialized;
+    SideTask _serialized;
 };

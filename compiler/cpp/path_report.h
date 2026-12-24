@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include <future>
+#include "side_task.h"
 
-// Put together in another thread from construction on, during which the program must not change
+// Put together beside the Verilog from construction on, during which the program must not change
 class PathLengthReport
 {
   public:
@@ -15,5 +15,5 @@ class PathLengthReport
 
   private:
     const Program& _program;
-    std::future<std::string> _text;
+    SideTask _text;
 };

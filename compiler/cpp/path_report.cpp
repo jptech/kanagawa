@@ -132,14 +132,15 @@ template <typename DestinationT> void BuildPathLengthReport(const DestinationT& 
 }
 
 PathLengthReport::PathLengthReport(const Program& program)
-    : _program(program), _text(std::async(std::launch::async,
-                                          [&program]()
-                                          {
-                                              std::string text;
-                                              BuildPathLengthReport(&text, program);
-                                              return text;
-                                          }))
+    : _program(program)
 {
+    _text.Start(
+        [&program]()
+        {
+            std::string text;
+            BuildPathLengthReport(&text, program);
+            return text;
+        });
 }
 
 void PathLengthReport::Write(const std::string& fileName)
@@ -150,7 +151,7 @@ void PathLengthReport::Write(const std::string& fileName)
 
     try
     {
-        text = _text.get();
+        text = _text.Get();
     }
     catch (...)
     {

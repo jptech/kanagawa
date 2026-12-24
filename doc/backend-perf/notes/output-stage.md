@@ -437,6 +437,21 @@ default stack (1 MB; `designated_initializer.k` and `compare_operand_width.k` at
 it), `llvm::thread` with a size *commits* it on Windows, and a thread that waits for its group
 may start any other task.
 
+`KG_BACKEND_THREADS` limits them with all the others of the backend (`thread_allowance.h`): the
+main thread waits for the pool, so a limit of N gives it N; with 1 there is no pool. The two
+reports beside the Verilog (`side_task.h`) have a thread only where the limit exceeds the
+pool's eight, and are put together by the main thread otherwise.
+
+**No thread may be left when the process ends.** With MLIR's threads on, CIRCT's
+`transformReduce` (`LowerSeqToSV`, `getBuriedRegs`) uses `llvm::parallel`, whose executor is
+apart from the pool: a thread for every core, never joined before the static destructors. Its
+destructor waits until all have been started, by the first of them. `ExitProcess` stops the
+threads before it runs destructors, so a process that ends within those milliseconds never
+does: 22 of 6,000 runs of small recordings with `KG_BACKEND_MLIR_THREADS=8`, 48 at a time, the
+files complete and exit code 40 set. An identity run with that setting had met it once, at 10
+at a time. So `llvm::parallel::strategy` asks for one thread, with which it starts none; 6,000
+such runs all ended.
+
 An exception must not leave a task of MLIR's `parallelFor`: the deferred `std::async` behind it
 keeps it, and nobody asks. So no `assert` of ours in one, as it throws in release builds.
 

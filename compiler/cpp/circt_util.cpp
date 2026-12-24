@@ -32,6 +32,7 @@
 #include <circt/Dialect/Seq/SeqPasses.h>
 #include <circt/Support/LoweringOptions.h>
 #include <circt/Support/Passes.h>
+#include <llvm/Support/Parallel.h>
 #include <mlir/IR/Threading.h>
 #include <mlir/IR/Verifier.h>
 #include <mlir/Parser/Parser.h>
@@ -3360,22 +3361,19 @@ void ResolvePathsToInstances(mlir::ModuleOp module)
     }
 }
 
-// The number of threads to lower the design with, 0 for none but the caller's
-unsigned MlirThreadCount(const size_t operationCount)
+// The number of threads worth having to lower the design, 0 for none but the caller's
+size_t MlirThreadCount(const size_t operationCount)
 {
     // For measuring and testing: 0, or a number of threads to use on small designs too
     if (const char *const value = std::getenv("KG_BACKEND_MLIR_THREADS"))
     {
-        return static_cast<unsigned>(std::atoi(value));
+        return static_cast<size_t>(std::max(0, std::atoi(value)));
     }
-
-    // More threads gain nothing, as one module is often a third of a design, and each costs memory
-    constexpr unsigned maxThreads = 8;
 
     // Starting threads takes longer than lowering a small design
     constexpr size_t minOperations = 3000;
 
-    return (operationCount >= minOperations) ? std::min(maxThreads, std::thread::hardware_concurrency()) : 0;
+    return (operationCount >= minOperations) ? c_maxMlirThreads : 0;
 }
 } // namespace
 
@@ -3390,11 +3388,18 @@ std::vector<std::string> MlirModule::Generate()
 
     // The threads run whole modules through the passes and the exporter
     // (ModuleShards), so that what the passes do does not depend on them.
+    const kg::ThreadAllowance allowance(MlirThreadCount(operationCount), kg::ThreadAllowance::Caller::Waits);
+
     std::unique_ptr<llvm::ThreadPoolInterface> threadPool;
 
-    if (const unsigned threadCount = MlirThreadCount(operationCount))
+    if (allowance.Count())
     {
-        threadPool = CreateMlirThreadPool(threadCount);
+        // For CIRCT's transformReduce, which looks for registers. LLVM would start a thread for every core for it, beside
+        // the pool, and keep them to the end of the process. There it waits for the last of them to have started, for
+        // ever if the process ends first: Windows has then stopped the thread that starts them.
+        llvm::parallel::strategy = llvm::hardware_concurrency(1);
+
+        threadPool = CreateMlirThreadPool(static_cast<unsigned>(allowance.Count()));
         context->setThreadPool(*threadPool);
     }
 
