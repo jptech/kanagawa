@@ -72,6 +72,11 @@ struct SchedulerSwitches
 // the fixed order, so a trial only re-evaluates the nodes that can observe the change (PureTrial). Anything else
 // (a failed placement, an operation that would be modified) falls back to complete passes, which do exactly what
 // upstream's scheduler did, in the same order.
+//
+// Most trials that move many nodes push a stage barrier one stage later, with everything behind it, and are rejected
+// because of that. The next such trial ends with a schedule that is nearly the same. So 2 schedules are maintained:
+// the current one, where every trial starts, and _otherSchedule, which is left as the last long trial computed it.
+// A trial that turns out to be long is abandoned and starts again from there.
 class ConstraintScheduler
 {
   public:
@@ -434,7 +439,14 @@ class ConstraintScheduler
                 abandonAfter = (_injectCounter / switches._inject) % 8;
             }
 
-            bool ok = PureTrial(static_cast<uint32_t>(node), abandonAfter);
+            bool tooLong = false;
+
+            bool ok = PureTrial(static_cast<uint32_t>(node), abandonAfter, &tooLong);
+
+            if (tooLong)
+            {
+                ok = PureTrialFromOtherSchedule(static_cast<uint32_t>(node), abandonAfter);
+            }
 
             if (ok && inject)
             {
@@ -456,6 +468,8 @@ class ConstraintScheduler
             }
 
             // The incremental schedule is not available for these delays, PureTrial left the state as it was
+            LeaveOtherSchedule();
+
             _pure = false;
             _pureRetry = true;
         }
@@ -478,13 +492,24 @@ class ConstraintScheduler
     }
 
     // Keep the delay added by BeginTrial
-    void AcceptTrial()
+    void AcceptTrial(const node_t node)
     {
         if (_pure)
         {
             _undoNodes.clear();
             _undoCosts.clear();
             _undoOffsets.clear();
+
+            if (_inOtherSchedule)
+            {
+                // The other schedule becomes the current one, and has to be copied before it is used again
+                _inOtherSchedule = false;
+                _otherScheduleValid = false;
+            }
+            else
+            {
+                _otherScheduleNodes.push_back(static_cast<uint32_t>(node));
+            }
         }
         else
         {
@@ -496,7 +521,18 @@ class ConstraintScheduler
     // Remove the delay added by BeginTrial
     void RejectTrial(const node_t node)
     {
-        if (_pure)
+        if (_inOtherSchedule)
+        {
+            // The other schedule keeps the delay until it is used again
+            _undoNodes.clear();
+            _undoCosts.clear();
+            _undoOffsets.clear();
+
+            _otherScheduleNodes.push_back(static_cast<uint32_t>(node));
+
+            LeaveOtherSchedule();
+        }
+        else if (_pure)
         {
             UndoPureTrial();
         }
@@ -585,6 +621,7 @@ class ConstraintScheduler
     struct OffsetUndo
     {
         uint32_t _node;
+        uint32_t _count;
         size_t _max;
     };
 
@@ -617,7 +654,25 @@ class ConstraintScheduler
         size_t _cost;
     };
 
+    // The members of ConstraintScheduler with the same names, for the schedule that is not in them
+    struct Schedule
+    {
+        std::vector<size_t> _stage;
+        std::vector<uint32_t> _len;
+        std::vector<size_t> _offsetMax;
+        std::vector<uint32_t> _offsetMaxCount;
+        std::vector<size_t> _regCost;
+        std::vector<uint32_t> _stageNodeCount;
+        size_t _maxStage = 0;
+        size_t _scoreRead = 0;
+        size_t _neverReadWrite = 0;
+    };
+
     static constexpr uint32_t c_noNode = std::numeric_limits<uint32_t>::max();
+
+    // A trial is long if it re-evaluates more nodes than this, counting some more for a node with many constraints
+    static constexpr size_t c_longTrial = 16;
+    static constexpr size_t c_constraintsPerNode = 16;
 
     // Stages at or beyond this are left to complete passes
     static constexpr size_t c_maxPureStage = (1ull << 24);
@@ -1413,15 +1468,26 @@ class ConstraintScheduler
     }
 
     // The latest start of the range of a node that its plain Offset constraints allow
-    size_t ComputeOffsetMax(const uint32_t nodeIndex) const
+    // count: how many of them ask for it
+    size_t ComputeOffsetMax(const uint32_t nodeIndex, uint32_t& count) const
     {
         size_t result = 0;
+
+        count = 0;
 
         for (uint32_t i = _offsetInBegin[nodeIndex]; i < _offsetInBegin[nodeIndex + 1]; i++)
         {
             const OffsetEdge& edge = _offsetIn[i];
 
-            result = std::max(result, _stage[edge._node] + edge._offset);
+            const size_t begin = _stage[edge._node] + edge._offset;
+
+            if (begin > result)
+            {
+                result = begin;
+                count = 0;
+            }
+
+            count += (begin == result) ? 1 : 0;
         }
 
         return result;
@@ -1776,6 +1842,7 @@ class ConstraintScheduler
         _otherOutBegin[nodeCount] = static_cast<uint32_t>(_otherOutPos.size());
 
         _offsetMax.assign(nodeCount, 0);
+        _offsetMaxCount.assign(nodeCount, 0);
 
         _dirty.assign((nodeCount + 63) / 64, 0);
     }
@@ -1830,7 +1897,7 @@ class ConstraintScheduler
 
                 _routing[nodeIndex] = HasOutputRouting(nodeIndex) ? 1 : 0;
 
-                _offsetMax[nodeIndex] = ComputeOffsetMax(nodeIndex);
+                _offsetMax[nodeIndex] = ComputeOffsetMax(nodeIndex, _offsetMaxCount[nodeIndex]);
 
                 if (!PureEvalNode(nodeIndex, stage, len))
                 {
@@ -1853,7 +1920,7 @@ class ConstraintScheduler
 
             for (const uint32_t nodeIndex : _order)
             {
-                _offsetMax[nodeIndex] = ComputeOffsetMax(nodeIndex);
+                _offsetMax[nodeIndex] = ComputeOffsetMax(nodeIndex, _offsetMaxCount[nodeIndex]);
             }
         }
 
@@ -1901,6 +1968,8 @@ class ConstraintScheduler
         _undoNodes.clear();
         _undoCosts.clear();
         _undoOffsets.clear();
+
+        _otherScheduleValid = false;
 
         _stateValid = true;
         _pure = true;
@@ -2062,21 +2131,104 @@ class ConstraintScheduler
     // Returns false (and leaves the schedule as it was) if a complete pass with the new delays would fail,
     // or if the new schedule is left to a complete pass for another reason
     // abandonAfter: return false after this many nodes have been re-evaluated (KG_BACKEND_SCHED_INJECT)
-    bool PureTrial(const uint32_t changedNode, const size_t abandonAfter)
+    // tooLong: if not null, then set it and return false if the trial is a long one (see c_longTrial)
+    bool PureTrial(const uint32_t changedNode, const size_t abandonAfter, bool* const tooLong)
+    {
+        uint32_t lastDirtyPos = 0;
+
+        MarkDirty(_pos[changedNode], lastDirtyPos);
+
+        return UpdateSchedule(_pos[changedNode], lastDirtyPos, abandonAfter, tooLong);
+    }
+
+    // PureTrial, starting from the other schedule. On success, that is the one in the members of this object, until
+    // the trial is accepted or rejected.
+    //
+    // It does not matter which schedule a trial starts from. A complete pass computes a node from its delay and the
+    // nodes placed before it. Nodes are re-evaluated in that order, so each is computed from the final stages and path
+    // lengths of the nodes before it, and a node that is not re-evaluated has the delay it had and observes no change.
+    bool PureTrialFromOtherSchedule(const uint32_t changedNode, const size_t abandonAfter)
+    {
+        if (!_otherScheduleValid)
+        {
+            CopyToOtherSchedule();
+        }
+
+        SwapSchedules();
+
+        _inOtherSchedule = true;
+
+        // Nodes that have another delay than when this schedule was computed
+        _otherScheduleNodes.push_back(changedNode);
+
+        uint32_t firstPos = std::numeric_limits<uint32_t>::max();
+        uint32_t lastDirtyPos = 0;
+
+        for (const uint32_t nodeIndex : _otherScheduleNodes)
+        {
+            firstPos = std::min(firstPos, _pos[nodeIndex]);
+
+            MarkDirty(_pos[nodeIndex], lastDirtyPos);
+        }
+
+        _otherScheduleNodes.clear();
+
+        return UpdateSchedule(firstPos, lastDirtyPos, abandonAfter, nullptr);
+    }
+
+    void CopyToOtherSchedule()
+    {
+        _otherSchedule._stage = _stage;
+        _otherSchedule._len = _len;
+        _otherSchedule._offsetMax = _offsetMax;
+        _otherSchedule._offsetMaxCount = _offsetMaxCount;
+        _otherSchedule._regCost = _regCost;
+        _otherSchedule._stageNodeCount = _stageNodeCount;
+        _otherSchedule._maxStage = _maxStage;
+        _otherSchedule._scoreRead = _scoreRead;
+        _otherSchedule._neverReadWrite = _neverReadWrite;
+
+        _otherScheduleValid = true;
+        _otherScheduleNodes.clear();
+    }
+
+    void SwapSchedules()
+    {
+        _stage.swap(_otherSchedule._stage);
+        _len.swap(_otherSchedule._len);
+        _offsetMax.swap(_otherSchedule._offsetMax);
+        _offsetMaxCount.swap(_otherSchedule._offsetMaxCount);
+        _regCost.swap(_otherSchedule._regCost);
+        _stageNodeCount.swap(_otherSchedule._stageNodeCount);
+        std::swap(_maxStage, _otherSchedule._maxStage);
+        std::swap(_scoreRead, _otherSchedule._scoreRead);
+        std::swap(_neverReadWrite, _otherSchedule._neverReadWrite);
+    }
+
+    // Back to the current schedule
+    void LeaveOtherSchedule()
+    {
+        if (_inOtherSchedule)
+        {
+            SwapSchedules();
+
+            _inOtherSchedule = false;
+        }
+    }
+
+    // Re-evaluates the nodes that are marked, the first of them at firstPos, and those that could observe a change
+    // Returns false (and leaves the schedule as it was) if a complete pass would fail, see PureTrial for the rest
+    bool UpdateSchedule(const uint32_t firstPos, uint32_t lastDirtyPos, const size_t abandonAfter, bool* const tooLong)
     {
         assert(_undoNodes.empty());
         assert(_undoCosts.empty());
         assert(_undoOffsets.empty());
 
-        const uint32_t firstPos = _pos[changedNode];
-
-        uint32_t lastDirtyPos = firstPos;
-
-        MarkDirty(firstPos, lastDirtyPos);
-
         bool ok = true;
 
         size_t evaluatedCount = 0;
+
+        size_t work = 0;
 
         uint32_t pos = firstPos;
 
@@ -2101,6 +2253,16 @@ class ConstraintScheduler
 
             const uint32_t nodeIndex = _order[pos];
 
+            if (0 == _offsetMaxCount[nodeIndex])
+            {
+                // The constraints that asked for the maximum no longer do
+                uint32_t count = 0;
+
+                const size_t offsetMax = ComputeOffsetMax(nodeIndex, count);
+
+                SetOffsetMax(nodeIndex, offsetMax, count);
+            }
+
             size_t stage = 0;
             uint32_t len = 0;
 
@@ -2108,6 +2270,24 @@ class ConstraintScheduler
             {
                 ok = false;
                 break;
+            }
+
+            if (tooLong)
+            {
+                work++;
+
+                if (stage != _stage[nodeIndex])
+                {
+                    work += (_offsetOutBegin[nodeIndex + 1] - _offsetOutBegin[nodeIndex]) / c_constraintsPerNode;
+                }
+
+                if (work > c_longTrial)
+                {
+                    *tooLong = true;
+
+                    ok = false;
+                    break;
+                }
             }
 
             const size_t oldStage = _stage[nodeIndex];
@@ -2134,21 +2314,34 @@ class ConstraintScheduler
 
                         const uint32_t targetNode = edge._node;
 
-                        const size_t targetMax = _offsetMax[targetNode];
+                        size_t targetMax = _offsetMax[targetNode];
+                        uint32_t targetMaxCount = _offsetMaxCount[targetNode];
+
+                        if ((oldStage + edge._offset) == targetMax)
+                        {
+                            assert(targetMaxCount > 0);
+                            targetMaxCount--;
+                        }
 
                         if ((stage + edge._offset) > targetMax)
                         {
-                            SetOffsetMax(targetNode, stage + edge._offset);
+                            targetMax = stage + edge._offset;
+                            targetMaxCount = 1;
 
                             MarkDirty(_pos[targetNode], lastDirtyPos);
                         }
-                        else if ((stage < oldStage) && ((oldStage + edge._offset) == targetMax))
+                        else if ((stage + edge._offset) == targetMax)
                         {
-                            // This node moved to an earlier stage and may have been the one that decided the
-                            // maximum, which would have to be computed again.  No program in the test corpus does
-                            // this (2026-12-21), so it is left to a complete pass.
-                            ok = false;
+                            targetMaxCount++;
                         }
+                        else if (0 == targetMaxCount)
+                        {
+                            // The maximum is lower now, unless a node that is yet to be evaluated asks for as much.
+                            // It is computed when the target is.
+                            MarkDirty(_pos[targetNode], lastDirtyPos);
+                        }
+
+                        SetOffsetMax(targetNode, targetMax, targetMaxCount);
                     }
 
                     for (uint32_t i = _otherOutBegin[nodeIndex]; i < _otherOutBegin[nodeIndex + 1]; i++)
@@ -2178,7 +2371,7 @@ class ConstraintScheduler
                 }
             }
 
-            if (!ok || (++evaluatedCount > abandonAfter))
+            if (++evaluatedCount > abandonAfter)
             {
                 ok = false;
                 break;
@@ -2295,18 +2488,20 @@ class ConstraintScheduler
         }
     }
 
-    void SetOffsetMax(const uint32_t nodeIndex, const size_t newMax)
+    void SetOffsetMax(const uint32_t nodeIndex, const size_t newMax, const uint32_t newCount)
     {
-        if (_offsetMax[nodeIndex] != newMax)
+        if ((_offsetMax[nodeIndex] != newMax) || (_offsetMaxCount[nodeIndex] != newCount))
         {
             OffsetUndo undo = {};
 
             undo._node = nodeIndex;
+            undo._count = _offsetMaxCount[nodeIndex];
             undo._max = _offsetMax[nodeIndex];
 
             _undoOffsets.push_back(undo);
 
             _offsetMax[nodeIndex] = newMax;
+            _offsetMaxCount[nodeIndex] = newCount;
         }
     }
 
@@ -2325,6 +2520,7 @@ class ConstraintScheduler
         for (size_t i = _undoOffsets.size(); i > 0; i--)
         {
             _offsetMax[_undoOffsets[i - 1]._node] = _undoOffsets[i - 1]._max;
+            _offsetMaxCount[_undoOffsets[i - 1]._node] = _undoOffsets[i - 1]._count;
         }
 
         _undoOffsets.clear();
@@ -2407,12 +2603,17 @@ class ConstraintScheduler
 
         for (const uint32_t nodeIndex : _order)
         {
-            if ((_offsetMax[nodeIndex] != ComputeOffsetMax(nodeIndex)) ||
+            uint32_t count = 0;
+
+            const size_t offsetMax = ComputeOffsetMax(nodeIndex, count);
+
+            if ((_offsetMax[nodeIndex] != offsetMax) || (_offsetMaxCount[nodeIndex] != count) ||
                 (_offsetMax[nodeIndex] != allOffsetMax[nodeIndex]))
             {
                 std::cerr << "KG_BACKEND_SCHED_VERIFY(" << what << "): offset maximum of node " << nodeIndex << " is "
-                          << _offsetMax[nodeIndex] << ", kept constraints: " << ComputeOffsetMax(nodeIndex)
-                          << ", all constraints: " << allOffsetMax[nodeIndex] << "\n";
+                          << _offsetMax[nodeIndex] << ", kept constraints: " << offsetMax
+                          << ", all constraints: " << allOffsetMax[nodeIndex] << ", asked for by "
+                          << _offsetMaxCount[nodeIndex] << " and " << count << "\n";
                 abort();
             }
         }
@@ -2514,8 +2715,9 @@ class ConstraintScheduler
     std::vector<uint32_t> _offsetOutBegin;
     std::vector<OffsetEdge> _offsetOut;
 
-    // For each node: max(stage of source + offset) over _offsetIn
+    // For each node: max(stage of source + offset) over _offsetIn, and the number of constraints that ask for it
     std::vector<size_t> _offsetMax;
+    std::vector<uint32_t> _offsetMaxCount;
     std::vector<OffsetUndo> _undoOffsets;
 
     // Per data hazard constraint (c_hazard... flags, and the logic levels allowed per stage)
@@ -2558,6 +2760,14 @@ class ConstraintScheduler
     std::vector<uint64_t> _dirty;
     std::vector<NodeUndo> _undoNodes;
     std::vector<CostUndo> _undoCosts;
+
+    // The other schedule, meaningless unless _otherScheduleValid. It is the schedule of the current delays, but for
+    // the nodes in _otherScheduleNodes, whose delay is not what it was when it was computed.
+    // While _inOtherSchedule is set it is in the members of this object, and the current schedule is in _otherSchedule.
+    Schedule _otherSchedule;
+    std::vector<uint32_t> _otherScheduleNodes;
+    bool _otherScheduleValid = false;
+    bool _inOtherSchedule = false;
 
     // Incremental scoring
     // Local registers read/written by each node
@@ -2726,6 +2936,9 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
     bool printStageBeforeStartCondition = false;
     std::list<Stage>::iterator startConditionStageIt;
 
+    std::vector<size_t> readSet;
+    std::vector<size_t> writeSet;
+
     while (!operations.empty())
     {
         Stage stage = {};
@@ -2746,9 +2959,6 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
             const Operation* const op = *it;
 
             // Get the set of registers accessed by this operation
-            std::vector<size_t> readSet;
-            std::vector<size_t> writeSet;
-
             GetAccessedRegisters(*op, readSet, writeSet);
 
             // Check for RAW hazards
@@ -2834,7 +3044,7 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
 
         if (!stage._operations.empty())
         {
-            basicBlock._stages.push_back(stage);
+            basicBlock._stages.push_back(std::move(stage));
 
             if (startConditionStage)
             {
@@ -2869,12 +3079,12 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
         if (printStageBeforeStartCondition)
         {
             // Insert print stage before start condition stage
-            basicBlock._stages.insert(startConditionStageIt, printStage);
+            basicBlock._stages.insert(startConditionStageIt, std::move(printStage));
         }
         else
         {
             // Insert print stage at the end of thee pipeline stage
-            basicBlock._stages.push_back(printStage);
+            basicBlock._stages.push_back(std::move(printStage));
         }
     }
 
@@ -3162,9 +3372,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
 
     // The only stages in the basic block at this point are Enqueue stages added by AppendStage
     // Those must appear at the end of the basic block
-    std::list<Stage> appendedStages = basicBlock._stages;
+    std::list<Stage> appendedStages;
 
-    basicBlock._stages.clear();
+    appendedStages.swap(basicBlock._stages);
 
     assert(0 == basicBlock.GetNextAtomicSequenceNumber());
 
@@ -3416,7 +3626,9 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
     }
 
     // Stage barriers
-    for (auto it = basicBlock._operations.begin(); it != basicBlock._operations.end(); ++it)
+    ConstraintScheduler::node_t barrierNode = 0;
+
+    for (auto it = basicBlock._operations.begin(); it != basicBlock._operations.end(); ++it, ++barrierNode)
     {
         const Operation& op = *it;
 
@@ -3429,27 +3641,20 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
             // These operations are treated as barriers
             assert(!inAtomicBlock);
 
+            // Nodes are numbered in the order of the operations
             // All preceding operations must run before the barrier (or at the same time)
-            for (auto it2 = basicBlock._operations.begin(); it2 != it; ++it2)
+            for (ConstraintScheduler::node_t otherNode = 0; otherNode < barrierNode; otherNode++)
             {
-                const Operation& otherOp = *it2;
-
                 // "before stage barrier": begin = srcPipelineStage
-                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, &otherOp),
-                                              SafeLookup(operationToNode, &op), 0);
+                scheduler.AddOffsetConstraint(otherNode, barrierNode, 0);
             }
 
             // All following operations must run after the barrier
-            auto it2 = it;
-            ++it2;
-
-            for (/*nothing*/; it2 != basicBlock._operations.end(); ++it2)
+            for (ConstraintScheduler::node_t otherNode = barrierNode + 1; otherNode < operationToNode.size();
+                 otherNode++)
             {
-                const Operation& otherOp = *it2;
-
                 // "after stage barrier": begin = srcPipelineStage + 1
-                scheduler.AddOffsetConstraint(SafeLookup(operationToNode, &op),
-                                              SafeLookup(operationToNode, &otherOp), 1);
+                scheduler.AddOffsetConstraint(barrierNode, otherNode, 1);
             }
         }
     }
@@ -4194,7 +4399,7 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
                     baselineScore = newScore;
                     baselineStageCount = newStageCount;
 
-                    scheduler.AcceptTrial();
+                    scheduler.AcceptTrial(node);
                 }
                 else
                 {
@@ -4249,6 +4454,6 @@ void ScheduleBasicBlock(const Program& program, BasicBlock& basicBlock)
         stage._atomicSequence =
             isFixedLatency ? basicBlock.GetCurrAtomicSequenceNumber() : basicBlock.GetNextAtomicSequenceNumber();
 
-        basicBlock._stages.push_back(stage);
+        basicBlock._stages.push_back(std::move(stage));
     }
 }

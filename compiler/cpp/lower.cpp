@@ -3506,59 +3506,94 @@ void CompactRegisterTable(Program& program)
         }
     }
 
-    // Generate the set of registers which are used in the program
-    std::set<size_t> usedRegisters;
+    // Mark the registers which are used in the program
+    // (an index past the end of the table is left for remap below to reject)
+    const size_t oldRegisterCount = program._registerTable.size();
+
+    std::vector<bool> usedRegisters(oldRegisterCount, false);
+
+    const auto markUsed = [&](const size_t registerIndex)
+    {
+        if (registerIndex < oldRegisterCount)
+        {
+            usedRegisters[registerIndex] = true;
+        }
+    };
 
     for (const size_t* const registerIndexPointer : registerIndexPointers)
     {
-        usedRegisters.insert(*registerIndexPointer);
+        markUsed(*registerIndexPointer);
     }
 
     for (const RegisterIndexMap* const registerIndexMap : registerIndexMapPointers)
     {
         for (const auto& p : *registerIndexMap)
         {
-            usedRegisters.insert(p.first);
-            usedRegisters.insert(p.second);
+            markUsed(p.first);
+            markUsed(p.second);
         }
     }
 
-    // Create a new register table, and a mapping of old register indices to new register indices
-    std::map<size_t, size_t> registerMap;
-    RegisterTable newRegisterTable;
+    // Move the used registers to the front of the table, and record a mapping of old register indices to new register
+    // indices
+    const size_t c_unusedRegister = std::numeric_limits<size_t>::max();
 
-    for (size_t oldRegIndex = 0; oldRegIndex < program._registerTable.size(); ++oldRegIndex)
+    std::vector<size_t> registerMap(oldRegisterCount, c_unusedRegister);
+
+    size_t newRegisterCount = 0;
+
+    for (size_t oldRegIndex = 0; oldRegIndex < oldRegisterCount; ++oldRegIndex)
     {
-        if (usedRegisters.end() != usedRegisters.find(oldRegIndex))
+        if (usedRegisters[oldRegIndex])
         {
-            // Allocate new index
-            const size_t newRegIndex = newRegisterTable.size();
+            if (newRegisterCount != oldRegIndex)
+            {
+                program._registerTable[newRegisterCount] = std::move(program._registerTable[oldRegIndex]);
+            }
 
-            // Copy register description
-            newRegisterTable.push_back(program._registerTable[oldRegIndex]);
+            registerMap[oldRegIndex] = newRegisterCount;
 
-            // Update mapping
-            registerMap[oldRegIndex] = newRegIndex;
+            ++newRegisterCount;
         }
     }
+
+    program._registerTable.erase(program._registerTable.begin() + newRegisterCount, program._registerTable.end());
+
+    // Returns the new index of a register, or c_unusedRegister
+    const auto findNewIndex = [&](const size_t oldRegIndex)
+    { return (oldRegIndex < oldRegisterCount) ? registerMap[oldRegIndex] : c_unusedRegister; };
+
+    // Returns the new index of a register that must be in the table
+    const auto remap = [&](const size_t oldRegIndex)
+    {
+        const size_t newRegIndex = findNewIndex(oldRegIndex);
+
+        if (newRegIndex == c_unusedRegister)
+        {
+            throw RuntimeErrorWithTrace("Failed to lookup value in a map");
+        }
+
+        return newRegIndex;
+    };
 
     // Update all register indices in structures
     for (size_t* const registerIndexPointer : registerIndexPointers)
     {
-        *registerIndexPointer = SafeLookup(registerMap, *registerIndexPointer);
+        *registerIndexPointer = remap(*registerIndexPointer);
     }
 
     // Update all register index maps
+    // New indices are in the order of the old ones, so each new key goes at the end
     for (RegisterIndexMap* const registerIndexMap : registerIndexMapPointers)
     {
         RegisterIndexMap newMap;
 
         for (const auto& p : *registerIndexMap)
         {
-            SafeInsert(newMap, SafeLookup(registerMap, p.first), SafeLookup(registerMap, p.second));
+            newMap.emplace_hint(newMap.end(), remap(p.first), remap(p.second));
         }
 
-        *registerIndexMap = newMap;
+        registerIndexMap->swap(newMap);
     }
 
     // Update allocated leaf registers
@@ -3569,17 +3604,10 @@ void CompactRegisterTable(Program& program)
 
     for (AllocatedLeafRegister* reg : leafRegisters)
     {
-        const auto it = registerMap.find(reg->_registerIndex);
+        const size_t newRegIndex = findNewIndex(reg->_registerIndex);
 
-        if (it != registerMap.end())
-        {
-            reg->_registerIndex = it->second;
-        }
-        else
-        {
-            // This register index should not be used beyond this point
-            reg->_registerIndex = 0xbeefcafe;
-        }
+        // An index that is not in the table should not be used beyond this point
+        reg->_registerIndex = (newRegIndex != c_unusedRegister) ? newRegIndex : 0xbeefcafe;
     }
 
     // Update global register indices in _objectNameToGlobals map
@@ -3592,22 +3620,17 @@ void CompactRegisterTable(Program& program)
 
         for (const auto global : globals)
         {
-            const auto it = registerMap.find(global);
+            const size_t newRegIndex = findNewIndex(global);
 
-            if (it != registerMap.end())
+            if (newRegIndex != c_unusedRegister)
             {
-                assert(global == it->first);
-
-                newGlobals.insert(it->second);
+                newGlobals.insert(newGlobals.end(), newRegIndex);
             }
             // else - this global is no longer used. Do not add to the new set
         }
 
         globals.swap(newGlobals);
     }
-
-    // Replace the register table
-    program._registerTable = newRegisterTable;
 }
 
 void SetupSynchronousExterns(Program& program)
@@ -8064,6 +8087,69 @@ void DetermineUnusedBits(Program& program)
     }
 }
 
+// The set of used (affecting function output) bits in a register
+class UsedBitSet
+{
+  public:
+    void Insert(const size_t bit)
+    {
+        if (bit < 64)
+        {
+            _low |= (1ull << bit);
+        }
+        else
+        {
+            const size_t index = (bit / 64) - 1;
+
+            if (index >= _high.size())
+            {
+                _high.resize(index + 1, 0);
+            }
+
+            _high[index] |= (1ull << (bit % 64));
+        }
+    }
+
+    bool Contains(const size_t bit) const
+    {
+        if (bit < 64)
+        {
+            return 0 != (_low & (1ull << bit));
+        }
+
+        const size_t index = (bit / 64) - 1;
+
+        return (index < _high.size()) && (0 != (_high[index] & (1ull << (bit % 64))));
+    }
+
+    void Union(const UsedBitSet& rhs)
+    {
+        _low |= rhs._low;
+
+        if (rhs._high.size() > _high.size())
+        {
+            _high.resize(rhs._high.size(), 0);
+        }
+
+        for (size_t i = 0; i < rhs._high.size(); i++)
+        {
+            _high[i] |= rhs._high[i];
+        }
+    }
+
+    // Bits are never removed, so the last element of _high is never 0 and equal sets have equal members
+    bool operator==(const UsedBitSet& rhs) const { return (_low == rhs._low) && (_high == rhs._high); }
+
+    bool operator!=(const UsedBitSet& rhs) const { return !(*this == rhs); }
+
+  private:
+    // Bits 0-63
+    uint64_t _low = 0;
+
+    // Bits 64 and up
+    std::vector<uint64_t> _high;
+};
+
 // Locates bits in wires/pipeline registers
 // which do not have effect on the output of a function
 void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, const Function& function,
@@ -8075,23 +8161,20 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
     // But CFG and DFA require non-const functions
     Function& nonConstFunction = const_cast<Function&>(function);
 
-    // The set of used (affecting function output) bits in a register
-    using used_bit_set_t = std::set<size_t>;
+    using dfa_t = DataFlowAnalysis<UsedBitSet>;
 
-    using dfa_t = DataFlowAnalysis<std::set<size_t>>;
-
-    const auto joinCb = [](const used_bit_set_t& a, const used_bit_set_t& b)
+    const auto joinCb = [](const UsedBitSet& a, const UsedBitSet& b)
     {
-        used_bit_set_t result = a;
+        UsedBitSet result = a;
 
         // If either successor marked a bit as used
         // then consider it to be used
-        Union(result, b);
+        result.Union(b);
 
         return result;
     };
 
-    const auto translateCb = [](const used_bit_set_t& inputBits, ControlFlowGraph& cfg,
+    const auto translateCb = [](const UsedBitSet& inputBits, ControlFlowGraph& cfg,
                                 const dfa_t::Direction direction, BasicBlock* const from, BasicBlock* const to)
     {
         // BitToValue does not contain register indices, so no translation is necessary
@@ -8099,6 +8182,10 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
     };
 
     LutArenaAllocator lutAllocator;
+
+    const AllocateLutFn allocateLut = lutAllocator.LutFn();
+
+    Operation lutOp = {};
 
     const auto operationCb = [&](const Operation& inputOp, dfa_t::RegToT& regToUsedBits)
     {
@@ -8121,9 +8208,21 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
 
         if (!forceLive)
         {
-            Operation lutOp = inputOp;
+            bool isLut = false;
 
-            if (CanOpcodeBeLoweredToLut(inputOp._opcode) && LowerToLut(program, lutOp, lutAllocator.LutFn()))
+            if (CanOpcodeBeLoweredToLut(inputOp._opcode))
+            {
+                // Copy what LowerToLut and the code below read
+                lutOp._opcode = inputOp._opcode;
+                lutOp._flags = inputOp._flags;
+                lutOp._signExtendSourceMask = inputOp._signExtendSourceMask;
+                lutOp._src = inputOp._src;
+                lutOp._dst = inputOp._dst;
+
+                isLut = LowerToLut(program, lutOp, allocateLut);
+            }
+
+            if (isLut)
             {
                 assert(1 == lutOp._dst.size());
 
@@ -8133,13 +8232,13 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
 
                 if (it != regToUsedBits.end())
                 {
-                    const used_bit_set_t& dstUsedBits = it->second;
+                    const UsedBitSet& dstUsedBits = it->second;
 
                     // For each destination bit
                     for (size_t dstBit = 0; dstBit < lutOp._flags._lut._numDestinationBits; dstBit++)
                     {
                         // Check to see if this destination bit affects the output
-                        if (dstUsedBits.end() != dstUsedBits.find(dstBit))
+                        if (dstUsedBits.Contains(dstBit))
                         {
                             // Propagate to sources
                             const LutEntry& lutEntry = lutOp._flags._lut._lutEntries[dstBit];
@@ -8158,7 +8257,7 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
 
                                     if (IsLocalRegisterType(program._registerTable[srcRegisterIndex]._type))
                                     {
-                                        regToUsedBits[srcRegisterIndex].insert(srcBit);
+                                        regToUsedBits[srcRegisterIndex].Insert(srcBit);
                                     }
                                 }
                             }
@@ -8192,11 +8291,11 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
 
                     if (IsLocalRegisterType(rd._type))
                     {
-                        used_bit_set_t& usedBits = regToUsedBits[registerIndex];
+                        UsedBitSet& usedBits = regToUsedBits[registerIndex];
 
                         for (size_t i = 0; i < rd._width; i++)
                         {
-                            usedBits.insert(i);
+                            usedBits.Insert(i);
                         }
                     }
                 }
@@ -8209,7 +8308,7 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
     // Store final results
     for (BasicBlock& bb : nonConstFunction._basicBlocks)
     {
-        const dfa_t::RegToT regToUsedBits = dfa.GetRegisterMap(&bb);
+        const dfa_t::RegToT& regToUsedBits = dfa.GetRegisterMap(&bb);
 
         ForEachOperationForward(
             bb,
@@ -8230,16 +8329,16 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
                         {
                             assert(IsLocalRegisterType(rd._type));
 
-                            const used_bit_set_t& usedBits = it->second;
+                            const UsedBitSet& usedBits = it->second;
 
                             // Convert from used to unused
                             std::set<size_t> unusedBits;
 
                             for (size_t i = 0; i < rd._width; i++)
                             {
-                                if (usedBits.end() == usedBits.find(i))
+                                if (!usedBits.Contains(i))
                                 {
-                                    unusedBits.insert(i);
+                                    unusedBits.insert(unusedBits.end(), i);
                                 }
                             }
 
@@ -8530,6 +8629,16 @@ void OptimizeScheduleAndPipeline(IRContext& context)
         returnSites.insert(contextSaver._afterCall);
     }
 
+    // Start the searches that LocalDataPropagation needs the results of
+    std::unique_ptr<PropagationSearches> propagationSearches;
+
+    if (codeGenConfig._optimize > 1)
+    {
+        CompileTimer ct(*g_compiler, "LocalDataPropagation");
+
+        propagationSearches = std::make_unique<PropagationSearches>(program, returnSites);
+    }
+
     // Add pipeline registers
     for (Function& function : program._functions)
     {
@@ -8569,7 +8678,7 @@ void OptimizeScheduleAndPipeline(IRContext& context)
                 CompileTimer ct(*g_compiler, "LocalDataPropagation");
 
                 // Place long data dependencies in FIFOs
-                LocalDataPropagation(*context._program, basicBlock, liveInMap, returnSites);
+                LocalDataPropagation(*context._program, basicBlock, liveInMap, returnSites, *propagationSearches);
             }
 
             // Remap register accesses to pipeline registers
@@ -8582,6 +8691,8 @@ void OptimizeScheduleAndPipeline(IRContext& context)
 
         RemoveConditionalIgnore(function);
     }
+
+    propagationSearches.reset();
 
     // Record that control flow graphs in pre-pipeline mode can no longer be constructed
     // because pipeline registers are about to be added

@@ -200,6 +200,9 @@ struct PropagationSearchSettings
     PropagationSearchTestStats* _stats;
 };
 
+// Lower depth values cannot be handled by the fixed delay fifo
+static const size_t c_minPropagationFifoDepth = 3;
+
 size_t PropagationRangeDepth(const PropagationRange& range)
 {
     assert(range.second >= range.first);
@@ -209,6 +212,7 @@ size_t PropagationRangeDepth(const PropagationRange& range)
 
 // testSettings is null in the compiler: the configuration is read where upstream reads it
 static FifoPropagations OptimizePropagationsImpl(const Propagations& inputPropagations, const RegToWidth& regToWidth,
+                                                 GroupedSearchMemory* const memoryIn,
                                                  const PropagationSearchSettings* const testSettings)
 {
     KG_BNB_TIME(OptimizePropagationsTotal);
@@ -331,8 +335,7 @@ static FifoPropagations OptimizePropagationsImpl(const Propagations& inputPropag
 
         for (size_t anchorStage = firstAnchorStage; anchorStage <= lastAnchorStage; anchorStage++)
         {
-            // Lower depth values cannot be handled by the fixed delay fifo
-            for (size_t depth = 3; depth <= inputDepth; depth++)
+            for (size_t depth = c_minPropagationFifoDepth; depth <= inputDepth; depth++)
             {
                 // Don't consider configurations where the cost of the trailing registers
                 // are more than the cost of just putting the input range in a FIFO by itself
@@ -649,8 +652,10 @@ static FifoPropagations OptimizePropagationsImpl(const Propagations& inputPropag
 
         std::vector<size_t> optimalValues;
 
+        const std::shared_ptr<GroupedSearchMemory> ownMemory = memoryIn ? nullptr : CreateGroupedSearchMemory();
+
         searched = IntegerBranchAndBoundSparseGrouped(
-            objective, interactions, maxWorkListSize, optimalValues,
+            objective, interactions, maxWorkListSize, optimalValues, memoryIn ? *memoryIn : *ownMemory,
             (searchMode == PropagationSearchMode::Verify) ? &verifyCallback : nullptr,
             check ? &groupedObserver : nullptr);
 
@@ -743,9 +748,10 @@ static FifoPropagations OptimizePropagationsImpl(const Propagations& inputPropag
     return finalResult;
 }
 
-FifoPropagations OptimizePropagations(const Propagations& inputPropagations, const RegToWidth& regToWidth)
+FifoPropagations OptimizePropagations(const Propagations& inputPropagations, const RegToWidth& regToWidth,
+                                      GroupedSearchMemory* const memory)
 {
-    return OptimizePropagationsImpl(inputPropagations, regToWidth, nullptr);
+    return OptimizePropagationsImpl(inputPropagations, regToWidth, memory, nullptr);
 }
 
 // Random problems for OptimizePropagations, each solved by upstream's callback search and by the grouped search
@@ -801,7 +807,7 @@ size_t KgLocalDataPropagationSelfTest(const size_t seed, const size_t count)
 
                 try
                 {
-                    result = OptimizePropagationsImpl(registerPropagations, registerWidthCallback, &settings);
+                    result = OptimizePropagationsImpl(registerPropagations, registerWidthCallback, nullptr, &settings);
                 }
                 catch (std::exception& e)
                 {
@@ -1191,26 +1197,237 @@ void RenameFifoPropagatedRegisters(Program& program, BasicBlock& basicBlock, con
     }
 }
 
-void LocalDataPropagation(Program& program, BasicBlock& basicBlock, RegisterSetMap& liveInMap,
-                          const std::unordered_set<const BasicBlock*>& returnSites)
+// False if no data dependency of the basic block may be placed in a FIFO
+static bool AllowsLocalDataPropagation(const BasicBlock& basicBlock)
 {
     if (basicBlock._function->_functionNode->GetModifiers() & ParseTreeFunctionModifierNoBackPressure)
     {
         // Don't insert fifos for data propagation, because in the current implementation
         // the basic blocks check the data propagation fifo almost_full signal to control thread dispatch
-        return;
+        return false;
     }
 
     if (GetCodeGenDeviceConfig()._isLutBasedShiftRegisterAvailable)
     {
         // Don't insert FIFOs for those architectures that support RAM-based shift registers; using them is
         // expected to be more efficient than transforming into LUTRAM or BRAM with accompanying address logic
-        return;
+        return false;
     }
 
     if (GetCodeGenConfig()._stallablePipelines)
     {
         // Fixed delay fifos are incompatible with stallable pipelines
+        return false;
+    }
+
+    return true;
+}
+
+PropagationSearches::PropagationSearches(Program& program, const std::unordered_set<const BasicBlock*>& returnSites)
+{
+#ifdef KG_BNB_STATS
+    // The counters are not meant for more than 1 thread
+    return;
+#endif
+
+    // A search takes less time than starting a thread if fewer propagations than this could use a FIFO
+    const size_t minPropagations = 8;
+
+    // A search can hold tens of megabytes
+    const size_t maxThreads = 4;
+
+    // A propagation is no longer than the pipeline of the basic block
+    const auto isLongBasicBlock = [](const BasicBlock& basicBlock)
+    { return !basicBlock._stages.empty() && (basicBlock._stages.back()._atomicSequence >= c_minPropagationFifoDepth); };
+
+    try
+    {
+        for (Function& function : program._functions)
+        {
+            if (std::none_of(function._basicBlocks.begin(), function._basicBlocks.end(), isLongBasicBlock) ||
+                !AllowsLocalDataPropagation(function._basicBlocks.front()))
+            {
+                continue;
+            }
+
+            ControlFlowGraph controlFlowGraph(function, program, OperationEnumerationMode::Scheduled,
+                                              ControlFlowGraphPhase::PrePipeline);
+
+            RegisterSetMap liveInMap;
+            ComputeLiveInMap(program, function, controlFlowGraph, returnSites, liveInMap,
+                             OperationEnumerationMode::Scheduled);
+
+            for (BasicBlock& basicBlock : function._basicBlocks)
+            {
+                if (!isLongBasicBlock(basicBlock))
+                {
+                    continue;
+                }
+
+                Propagations propagations = GetDataPropagations(program, basicBlock, liveInMap, returnSites);
+
+                size_t longPropagationCount = 0;
+
+                for (const auto& p : propagations)
+                {
+                    longPropagationCount += (PropagationRangeDepth(p.first) >= c_minPropagationFifoDepth) ? 1 : 0;
+                }
+
+                if (longPropagationCount < minPropagations)
+                {
+                    continue;
+                }
+
+                _searches.emplace_back();
+
+                Search& search = _searches.back();
+
+                for (const auto& p : propagations)
+                {
+                    for (const size_t registerIndex : p.second)
+                    {
+                        search._widths[registerIndex] = program._registerTable[registerIndex]._width;
+                    }
+                }
+
+                search._propagations = std::move(propagations);
+                search._longPropagationCount = longPropagationCount;
+
+                _basicBlockToSearch[&basicBlock] = &search;
+            }
+        }
+    }
+    catch (const std::exception&)
+    {
+        // The program breaks an assumption, which is reported where it would be without this class
+        _searches.clear();
+        _basicBlockToSearch.clear();
+    }
+
+    // The thread that asks for the results runs searches too, a single one would not finish earlier
+    if (_searches.size() < 2)
+    {
+        return;
+    }
+
+    _searches.sort([](const Search& lhs, const Search& rhs)
+                   { return lhs._longPropagationCount > rhs._longPropagationCount; });
+
+    const size_t threadCount =
+        std::min({_searches.size(), maxThreads, static_cast<size_t>(std::thread::hardware_concurrency())});
+
+    for (size_t i = 0; i < threadCount; i++)
+    {
+        _threads.emplace_back([this]() { ThreadFunction(); });
+    }
+}
+
+PropagationSearches::~PropagationSearches()
+{
+    {
+        std::unique_lock<std::mutex> lock(_lock);
+
+        _stop = true;
+    }
+
+    for (std::thread& thread : _threads)
+    {
+        thread.join();
+    }
+}
+
+void PropagationSearches::ThreadFunction()
+{
+    const std::shared_ptr<GroupedSearchMemory> memory = CreateGroupedSearchMemory();
+
+    for (Search& search : _searches)
+    {
+        {
+            std::unique_lock<std::mutex> lock(_lock);
+
+            if (_stop)
+            {
+                return;
+            }
+
+            if (State::Waiting != search._state)
+            {
+                continue;
+            }
+
+            search._state = State::Running;
+        }
+
+        State state = State::Dropped;
+
+        try
+        {
+            const auto regToWidth = [&](const size_t registerIndex) { return SafeLookup(search._widths, registerIndex); };
+
+            search._fifos = OptimizePropagations(search._propagations, regToWidth, memory.get());
+
+            state = State::Done;
+        }
+        catch (const std::exception&)
+        {
+            // Thrown again by the thread that asks for the result
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(_lock);
+
+            search._state = state;
+        }
+
+        _searchCompleted.notify_all();
+    }
+}
+
+FifoPropagations PropagationSearches::Optimize(const BasicBlock& basicBlock, const Propagations& propagations,
+                                               const RegToWidth& regToWidth)
+{
+    const auto it = _basicBlockToSearch.find(&basicBlock);
+
+    if (it != _basicBlockToSearch.end())
+    {
+        Search& search = *(it->second);
+
+        bool sameInput = (search._propagations == propagations);
+
+        if (sameInput)
+        {
+            for (const auto& p : search._widths)
+            {
+                sameInput = sameInput && (regToWidth(p.first) == p.second);
+            }
+        }
+
+        std::unique_lock<std::mutex> lock(_lock);
+
+        if (State::Waiting == search._state)
+        {
+            search._state = State::Dropped;
+        }
+
+        if (sameInput)
+        {
+            _searchCompleted.wait(lock, [&]() { return State::Running != search._state; });
+
+            if (State::Done == search._state)
+            {
+                return std::move(search._fifos);
+            }
+        }
+    }
+
+    return OptimizePropagations(propagations, regToWidth);
+}
+
+void LocalDataPropagation(Program& program, BasicBlock& basicBlock, RegisterSetMap& liveInMap,
+                          const std::unordered_set<const BasicBlock*>& returnSites, PropagationSearches& searches)
+{
+    if (!AllowsLocalDataPropagation(basicBlock))
+    {
         return;
     }
 
@@ -1234,7 +1451,7 @@ void LocalDataPropagation(Program& program, BasicBlock& basicBlock, RegisterSetM
         return rd._width;
     };
 
-    const FifoPropagations fifos = OptimizePropagations(propagationCandidates, regToWidth);
+    const FifoPropagations fifos = searches.Optimize(basicBlock, propagationCandidates, regToWidth);
 
     const RenamedRegisterMap renamedRegisterMap = InsertLocalDataPropagationFifos(program, basicBlock, fifos);
 

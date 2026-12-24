@@ -1063,12 +1063,25 @@ struct SearchPosition
 // A vector on the work list that is about to be refined
 struct RefineItem
 {
-    ObjectiveFunctionBounds _bounds;
+    size_t _lowerBound;
+
+    // The lowest lower bound of the vectors created from it
+    size_t _childLowestLowerBound;
 
     // Index of the first value in the refine values
     size_t _valueOffset;
 
     // Number of defined positions
+    uint32_t _depth;
+};
+
+// The stored vectors that were created by refining the same vector: they differ in the value of the last position
+struct VectorFamily
+{
+    // Index of the first of the common values in the family values
+    size_t _valueOffset;
+
+    // Number of defined positions, including the last one
     uint32_t _depth;
 };
 
@@ -1082,18 +1095,21 @@ const size_t c_searchBlockSize = 16;
 template <typename Value> struct GroupedSearchStorage
 {
     // The stored vectors: those on the work list that are not leaves and were not filtered right after creation.
-    // Vector i has the first _depths[i] positions defined, their values are consecutive in _values.
-    // Both bounds of a vector that has left the work list are std::numeric_limits<size_t>::max()
-    GrowBuffer<ObjectiveFunctionBounds> _bounds;
-    GrowBuffer<uint32_t> _depths;
-    GrowBuffer<Value> _values;
+    // The lower bound of a vector that has left the work list is std::numeric_limits<size_t>::max().
+    // The upper bound follows from the lower bound and the number of defined positions.
+    GrowBuffer<size_t> _lowerBounds;
+    GrowBuffer<uint32_t> _families;
+    GrowBuffer<Value> _lastValues;
+
+    // The families of the stored vectors, in order of creation as well, and the values their vectors have in common
+    GrowBuffer<VectorFamily> _allFamilies;
+    GrowBuffer<Value> _familyValues;
 
     // Per block of c_searchBlockSize stored vectors, over those that are on the work list:
-    // the lowest bounds, the highest lower bound, and the index of the first value of the block
+    // the lowest bounds and the highest lower bound
     GrowBuffer<size_t> _blockLowestLowerBound;
     GrowBuffer<size_t> _blockLowestUpperBound;
     GrowBuffer<size_t> _blockHighestLowerBound;
-    GrowBuffer<size_t> _blockValueOffset;
 
     // The vectors being refined
     std::vector<RefineItem> _refine;
@@ -1105,6 +1121,8 @@ template <typename Value> struct GroupedSearchStorage
 //
 // * The callback search always defines the undefined parameter of smallest range (the lowest index among equals),
 //   so every vector on the work list has a prefix of "positions" defined, and is stored as those values.
+// * Defining a position adds the same amount to both bounds, in place of the undefined bounds of that position.
+//   So the difference of the bounds only depends on the number of defined positions, and is not stored.
 // * A vector with all positions defined ("leaf") is on the work list of the callback search
 //   for exactly one iteration, where it can only become the best vector. Leaves are not stored:
 //   their number, their lowest bounds and the first leaf with the lowest lower bound are all that
@@ -1140,15 +1158,36 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
     // Number of stored vectors (on the work list or not)
     size_t entryCount = 0;
 
-    // Number of values stored for them
-    size_t valueCount = 0;
+    // Number of families, and of the values stored for them
+    size_t familyCount = 0;
+    size_t familyValueCount = 0;
 
     // Number of stored vectors that are on the work list
     size_t liveCount = 0;
 
-    // Recompute the summaries of all blocks from the one that starts with the stored vector firstEntry,
-    // whose first value has the index firstValueOffset
-    const auto summarize = [&](const size_t firstEntry, const size_t firstValueOffset)
+    // Per number of defined positions: the upper bound of a vector minus its lower bound
+    std::vector<size_t> boundsDistance(positionCount + 1);
+
+    {
+        assert(rootBounds._lowerBound <= rootBounds._upperBound);
+
+        boundsDistance[0] = rootBounds._upperBound - rootBounds._lowerBound;
+
+        for (size_t j = 0; j < positionCount; j++)
+        {
+            const ObjectiveFunctionBounds& undefinedBounds = positions[j]._undefinedBounds;
+
+            const size_t distance = undefinedBounds._upperBound - undefinedBounds._lowerBound;
+
+            // The lower bound of a vector is not greater than its upper bound (GroupedObjective::IsSearchable)
+            assert(distance <= boundsDistance[j]);
+
+            boundsDistance[j + 1] = boundsDistance[j] - distance;
+        }
+    }
+
+    // Recompute the summaries of all blocks from the one that starts with the stored vector firstEntry
+    const auto summarize = [&](const size_t firstEntry)
     {
         assert(0 == (firstEntry % c_searchBlockSize));
 
@@ -1158,19 +1197,15 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         storage._blockLowestLowerBound.Reserve(blockCount, firstBlock);
         storage._blockLowestUpperBound.Reserve(blockCount, firstBlock);
         storage._blockHighestLowerBound.Reserve(blockCount, firstBlock);
-        storage._blockValueOffset.Reserve(blockCount, firstBlock);
 
-        const ObjectiveFunctionBounds* const allBounds = storage._bounds.Data();
-        const uint32_t* const allDepths = storage._depths.Data();
-
-        size_t valueOffset = firstValueOffset;
+        const size_t* const allLowerBounds = storage._lowerBounds.Data();
+        const uint32_t* const families = storage._families.Data();
+        const VectorFamily* const allFamilies = storage._allFamilies.Data();
 
         for (size_t block = firstBlock; block < blockCount; block++)
         {
             const size_t begin = block * c_searchBlockSize;
             const size_t end = std::min(begin + c_searchBlockSize, entryCount);
-
-            storage._blockValueOffset.Data()[block] = valueOffset;
 
             size_t lowestLowerBound = maxValue;
             size_t lowestUpperBound = maxValue;
@@ -1178,15 +1213,15 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
             for (size_t i = begin; i < end; i++)
             {
-                const ObjectiveFunctionBounds bounds = allBounds[i];
+                const size_t lowerBound = allLowerBounds[i];
 
-                valueOffset += allDepths[i];
-
-                if (bounds._lowerBound != maxValue)
+                if (lowerBound != maxValue)
                 {
-                    lowestLowerBound = std::min(lowestLowerBound, bounds._lowerBound);
-                    lowestUpperBound = std::min(lowestUpperBound, bounds._upperBound);
-                    highestLowerBound = std::max(highestLowerBound, bounds._lowerBound);
+                    const size_t upperBound = lowerBound + boundsDistance[allFamilies[families[i]]._depth];
+
+                    lowestLowerBound = std::min(lowestLowerBound, lowerBound);
+                    lowestUpperBound = std::min(lowestUpperBound, upperBound);
+                    highestLowerBound = std::max(highestLowerBound, lowerBound);
                 }
             }
 
@@ -1194,24 +1229,29 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
             storage._blockLowestUpperBound.Data()[block] = lowestUpperBound;
             storage._blockHighestLowerBound.Data()[block] = highestLowerBound;
         }
-
-        assert(valueOffset == valueCount);
     };
 
     std::vector<size_t> verifyValues(verify ? positionCount : 0);
 
     // Seed the work list with the vector that only has fixed parameters defined
     {
-        storage._bounds.Reserve(1, 0);
-        storage._depths.Reserve(1, 0);
+        storage._lowerBounds.Reserve(1, 0);
+        storage._families.Reserve(1, 0);
+        storage._lastValues.Reserve(1, 0);
+        storage._allFamilies.Reserve(1, 0);
 
-        storage._bounds.Data()[0] = rootBounds;
-        storage._depths.Data()[0] = 0;
+        const VectorFamily rootFamily = {0, 0};
+
+        storage._lowerBounds.Data()[0] = rootBounds._lowerBound;
+        storage._families.Data()[0] = 0;
+        storage._lastValues.Data()[0] = 0;
+        storage._allFamilies.Data()[0] = rootFamily;
 
         entryCount = 1;
+        familyCount = 1;
         liveCount = 1;
 
-        summarize(0, 0);
+        summarize(0);
 
         if (verify)
         {
@@ -1300,19 +1340,20 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
         // The vectors that refinement will add
         size_t childEntryCount = 0;
-        size_t childValueCount = 0;
         size_t childLeafCount = 0;
 
         {
             KG_BNB_TIME(Filter);
 
-            ObjectiveFunctionBounds* const allBounds = storage._bounds.Data();
-            const uint32_t* const allDepths = storage._depths.Data();
+            size_t* const allLowerBounds = storage._lowerBounds.Data();
+            const uint32_t* const families = storage._families.Data();
+            const Value* const lastValues = storage._lastValues.Data();
+            const VectorFamily* const allFamilies = storage._allFamilies.Data();
+            const Value* const familyValues = storage._familyValues.Data();
 
             size_t* const blockLowestLowerBound = storage._blockLowestLowerBound.Data();
             size_t* const blockLowestUpperBound = storage._blockLowestUpperBound.Data();
             size_t* const blockHighestLowerBound = storage._blockHighestLowerBound.Data();
-            const size_t* const blockValueOffset = storage._blockValueOffset.Data();
 
             const size_t blockCount = (entryCount + c_searchBlockSize - 1) / c_searchBlockSize;
 
@@ -1341,34 +1382,33 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                 KG_BNB_COUNT(BlocksChanged, 1);
                 KG_BNB_COUNT(VectorsVisited, end - begin);
 
-                size_t valueOffset = blockValueOffset[block];
-
                 size_t newLowestLowerBound = maxValue;
                 size_t newLowestUpperBound = maxValue;
                 size_t newHighestLowerBound = 0;
 
                 for (size_t i = begin; i < end; i++)
                 {
-                    const ObjectiveFunctionBounds bounds = allBounds[i];
-                    const size_t depth = allDepths[i];
+                    const size_t lowerBound = allLowerBounds[i];
 
-                    const size_t thisValueOffset = valueOffset;
-                    valueOffset += depth;
-
-                    if (bounds._lowerBound == maxValue)
+                    if (lowerBound == maxValue)
                     {
                         // Not on the work list
                         continue;
                     }
 
-                    if ((bounds._lowerBound > lowestUpperBound) || (bounds._lowerBound >= bestAtStart))
+                    const VectorFamily& family = allFamilies[families[i]];
+
+                    const size_t depth = family._depth;
+
+                    const size_t upperBound = lowerBound + boundsDistance[depth];
+
+                    if ((lowerBound > lowestUpperBound) || (lowerBound >= bestAtStart))
                     {
                         // Don't bother with this portion of the search space
-                        allBounds[i]._lowerBound = maxValue;
-                        allBounds[i]._upperBound = maxValue;
+                        allLowerBounds[i] = maxValue;
                         liveCount--;
                     }
-                    else if ((bounds._lowerBound == lowestLowerBound) || (bounds._upperBound == lowestUpperBound))
+                    else if ((lowerBound == lowestLowerBound) || (upperBound == lowestUpperBound))
                     {
                         // Refining this vector could affect
                         // the value of lowestLowerBound or lowestUpperBound
@@ -1378,17 +1418,22 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
                         storage._refineValues.Reserve(refineValueCount + depth, refineValueCount);
 
-                        const Value* const srcValues = storage._values.Data() + thisValueOffset;
-                        Value* const dstValues = storage._refineValues.Data() + refineValueCount;
-
-                        for (size_t j = 0; j < depth; j++)
+                        if (depth > 0)
                         {
-                            dstValues[j] = srcValues[j];
+                            const Value* const srcValues = familyValues + family._valueOffset;
+                            Value* const dstValues = storage._refineValues.Data() + refineValueCount;
+
+                            for (size_t j = 0; j < (depth - 1); j++)
+                            {
+                                dstValues[j] = srcValues[j];
+                            }
+
+                            dstValues[depth - 1] = lastValues[i];
                         }
 
                         RefineItem item = {};
 
-                        item._bounds = bounds;
+                        item._lowerBound = lowerBound;
                         item._valueOffset = refineValueCount;
                         item._depth = static_cast<uint32_t>(depth);
 
@@ -1405,18 +1450,16 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                         else
                         {
                             childEntryCount += range;
-                            childValueCount += range * (depth + 1);
                         }
 
-                        allBounds[i]._lowerBound = maxValue;
-                        allBounds[i]._upperBound = maxValue;
+                        allLowerBounds[i] = maxValue;
                         liveCount--;
                     }
                     else
                     {
-                        newLowestLowerBound = std::min(newLowestLowerBound, bounds._lowerBound);
-                        newLowestUpperBound = std::min(newLowestUpperBound, bounds._upperBound);
-                        newHighestLowerBound = std::max(newHighestLowerBound, bounds._lowerBound);
+                        newLowestLowerBound = std::min(newLowestLowerBound, lowerBound);
+                        newLowestUpperBound = std::min(newLowestUpperBound, upperBound);
+                        newHighestLowerBound = std::max(newHighestLowerBound, lowerBound);
                     }
                 }
 
@@ -1460,50 +1503,71 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
             KG_BNB_TIME(Compact);
             KG_BNB_COUNT(Compactions, 1);
 
-            ObjectiveFunctionBounds* const allBounds = storage._bounds.Data();
-            uint32_t* const allDepths = storage._depths.Data();
-            Value* const allValues = storage._values.Data();
+            size_t* const allLowerBounds = storage._lowerBounds.Data();
+            uint32_t* const families = storage._families.Data();
+            Value* const lastValues = storage._lastValues.Data();
+            VectorFamily* const allFamilies = storage._allFamilies.Data();
+            Value* const familyValues = storage._familyValues.Data();
 
             size_t newEntryCount = 0;
-            size_t newValueCount = 0;
+            size_t newFamilyCount = 0;
+            size_t newFamilyValueCount = 0;
 
-            size_t valueOffset = 0;
+            // The family of the last vector that was kept, before it was moved
+            size_t previousFamily = familyCount;
 
             for (size_t i = 0; i < entryCount; i++)
             {
-                const size_t depth = allDepths[i];
-
-                if (allBounds[i]._lowerBound != maxValue)
+                if (allLowerBounds[i] != maxValue)
                 {
-                    allBounds[newEntryCount] = allBounds[i];
-                    allDepths[newEntryCount] = allDepths[i];
+                    const size_t familyIndex = families[i];
 
-                    for (size_t j = 0; j < depth; j++)
+                    if (familyIndex != previousFamily)
                     {
-                        allValues[newValueCount + j] = allValues[valueOffset + j];
+                        // The vectors of a family are consecutive, and families are in the order of their vectors.
+                        // So this is the first vector of its family, and nothing that is still needed is overwritten
+                        previousFamily = familyIndex;
+
+                        const VectorFamily family = allFamilies[familyIndex];
+
+                        const VectorFamily newFamily = {newFamilyValueCount, family._depth};
+
+                        const size_t valueCount = (family._depth > 0) ? (family._depth - 1) : 0;
+
+                        for (size_t j = 0; j < valueCount; j++)
+                        {
+                            familyValues[newFamilyValueCount + j] = familyValues[family._valueOffset + j];
+                        }
+
+                        allFamilies[newFamilyCount] = newFamily;
+
+                        newFamilyCount++;
+                        newFamilyValueCount += valueCount;
                     }
 
-                    newEntryCount++;
-                    newValueCount += depth;
-                }
+                    allLowerBounds[newEntryCount] = allLowerBounds[i];
+                    families[newEntryCount] = static_cast<uint32_t>(newFamilyCount - 1);
+                    lastValues[newEntryCount] = lastValues[i];
 
-                valueOffset += depth;
+                    newEntryCount++;
+                }
             }
 
             assert(newEntryCount == liveCount);
 
             entryCount = newEntryCount;
-            valueCount = newValueCount;
+            familyCount = newFamilyCount;
+            familyValueCount = newFamilyValueCount;
 
-            summarize(0, 0);
+            summarize(0);
         }
 
         // Refine: define all possible values of one additional position.
-        // First bound the new vectors. Their bounds go behind those of the stored vectors,
+        // First bound the new vectors. Their lower bounds go behind those of the stored vectors,
         // where the ones that are stored will end up (further down, if others are not stored)
-        storage._bounds.Reserve(entryCount + childEntryCount, entryCount);
+        storage._lowerBounds.Reserve(entryCount + childEntryCount, entryCount);
 
-        ObjectiveFunctionBounds* const childBounds = storage._bounds.Data() + entryCount;
+        size_t* const childLowerBounds = storage._lowerBounds.Data() + entryCount;
 
         size_t childLowestLowerBound = maxValue;
         size_t childLowestUpperBound = maxValue;
@@ -1556,7 +1620,7 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
             for (size_t refineIndex = 0; refineIndex < storage._refine.size(); refineIndex++)
             {
-                const RefineItem& item = storage._refine[refineIndex];
+                RefineItem& item = storage._refine[refineIndex];
 
                 const size_t depth = item._depth;
 
@@ -1582,11 +1646,10 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
                 const SearchPosition& position = positions[depth];
 
-                // The bounds without the contribution of the position that becomes defined
-                const size_t restLowerBound = item._bounds._lowerBound - position._undefinedBounds._lowerBound;
-                const size_t restUpperBound = item._bounds._upperBound - position._undefinedBounds._upperBound;
+                // The lower bound without the contribution of the position that becomes defined
+                const size_t restLowerBound = item._lowerBound - position._undefinedBounds._lowerBound;
 
-                const size_t parentLowerBound = item._bounds._lowerBound;
+                const size_t childBoundsDistance = boundsDistance[depth + 1];
 
                 const size_t range = position._range;
                 const size_t positionWeight = position._weight;
@@ -1594,6 +1657,7 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                 const uint32_t* const positionGroups = position._groups;
                 const size_t* const positionContributions = position._contributions;
 
+                // Returns the lower bound
                 const auto boundValue = [&](const size_t value)
                 {
                     size_t contribution = positionContributions[value];
@@ -1615,14 +1679,7 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                         }
                     }
 
-                    ObjectiveFunctionBounds bounds = {};
-
-                    bounds._lowerBound = restLowerBound + contribution;
-                    bounds._upperBound = restUpperBound + contribution;
-
-                    // What the callback search asserts.  Cannot fail (GroupedObjective::IsSearchable)
-                    assert(bounds._lowerBound <= bounds._upperBound);
-                    assert(bounds._lowerBound >= parentLowerBound);
+                    const size_t lowerBound = restLowerBound + contribution;
 
                     if (verify)
                     {
@@ -1633,33 +1690,33 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 
                         verifyValues[depth] = value;
 
+                        const ObjectiveFunctionBounds bounds = {lowerBound, lowerBound + childBoundsDistance};
+
                         (*verify)(verifyValues.data(), depth + 1, bounds);
                     }
 
-                    return bounds;
+                    return lowerBound;
                 };
+
+                size_t itemLowestLowerBound = maxValue;
 
                 if ((depth + 1) == positionCount)
                 {
                     // Leaves
-                    size_t itemLowestLowerBound = leafLowestLowerBound;
-                    size_t itemLowestUpperBound = leafLowestUpperBound;
-                    size_t itemBestValue = range;
+                    size_t itemBestValue = 0;
 
                     for (size_t value = 0; value < range; value++)
                     {
-                        const ObjectiveFunctionBounds bounds = boundValue(value);
+                        const size_t lowerBound = boundValue(value);
 
-                        if (bounds._lowerBound < itemLowestLowerBound)
+                        if (lowerBound < itemLowestLowerBound)
                         {
-                            itemLowestLowerBound = bounds._lowerBound;
+                            itemLowestLowerBound = lowerBound;
                             itemBestValue = value;
                         }
-
-                        itemLowestUpperBound = std::min(itemLowestUpperBound, bounds._upperBound);
                     }
 
-                    if (itemBestValue != range)
+                    if (itemLowestLowerBound < leafLowestLowerBound)
                     {
                         leafLowestLowerBound = itemLowestLowerBound;
 
@@ -1667,30 +1724,32 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                         leafBestValue = itemBestValue;
                     }
 
-                    leafLowestUpperBound = itemLowestUpperBound;
+                    leafLowestUpperBound = std::min(leafLowestUpperBound, itemLowestLowerBound + childBoundsDistance);
                 }
                 else
                 {
-                    size_t itemLowestLowerBound = childLowestLowerBound;
-                    size_t itemLowestUpperBound = childLowestUpperBound;
-
-                    ObjectiveFunctionBounds* const itemChildBounds = childBounds + childIndex;
+                    size_t* const itemChildLowerBounds = childLowerBounds + childIndex;
 
                     for (size_t value = 0; value < range; value++)
                     {
-                        const ObjectiveFunctionBounds bounds = boundValue(value);
+                        const size_t lowerBound = boundValue(value);
 
-                        itemLowestLowerBound = std::min(itemLowestLowerBound, bounds._lowerBound);
-                        itemLowestUpperBound = std::min(itemLowestUpperBound, bounds._upperBound);
+                        itemLowestLowerBound = std::min(itemLowestLowerBound, lowerBound);
 
-                        itemChildBounds[value] = bounds;
+                        itemChildLowerBounds[value] = lowerBound;
                     }
 
-                    childLowestLowerBound = itemLowestLowerBound;
-                    childLowestUpperBound = itemLowestUpperBound;
+                    childLowestLowerBound = std::min(childLowestLowerBound, itemLowestLowerBound);
+                    childLowestUpperBound =
+                        std::min(childLowestUpperBound, itemLowestLowerBound + childBoundsDistance);
 
                     childIndex += range;
                 }
+
+                // What the callback search asserts for each new vector. Cannot fail (GroupedObjective::IsSearchable)
+                assert(itemLowestLowerBound >= item._lowerBound);
+
+                item._childLowestLowerBound = itemLowestLowerBound;
             }
 
             removeFromGroups(groupedValues, 0, groupedDepth);
@@ -1706,18 +1765,24 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
         {
             KG_BNB_TIME(Store);
 
-            storage._depths.Reserve(entryCount + childEntryCount, entryCount);
-            storage._values.Reserve(valueCount + childValueCount, valueCount);
+            storage._families.Reserve(entryCount + childEntryCount, entryCount);
+            storage._lastValues.Reserve(entryCount + childEntryCount, entryCount);
+            storage._allFamilies.Reserve(familyCount + storage._refine.size(), familyCount);
+            storage._familyValues.Reserve(familyValueCount + refineValueCount, familyValueCount);
 
             const size_t firstNewBlockEntry = (entryCount / c_searchBlockSize) * c_searchBlockSize;
-            const size_t firstNewBlockValueOffset =
-                (firstNewBlockEntry < entryCount)
-                    ? storage._blockValueOffset.Data()[firstNewBlockEntry / c_searchBlockSize]
-                    : valueCount;
 
-            ObjectiveFunctionBounds* outBounds = storage._bounds.Data() + entryCount;
-            uint32_t* outDepths = storage._depths.Data() + entryCount;
-            Value* outValues = storage._values.Data() + valueCount;
+            size_t* const allLowerBounds = storage._lowerBounds.Data();
+            uint32_t* const families = storage._families.Data();
+            Value* const lastValues = storage._lastValues.Data();
+            VectorFamily* const allFamilies = storage._allFamilies.Data();
+            Value* const familyValues = storage._familyValues.Data();
+
+            // True for the bounds of a vector that the next iteration would not bother with
+            const auto isFiltered = [&](const size_t lowerBound)
+            { return (lowerBound > lowestUpperBound) || (lowerBound >= bestObjectiveFunctionValue); };
+
+            size_t newEntryCount = entryCount;
 
             size_t childIndex = 0;
 
@@ -1730,47 +1795,60 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
                     continue;
                 }
 
+                const size_t range = positions[depth]._range;
+
+                const size_t* const itemChildLowerBounds = childLowerBounds + childIndex;
+
+                childIndex += range;
+
+                if (isFiltered(item._childLowestLowerBound))
+                {
+                    continue;
+                }
+
+                const VectorFamily family = {familyValueCount, item._depth + 1};
+
+                allFamilies[familyCount] = family;
+
                 const Value* const itemValues = storage._refineValues.Data() + item._valueOffset;
 
-                const size_t range = positions[depth]._range;
+                for (size_t j = 0; j < depth; j++)
+                {
+                    familyValues[familyValueCount + j] = itemValues[j];
+                }
+
+                familyValueCount += depth;
 
                 for (size_t value = 0; value < range; value++)
                 {
-                    const ObjectiveFunctionBounds bounds = childBounds[childIndex];
-                    childIndex++;
+                    const size_t lowerBound = itemChildLowerBounds[value];
 
-                    if ((bounds._lowerBound > lowestUpperBound) || (bounds._lowerBound >= bestObjectiveFunctionValue))
+                    if (!isFiltered(lowerBound))
                     {
-                        // The next iteration would not bother with this portion of the search space
-                        continue;
+                        // newEntryCount is never ahead of the lower bound that was just read
+                        allLowerBounds[newEntryCount] = lowerBound;
+                        families[newEntryCount] = static_cast<uint32_t>(familyCount);
+                        lastValues[newEntryCount] = static_cast<Value>(value);
+
+                        newEntryCount++;
                     }
-
-                    // outBounds is never ahead of the element of childBounds that was just read
-                    *outBounds++ = bounds;
-                    *outDepths++ = static_cast<uint32_t>(depth + 1);
-
-                    for (size_t j = 0; j < depth; j++)
-                    {
-                        outValues[j] = itemValues[j];
-                    }
-
-                    outValues[depth] = static_cast<Value>(value);
-                    outValues += (depth + 1);
                 }
+
+                familyCount++;
             }
 
             assert(childIndex == childEntryCount);
 
-            const size_t newEntryCount = static_cast<size_t>(outBounds - storage._bounds.Data());
+            // _families holds the index of each of them
+            assert(familyCount <= std::numeric_limits<uint32_t>::max());
 
             liveCount += (newEntryCount - entryCount);
 
             KG_BNB_COUNT(VectorsStored, newEntryCount - entryCount);
 
             entryCount = newEntryCount;
-            valueCount = static_cast<size_t>(outValues - storage._values.Data());
 
-            summarize(firstNewBlockEntry, firstNewBlockValueOffset);
+            summarize(firstNewBlockEntry);
         }
     }
 
@@ -1782,9 +1860,18 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 }
 } // namespace
 
+struct GroupedSearchMemory
+{
+    GroupedSearchStorage<uint8_t> _storage8;
+    GroupedSearchStorage<uint16_t> _storage16;
+    GroupedSearchStorage<uint32_t> _storage32;
+};
+
+std::shared_ptr<GroupedSearchMemory> CreateGroupedSearchMemory() { return std::make_shared<GroupedSearchMemory>(); }
+
 bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
                                         const ParameterInteractionGraph& interactions, const size_t maxWorkListSize,
-                                        std::vector<size_t>& optimalValues,
+                                        std::vector<size_t>& optimalValues, GroupedSearchMemory& memory,
                                         const BoundObjectiveFunction* const verifyCallback,
                                         const SearchObserver* const observer)
 {
@@ -1827,10 +1914,6 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
 
     // True for the parameters that have an optimal value
     std::vector<bool> solved(parameterCount, false);
-
-    GroupedSearchStorage<uint8_t> storage8;
-    GroupedSearchStorage<uint16_t> storage16;
-    GroupedSearchStorage<uint32_t> storage32;
 
     // Parameters to optimize, in the order in which the search defines them
     std::vector<size_t> order;
@@ -1950,17 +2033,17 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
         if (maxRange <= 0x100)
         {
             optimizeResult = GroupedSearch<uint8_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                    maxWorkListSize, storage8, bestValues, verifyPtr, observer);
+                                                    maxWorkListSize, memory._storage8, bestValues, verifyPtr, observer);
         }
         else if (maxRange <= 0x10000)
         {
             optimizeResult = GroupedSearch<uint16_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                     maxWorkListSize, storage16, bestValues, verifyPtr, observer);
+                                                     maxWorkListSize, memory._storage16, bestValues, verifyPtr, observer);
         }
         else
         {
             optimizeResult = GroupedSearch<uint32_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                     maxWorkListSize, storage32, bestValues, verifyPtr, observer);
+                                                     maxWorkListSize, memory._storage32, bestValues, verifyPtr, observer);
         }
 
         if (optimizeResult)

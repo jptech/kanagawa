@@ -254,6 +254,11 @@ struct SearchObserver
     std::function<void(const std::set<size_t>&, const bool)> _search;
 };
 
+// Memory that IntegerBranchAndBoundSparseGrouped can use again. The contents do not matter to the next call.
+struct GroupedSearchMemory;
+
+std::shared_ptr<GroupedSearchMemory> CreateGroupedSearchMemory();
+
 // IntegerBranchAndBoundSparse for a GroupedObjective: the same decomposition and the same search,
 // reaching the same parameter values, without calling back per vector.
 // Returns false, having done nothing, if the objective is not searchable (use IntegerBranchAndBoundSparse).
@@ -261,7 +266,7 @@ struct SearchObserver
 // verifyCallback (optional, slow) is checked against the tables for every vector bounded.
 bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
                                         const ParameterInteractionGraph& interactions, const size_t maxWorklistSize,
-                                        std::vector<size_t>& optimalValues,
+                                        std::vector<size_t>& optimalValues, GroupedSearchMemory& memory,
                                         const BoundObjectiveFunction* const verifyCallback = nullptr,
                                         const SearchObserver* const observer = nullptr);
 

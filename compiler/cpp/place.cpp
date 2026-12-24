@@ -98,8 +98,163 @@ int32_t FloatToIntClamped(const float x, const float bound)
     return result;
 }
 
+// The x64 build does not rely on the compiler to vectorize the pairwise loop: MSVC does not, and a compiler that is
+// allowed to use FMA instructions would change the results. (GCC can fuse intrinsics too: CMakeLists.txt forbids it.)
+#if defined(_M_X64) || defined(__x86_64__)
+#define KG_PLACEMENT_SSE2 1
+#include <emmintrin.h>
+
+struct PushForces
+{
+    __m128 _x;
+    __m128 _y;
+};
+
+// Four of the pairwise push terms: Vec2::Diff, Vec2::Length, -InvCubeForce and Vec2::Scale, operation for operation.
+// Each of these instructions rounds as its scalar form does, so each lane is the float the scalar code computes.
+static inline PushForces ComputePushForces(const __m128 xi, const __m128 yi, const __m128 xj, const __m128 yj,
+                                           const __m128 pushStrength)
+{
+    const __m128 diffX = _mm_sub_ps(xj, xi);
+    const __m128 diffY = _mm_sub_ps(yj, yi);
+
+    const __m128 length = _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(diffX, diffX), _mm_mul_ps(diffY, diffY)));
+
+    const __m128 cube = _mm_mul_ps(_mm_mul_ps(length, length), length);
+
+    const __m128 strength = _mm_xor_ps(_mm_div_ps(pushStrength, cube), _mm_set1_ps(-0.0f));
+
+    return {_mm_mul_ps(diffX, strength), _mm_mul_ps(diffY, strength)};
+}
+
+// a - b[0] - b[1] - b[2] - b[3], in that order
+static inline __m128 SubtractInOrder(const __m128 a, const __m128 (&b)[4])
+{
+    return _mm_sub_ps(_mm_sub_ps(_mm_sub_ps(_mm_sub_ps(a, b[0]), b[1]), b[2]), b[3]);
+}
+
+// Adds row[r][0], row[r][1], row[r][2], row[r][3] to lane r of a, in that order
+static inline __m128 AddRowsInOrder(const __m128 a, __m128 (&row)[4])
+{
+    _MM_TRANSPOSE4_PS(row[0], row[1], row[2], row[3]);
+
+    return _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_add_ps(a, row[0]), row[1]), row[2]), row[3]);
+}
+
+// The pairwise loop of Placement::Run, four rows at a time. The comment there says what order each element of deltaX
+// and deltaY must receive its terms in; it is the same here.
+static void AddPushForces(const size_t nodeCount, const float* __restrict const xs, const float* __restrict const ys,
+                          float* __restrict const deltaX, float* __restrict const deltaY, const float pushStrengthIn)
+{
+    const size_t c_rows = 4;
+
+    const __m128 pushStrength = _mm_set1_ps(pushStrengthIn);
+
+    for (size_t begin = 0; begin < nodeCount; begin += c_rows)
+    {
+        const size_t rowCount = std::min<size_t>(c_rows, nodeCount - begin);
+
+        float rowX[c_rows] = {};
+        float rowY[c_rows] = {};
+
+        std::copy(xs + begin, xs + begin + rowCount, rowX);
+        std::copy(ys + begin, ys + begin + rowCount, rowY);
+
+        const __m128 rowsX = _mm_loadu_ps(rowX);
+        const __m128 rowsY = _mm_loadu_ps(rowY);
+
+        // The pairs within these rows. Only the elements after the diagonal are used.
+        float forceX[c_rows][c_rows];
+        float forceY[c_rows][c_rows];
+
+        for (size_t r = 0; r < rowCount; r++)
+        {
+            const PushForces forces =
+                ComputePushForces(_mm_set1_ps(rowX[r]), _mm_set1_ps(rowY[r]), rowsX, rowsY, pushStrength);
+
+            _mm_storeu_ps(forceX[r], forces._x);
+            _mm_storeu_ps(forceY[r], forces._y);
+
+            for (size_t c = r + 1; c < rowCount; c++)
+            {
+                deltaX[begin + c] -= forceX[r][c];
+                deltaY[begin + c] -= forceY[r][c];
+            }
+        }
+
+        for (size_t r = 0; r < rowCount; r++)
+        {
+            for (size_t c = r + 1; c < rowCount; c++)
+            {
+                deltaX[begin + r] += forceX[r][c];
+                deltaY[begin + r] += forceY[r][c];
+            }
+        }
+
+        if (rowCount < c_rows)
+        {
+            break;
+        }
+
+        // The pairs of these rows with every later node
+        __m128 sumX = _mm_loadu_ps(deltaX + begin);
+        __m128 sumY = _mm_loadu_ps(deltaY + begin);
+
+        size_t j = begin + c_rows;
+
+        for (; j + 4 <= nodeCount; j += 4)
+        {
+            const __m128 xj = _mm_loadu_ps(xs + j);
+            const __m128 yj = _mm_loadu_ps(ys + j);
+
+            __m128 termsX[c_rows];
+            __m128 termsY[c_rows];
+
+            for (size_t r = 0; r < c_rows; r++)
+            {
+                const PushForces forces =
+                    ComputePushForces(_mm_set1_ps(rowX[r]), _mm_set1_ps(rowY[r]), xj, yj, pushStrength);
+
+                termsX[r] = forces._x;
+                termsY[r] = forces._y;
+            }
+
+            _mm_storeu_ps(deltaX + j, SubtractInOrder(_mm_loadu_ps(deltaX + j), termsX));
+            _mm_storeu_ps(deltaY + j, SubtractInOrder(_mm_loadu_ps(deltaY + j), termsY));
+
+            sumX = AddRowsInOrder(sumX, termsX);
+            sumY = AddRowsInOrder(sumY, termsY);
+        }
+
+        for (; j < nodeCount; j++)
+        {
+            const PushForces forces =
+                ComputePushForces(rowsX, rowsY, _mm_set1_ps(xs[j]), _mm_set1_ps(ys[j]), pushStrength);
+
+            float columnX[c_rows];
+            float columnY[c_rows];
+
+            _mm_storeu_ps(columnX, forces._x);
+            _mm_storeu_ps(columnY, forces._y);
+
+            for (size_t r = 0; r < c_rows; r++)
+            {
+                deltaX[j] -= columnX[r];
+                deltaY[j] -= columnY[r];
+            }
+
+            sumX = _mm_add_ps(sumX, forces._x);
+            sumY = _mm_add_ps(sumY, forces._y);
+        }
+
+        _mm_storeu_ps(deltaX + begin, sumX);
+        _mm_storeu_ps(deltaY + begin, sumY);
+    }
+}
+#else
 // Rows of the pairwise force loop whose sums run side by side (Placement::Run)
 static const size_t c_placementRowBlock = 8;
+#endif
 
 size_t Placement::Run(const Parameters& parameters)
 {
@@ -138,9 +293,11 @@ size_t Placement::Run(const Parameters& parameters)
     std::vector<float> deltaX(_nodeCount, 0.0f);
     std::vector<float> deltaY(_nodeCount, 0.0f);
 
+#ifndef KG_PLACEMENT_SSE2
     // A block of rows of the pairwise push terms (see "For each pair of nodes")
     std::vector<float> scaledX(c_placementRowBlock * _nodeCount, 0.0f);
     std::vector<float> scaledY(c_placementRowBlock * _nodeCount, 0.0f);
+#endif
 
     for (size_t iterationIndex = 0; iterationIndex < parameters._numIterations; iterationIndex++)
     {
@@ -189,6 +346,9 @@ size_t Placement::Run(const Parameters& parameters)
         // The rows' additions are independent chains, run side by side (float addition is not associative, so each
         // chain stays serial). Each term comes from the same source expressions (Vec2::Diff, Vec2::Length,
         // InvCubeForce, Vec2::Scale), so the compiler contracts Length into the same fused multiply-add.
+#ifdef KG_PLACEMENT_SSE2
+        AddPushForces(_nodeCount, _x.data(), _y.data(), deltaX.data(), deltaY.data(), parameters._pushStrength);
+#else
         {
             const size_t n = _nodeCount;
             const float* __restrict const xs = _x.data();
@@ -290,6 +450,7 @@ size_t Placement::Run(const Parameters& parameters)
                 }
             }
         }
+#endif
 
         // Push nodes away from walls - inv cubic force
         for (size_t i = 0; i < _nodeCount; i++)
