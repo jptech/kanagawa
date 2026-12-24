@@ -485,3 +485,32 @@ What a review of this section found that no recorded program shows:
 instead of each after `addPipelineSrcs` (0.006 s of `cache.k`, 0.02 of `float.k`). A pipeline
 that is invalid would be printed after the ones behind it have changed, and the `.sv` would have
 one line break more.
+
+## 9. What `-O0` showed (2026-12-24, Windows)
+
+Every timing so far was at the default optimisation level. At `-O0` three programs of the test
+library had not ended after 25 minutes, with this backend or the unchanged one. Two causes, both
+quadratic, both there at every level and only too small to notice:
+
+- **`HWCleanup` merges each always block into the next one of the same clock**, and what was
+  merged before moves again every time: `transferNodesFromList` writes to every operation moved.
+  84% of `bits.k`. It does the same with `` `ifdef ``s, initial blocks and neighbouring ifs.
+  `MergeBlocks` (`merge_blocks.cpp`) runs before it and makes the same merges from the back, so
+  that an operation moves once; the operation that stays is the last one, as there, and one with
+  SV attributes is merged with neither neighbour, as there. `HWCleanup` still runs, finds nothing
+  left to merge, and would do it if it did.
+- **The path length report made a `PathLengthTracker` for each pipeline stage**, with an entry for
+  every register of the program, all to be cleared: 59% of `array.k` after the first fix. One
+  tracker serves all stages now, and `Reset()` clears the entries that were set.
+
+Backend alone at `-O0`, seconds, one run each, the machine in use:
+
+| | unchanged | before | after |
+|---|---:|---:|---:|
+| `bits.k` | 23 | 14.1 | 2.6 |
+| `array.k` | 177 | 122 | 7.7 |
+| `toeplitz.k` | over 1,500 | over 1,500 | 10 |
+| `float.k` | over 1,500 | over 1,500 | 38 |
+| `bank/schedule.k` | over 1,500 | over 1,500 | 78 |
+
+What is left of `schedule.k` is spread over the passes, `LowerSeqToSV` first with 15 s.

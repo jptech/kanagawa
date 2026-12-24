@@ -42,6 +42,7 @@
 #include <mlir/Transforms/Passes.h>
 
 #include "export_modules.h"
+#include "merge_blocks.h"
 #include "mlir_thread_pool.h"
 #include "output_timing.h"
 
@@ -3525,7 +3526,9 @@ std::vector<std::string> MlirModule::Generate()
         circt::LowerSeqToSVOptions lowerSeqToSVOptions = {};
         lowerSeqToSVOptions.lowerToAlwaysFF = !GetCodeGenDeviceConfig()._requirePowerOnReset;
         pm.addPass(circt::createLowerSeqToSVPass(lowerSeqToSVOptions));
-        pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createHWCleanup()); // this merges always blocks
+        // These merge always blocks
+        pm.nest<circt::hw::HWModuleOp>().addPass(CreateMergeBlocksPass());
+        pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createHWCleanup());
         pm.addPass(mlir::createCSEPass());
         pm.addPass(circt::createSimpleCanonicalizerPass());
         pm.nest<circt::hw::HWModuleOp>().addPass(circt::createLowerHWToSVPass());

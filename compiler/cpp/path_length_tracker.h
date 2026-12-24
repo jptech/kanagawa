@@ -70,6 +70,20 @@ class PathLengthTracker
         InitializeRegPathLengthMap(_pathLengthMap, program._registerTable.size());
     }
 
+    // Back to the state after construction, at a cost that depends on the operations seen rather than on the number of
+    // registers in the program
+    void Reset()
+    {
+        for (const size_t registerIndex : _registersSet)
+        {
+            _pathLengthMap[registerIndex] = 0;
+        }
+
+        _registersSet.clear();
+        _totalDepth = 0;
+        _stagesDepth = 0;
+    }
+
     size_t GetTotalPathLength() { return _totalDepth + _stagesDepth; }
 
     // Update path length information with 1 operation
@@ -112,6 +126,8 @@ class PathLengthTracker
 
         UpdateRegPathLength(_pathLengthMap, outputSet, opl._inputPlusOperationLength);
 
+        _registersSet.insert(_registersSet.end(), outputSet.begin(), outputSet.end());
+
         _totalDepth = std::max(_totalDepth, opl._inputPlusOperationLength);
 
         return opl._inputPlusOperationLength + _stagesDepth;
@@ -119,6 +135,7 @@ class PathLengthTracker
 
     const Program& _program;
     RegPathLengthMap _pathLengthMap;
+    std::vector<size_t> _registersSet; // those with an entry in _pathLengthMap that may not be 0
     size_t _carryChainWidthPerLogicLevel;
     size_t _totalDepth;
     size_t _stagesDepth; // depth added by stage operations

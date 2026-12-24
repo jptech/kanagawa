@@ -55,6 +55,9 @@ template <typename DestinationT> void BuildPathLengthReport(const DestinationT& 
 
     ReportBuilderT report(destination, columns, pathElementNames, projections);
 
+    // One for all stages: it has an entry for every register of the program, and there can be tens of thousands of both
+    PathLengthTracker pathLengthTracker(program);
+
     for (const Function& function : program._functions)
     {
         ReportBuilderT::Path path = {};
@@ -73,8 +76,8 @@ template <typename DestinationT> void BuildPathLengthReport(const DestinationT& 
 
             for (const PipelineStage& ps : pipelineStages)
             {
-                // Distance from the first use to the end of the basic block
-                PathLengthTracker pathLengthTracker(program);
+                // Path lengths start at 0 in each stage
+                pathLengthTracker.Reset();
 
                 assert(!ps.empty());
 
