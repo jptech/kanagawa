@@ -23,6 +23,7 @@ set(CPP_SOURCES
     kanagawa.cpp
     local_data_propagation.cpp
     lower.cpp
+    mlir_thread_pool.cpp
     object_path.cpp
     optimize.cpp
     optimize_lut.cpp
@@ -96,6 +97,10 @@ target_include_directories(kanagawa_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_precompile_headers(kanagawa_lib PRIVATE [["pch.h"]])
 set_source_files_properties(platform.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(stack_trace.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(mlir_thread_pool.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+if(NOT MSVC)
+    set_source_files_properties(mlir_thread_pool.cpp PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+endif()
 
 # Adds Boost to the include path
 target_link_libraries(kanagawa_lib PRIVATE Boost::headers)

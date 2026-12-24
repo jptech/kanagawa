@@ -15,8 +15,10 @@
 #include <circt/Dialect/ESI/ESITypes.h>
 #include <circt/Dialect/HW/HWDialect.h>
 #include <circt/Dialect/HW/HWOps.h>
+#include <circt/Dialect/HW/HWPasses.h>
 #include <circt/Dialect/HWArith/HWArithDialect.h>
 #include <circt/Dialect/Kanagawa/KanagawaDialect.h>
+#include <circt/Dialect/Kanagawa/KanagawaOps.h>
 #include <circt/Dialect/Kanagawa/KanagawaPassPipelines.h>
 #include <circt/Dialect/Kanagawa/KanagawaPasses.h>
 #include <circt/Dialect/Pipeline/PipelineDialect.h>
@@ -30,12 +32,15 @@
 #include <circt/Dialect/Seq/SeqPasses.h>
 #include <circt/Support/LoweringOptions.h>
 #include <circt/Support/Passes.h>
+#include <mlir/IR/Threading.h>
 #include <mlir/IR/Verifier.h>
 #include <mlir/Parser/Parser.h>
 #include <mlir/Pass/PassManager.h>
 #include <mlir/Support/Timing.h>
+#include <mlir/Transforms/GreedyPatternRewriteDriver.h>
 #include <mlir/Transforms/Passes.h>
 
+#include "mlir_thread_pool.h"
 #include "output_timing.h"
 
 // Redirect assertions to a function that will throw an exception on release builds
@@ -2975,9 +2980,277 @@ void MlirModule::VerifyRoundTrip()
     }
 }
 
+namespace
+{
+// While the passes that lower the design run, gives every hw.module a builtin.module of its own ("shard").
+//
+// Most of those passes are declared on builtin.module, though what they do to one hw.module depends on that hw.module
+// alone: it is isolated from above, and the passes look at no other through its instances. The exceptions are the two
+// that lower ESI ports, which change a module together with its instances (LowerEsiPorts). Run on the shards, the
+// other passes do what they do on the whole design, and the pass manager can run the shards in parallel.
+//
+// All other operations of the design are in a shard too, _rest. A module is stood in for there by an hw.module.extern of
+// its name, which keeps its place and its symbol.
+class ModuleShards
+{
+  public:
+    explicit ModuleShards(mlir::ModuleOp design)
+        : _design(design), _holder(mlir::ModuleOp::create(design.getLoc())), _rest(NewShard())
+    {
+        MoveOperations(_design, _rest);
+
+        Split();
+    }
+
+    // Contains the shards
+    mlir::ModuleOp Holder() { return _holder; }
+
+    // Moves the modules that are in _rest to shards: at first the basic blocks, later what containers were lowered to
+    void Split()
+    {
+        for (circt::hw::HWModuleOp module : llvm::make_early_inc_range(_rest.getOps<circt::hw::HWModuleOp>()))
+        {
+            mlir::OpBuilder builder(module);
+
+            circt::hw::HWModuleExternOp placeholder = circt::hw::HWModuleExternOp::create(
+                builder, module.getLoc(), module.getModuleNameAttr(), llvm::ArrayRef<circt::hw::PortInfo>());
+
+            mlir::ModuleOp shard = NewShard();
+            module->moveBefore(shard.getBody(), shard.getBody()->end());
+
+            _modules.push_back({placeholder, shard});
+        }
+    }
+
+    // What upstream runs createESIBundleLoweringPass and createESIPortLoweringPass on the design for.
+    // Both convert the ports of the modules that have ESI ports, along with the instances of those modules. The first
+    // then applies two patterns to all operations, with the folding, the dead code elimination and the region
+    // simplification that come with every greedy rewrite.
+    mlir::LogicalResult LowerEsiPorts(const std::function<mlir::LogicalResult(mlir::ModuleOp)> &runPasses)
+    {
+        mlir::MLIRContext *const context = _design.getContext();
+
+        llvm::DenseMap<mlir::Type, bool> isEsiType;
+
+        // True for ESI channels and bundles, and for types that contain some
+        const auto hasEsiType = [&](mlir::Type type)
+        {
+            const auto [it, isNew] = isEsiType.try_emplace(type, false);
+
+            if (isNew)
+            {
+                it->second = type.walk(
+                                     [](const mlir::Type t)
+                                     {
+                                         return mlir::isa<circt::esi::ChannelType, circt::esi::ChannelBundleType>(t)
+                                                    ? mlir::WalkResult::interrupt()
+                                                    : mlir::WalkResult::advance();
+                                     })
+                                 .wasInterrupted();
+            }
+
+            return it->second;
+        };
+
+        llvm::DenseSet<mlir::StringAttr> modulesWithEsiPorts;
+
+        const auto findModulesWithEsiPorts = [&](mlir::ModuleOp shard)
+        {
+            for (circt::hw::HWModuleLike module : shard.getOps<circt::hw::HWModuleLike>())
+            {
+                if (llvm::any_of(module.getHWModuleType().getPortTypes(), hasEsiType))
+                {
+                    modulesWithEsiPorts.insert(module.getModuleNameAttr());
+                }
+            }
+        };
+
+        for (mlir::ModuleOp shard : _holder.getOps<mlir::ModuleOp>())
+        {
+            findModulesWithEsiPorts(shard);
+        }
+
+        if (!modulesWithEsiPorts.empty())
+        {
+            const auto hasConvertedInstance = [&](mlir::ModuleOp shard)
+            {
+                const auto findInstance = [&](circt::igraph::InstanceOpInterface instance)
+                {
+                    return llvm::any_of(instance.getReferencedModuleNamesAttr(),
+                                        [&](const mlir::Attribute name)
+                                        { return modulesWithEsiPorts.contains(mlir::cast<mlir::StringAttr>(name)); })
+                               ? mlir::WalkResult::interrupt()
+                               : mlir::WalkResult::advance();
+                };
+
+                return shard.walk(findInstance).wasInterrupted();
+            };
+
+            std::vector<char> converted(_modules.size(), false);
+
+            mlir::parallelFor(context, 0, _modules.size(),
+                              [&](const size_t i) { converted[i] = hasConvertedInstance(_modules[i]._shard); });
+
+            // The passes find the modules to convert, and all instances of them, in _rest
+            std::vector<Module> unconverted;
+
+            for (size_t i = 0; i < _modules.size(); i++)
+            {
+                if (converted[i] || modulesWithEsiPorts.contains(ModuleOf(_modules[i]._shard).getModuleNameAttr()))
+                {
+                    Restore(_modules[i]);
+                }
+                else
+                {
+                    unconverted.push_back(_modules[i]);
+                }
+            }
+
+            _modules = std::move(unconverted);
+
+            if (mlir::failed(runPasses(_rest)))
+            {
+                return mlir::failure();
+            }
+        }
+
+        mlir::RewritePatternSet patterns(context);
+        circt::esi::PackBundleOp::getCanonicalizationPatterns(patterns, context);
+        circt::esi::UnpackBundleOp::getCanonicalizationPatterns(patterns, context);
+        const mlir::FrozenRewritePatternSet frozenPatterns(std::move(patterns));
+
+        const mlir::LogicalResult result = mlir::failableParallelForEach(
+            context, _modules,
+            [&](Module &module)
+            {
+                if (mlir::failed(mlir::applyPatternsGreedily(module._shard.getOperation(), frozenPatterns)))
+                {
+                    return mlir::failure();
+                }
+
+                const auto rejectPack = [](circt::esi::PackBundleOp pack)
+                {
+                    pack.emitError("PackBundleOp should have been canonicalized away by now");
+
+                    return mlir::WalkResult::interrupt();
+                };
+
+                return mlir::failure(module._shard.walk(rejectPack).wasInterrupted());
+            });
+
+        // The modules that the passes converted
+        Split();
+
+        return result;
+    }
+
+    // Puts the design together again
+    void Join()
+    {
+        for (const Module &module : _modules)
+        {
+            Restore(module);
+        }
+
+        MoveOperations(_rest, _design);
+
+        _holder.erase();
+    }
+
+  private:
+    struct Module
+    {
+        circt::hw::HWModuleExternOp _placeholder;
+        mlir::ModuleOp _shard;
+    };
+
+    mlir::ModuleOp NewShard()
+    {
+        // In front of the older ones: the pass manager starts the shards in this order, and the module that has most to
+        // do is often the last one of the design, the core module
+        mlir::OpBuilder builder = mlir::OpBuilder::atBlockBegin(_holder.getBody());
+
+        mlir::ModuleOp shard = mlir::ModuleOp::create(builder, _design.getLoc());
+        // Among them the lowering options, which passes on hw.module read from the enclosing builtin.module
+        shard->setAttrs(_design->getAttrDictionary());
+
+        return shard;
+    }
+
+    // Not remembered from Split, because passes that change the ports of a module can replace the operation
+    static circt::hw::HWModuleOp ModuleOf(mlir::ModuleOp shard)
+    {
+        assert(llvm::hasSingleElement(*shard.getBody()));
+
+        return mlir::cast<circt::hw::HWModuleOp>(shard.getBody()->front());
+    }
+
+    static void Restore(Module module)
+    {
+        ModuleOf(module._shard)->moveBefore(module._placeholder);
+
+        module._placeholder.erase();
+        module._shard.erase();
+    }
+
+    static void MoveOperations(mlir::ModuleOp from, mlir::ModuleOp to)
+    {
+        to.getBody()->getOperations().splice(to.getBody()->end(), from.getBody()->getOperations());
+    }
+
+    mlir::ModuleOp _design;
+    mlir::ModuleOp _holder;
+    mlir::ModuleOp _rest;
+    std::vector<Module> _modules;
+};
+
+// The number of threads to lower the design with, 0 for none but the caller's
+unsigned MlirThreadCount(const size_t operationCount)
+{
+    // For measuring and testing: 0, or a number of threads to use on small designs too
+    if (const char *const value = std::getenv("KG_BACKEND_MLIR_THREADS"))
+    {
+        return static_cast<unsigned>(std::atoi(value));
+    }
+
+    // More threads gain nothing, as one module is often a third of a design, and each costs memory
+    constexpr unsigned maxThreads = 8;
+
+    // Starting threads takes longer than lowering a small design
+    constexpr size_t minOperations = 3000;
+
+    return (operationCount >= minOperations) ? std::min(maxThreads, std::thread::hardware_concurrency()) : 0;
+}
+} // namespace
+
 // Lower IR and export to SystemVerilog in a string
 std::string MlirModule::Generate()
 {
+    mlir::MLIRContext *const context = g_compiler->GetMlirContext();
+
+    size_t operationCount = 0;
+
+    _mlirModule.walk([&](mlir::Operation *) { operationCount++; });
+
+    // The threads run whole modules through the passes and the exporter
+    // (ModuleShards), so that what the passes do does not depend on them.
+    std::unique_ptr<llvm::ThreadPoolInterface> threadPool;
+
+    if (const unsigned threadCount = MlirThreadCount(operationCount))
+    {
+        threadPool = CreateMlirThreadPool(threadCount);
+        context->setThreadPool(*threadPool);
+    }
+
+    ExitScope stopThreads(
+        [&]()
+        {
+            if (threadPool)
+            {
+                context->disableMultithreading();
+            }
+        });
+
     OutputStageTimer verifyTimer("Output: verify (before lowering)");
 
     if (mlir::failed(mlir::verify(_mlirModule, true)))
@@ -2997,17 +3270,15 @@ std::string MlirModule::Generate()
 
     setupTimer.Stop();
 
-    mlir::PassManager pm(g_compiler->GetMlirContext());
-    // pm.enableTiming();
-
-    // The pass manager's verification of every pass's result: upstream's
-    // default, here only with KG_BACKEND_VERIFY. Without it, the module is
+    // Upstream verifies the result of every pass, which is the pass manager's
+    // default; here that is only done with KG_BACKEND_VERIFY, and then all
+    // passes run on the whole design. Without it, the module is
     // verified before ExportVerilog and after it, so that invalid IR from a
     // pass is still rejected with upstream's message, though with the
     // diagnostics of the module at that point rather than those of the first
     // pass that broke it (doc/backend-perf/notes/output-stage.md, "What is not
     // identical").
-    pm.enableVerifier(VerifyAllPasses());
+    const bool useShards = !VerifyAllPasses();
 
     // MLIR's per-pass time report, printed to stdout after the pipeline runs
     // (only with KG_BACKEND_TIMING=1). A pass's time includes the pass
@@ -3025,45 +3296,7 @@ std::string MlirModule::Generate()
         timingManager->setOutput(
             mlir::createOutputStrategy(mlir::DefaultTimingManager::OutputFormat::Text, passTimingReportStream));
         timingScope.emplace(timingManager->getRootScope());
-        pm.enableTiming(*timingScope);
     }
-
-    // Passes needed to lower basic blocks
-    pm.addPass(circt::createSimpleCanonicalizerPass());
-    circt::kanagawa::loadKanagawaLowLevelPassPipeline(pm);
-    pm.addPass(circt::esi::createESIBundleLoweringPass());
-    pm.addPass(circt::esi::createESIPortLoweringPass());
-    pm.addPass(circt::esi::createESItoHWPass());
-    pm.nest<circt::hw::HWModuleOp>().addPass(circt::pipeline::createExplicitRegsPass());
-    // Add power-on values to the pipeline control registers
-    circt::PipelineToHWOptions pipelineToHWOptions = {};
-    pipelineToHWOptions.enablePowerOnValues = GetCodeGenDeviceConfig()._requirePowerOnReset;
-    pm.addPass(circt::createPipelineToHWPass(pipelineToHWOptions));
-    pm.addPass(circt::comb::createLowerComb());
-    // set lowerToAlwaysFF to false to emit "always" for QuestaSim to compile when power-on value is enabled
-    circt::LowerSeqToSVOptions lowerSeqToSVOptions = {};
-    lowerSeqToSVOptions.lowerToAlwaysFF = !GetCodeGenDeviceConfig()._requirePowerOnReset;
-    pm.addPass(circt::createLowerSeqToSVPass(lowerSeqToSVOptions));
-    pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createHWCleanup()); // this merges always blocks
-    pm.addPass(mlir::createCSEPass());
-    pm.addPass(circt::createSimpleCanonicalizerPass());
-    pm.nest<circt::hw::HWModuleOp>().addPass(circt::createLowerHWToSVPass());
-    pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createHWLegalizeModules());
-    pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createPrettifyVerilog());
-
-    // Writes the module out. A pipeline of its own, so that the module can be
-    // verified in between: the exporter assumes a valid one
-    mlir::PassManager exportPm(g_compiler->GetMlirContext());
-    exportPm.enableVerifier(VerifyAllPasses());
-
-    if (timingScope)
-    {
-        exportPm.enableTiming(*timingScope);
-    }
-
-    std::string generatedModule;
-    llvm::raw_string_ostream generatedModuleStr(generatedModule);
-    exportPm.addPass(circt::createExportVerilogPass(generatedModuleStr));
 
     const auto check = [&](const mlir::LogicalResult result)
     {
@@ -3072,6 +3305,69 @@ std::string MlirModule::Generate()
             DumpMlirOperation(_mlirModule);
             throw std::runtime_error("CIRCT pass execution failed");
         }
+    };
+
+    const auto runPasses = [&](const std::function<void(mlir::PassManager &)> &addPasses, mlir::ModuleOp module)
+    {
+        mlir::PassManager pm(context);
+        pm.enableVerifier(VerifyAllPasses());
+
+        if (timingScope)
+        {
+            pm.enableTiming(*timingScope);
+        }
+
+        addPasses(pm);
+
+        return pm.run(module);
+    };
+
+    // circt::kanagawa::loadKanagawaLowLevelPassPipeline, which takes a mlir::PassManager only, after a canonicalizer
+    const auto addContainerPasses = [](mlir::OpPassManager &pm)
+    {
+        using circt::kanagawa::ContainerOp;
+        using circt::kanagawa::DesignOp;
+
+        pm.addPass(circt::createSimpleCanonicalizerPass());
+        pm.addPass(circt::hw::createVerifyInnerRefNamespace());
+        pm.nest<DesignOp>().addPass(circt::kanagawa::createContainerizePass());
+        pm.addPass(circt::hw::createVerifyInnerRefNamespace());
+        pm.nest<DesignOp>().nest<ContainerOp>().addPass(circt::kanagawa::createEliminateRedundantOpsPass());
+        pm.nest<DesignOp>().addPass(circt::kanagawa::createTunnelingPass(circt::kanagawa::KanagawaTunnelingOptions{"", ""}));
+        pm.addPass(circt::hw::createVerifyInnerRefNamespace());
+        pm.addPass(circt::kanagawa::createPortrefLoweringPass());
+        pm.addPass(circt::createSimpleCanonicalizerPass());
+        pm.nest<DesignOp>().nest<ContainerOp>().addPass(circt::kanagawa::createEliminateRedundantOpsPass());
+        pm.nest<DesignOp>().addPass(circt::kanagawa::createCleanSelfdriversPass());
+        pm.addPass(circt::kanagawa::createContainersToHWPass());
+        pm.addPass(circt::hw::createVerifyInnerRefNamespace());
+    };
+
+    const auto addEsiPortPasses = [](mlir::OpPassManager &pm)
+    {
+        pm.addPass(circt::esi::createESIBundleLoweringPass());
+        pm.addPass(circt::esi::createESIPortLoweringPass());
+    };
+
+    const auto addModulePasses = [](mlir::OpPassManager &pm)
+    {
+        pm.addPass(circt::esi::createESItoHWPass());
+        pm.nest<circt::hw::HWModuleOp>().addPass(circt::pipeline::createExplicitRegsPass());
+        // Add power-on values to the pipeline control registers
+        circt::PipelineToHWOptions pipelineToHWOptions = {};
+        pipelineToHWOptions.enablePowerOnValues = GetCodeGenDeviceConfig()._requirePowerOnReset;
+        pm.addPass(circt::createPipelineToHWPass(pipelineToHWOptions));
+        pm.addPass(circt::comb::createLowerComb());
+        // set lowerToAlwaysFF to false to emit "always" for QuestaSim to compile when power-on value is enabled
+        circt::LowerSeqToSVOptions lowerSeqToSVOptions = {};
+        lowerSeqToSVOptions.lowerToAlwaysFF = !GetCodeGenDeviceConfig()._requirePowerOnReset;
+        pm.addPass(circt::createLowerSeqToSVPass(lowerSeqToSVOptions));
+        pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createHWCleanup()); // this merges always blocks
+        pm.addPass(mlir::createCSEPass());
+        pm.addPass(circt::createSimpleCanonicalizerPass());
+        pm.nest<circt::hw::HWModuleOp>().addPass(circt::createLowerHWToSVPass());
+        pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createHWLegalizeModules());
+        pm.nest<circt::hw::HWModuleOp>().addPass(circt::sv::createPrettifyVerilog());
     };
 
     const auto verifyLowered = [&]()
@@ -3086,9 +3382,53 @@ std::string MlirModule::Generate()
 
     OutputStageTimer pipelineTimer("Output: lowering and ExportVerilog (inclusive)");
 
-    check(pm.run(_mlirModule));
+    if (useShards)
+    {
+        ModuleShards shards(_mlirModule);
+
+        mlir::LogicalResult result =
+            runPasses([&](mlir::PassManager &pm) { addContainerPasses(pm.nest<mlir::ModuleOp>()); }, shards.Holder());
+
+        if (mlir::succeeded(result))
+        {
+            shards.Split();
+
+            result = shards.LowerEsiPorts([&](mlir::ModuleOp module) { return runPasses(addEsiPortPasses, module); });
+        }
+
+        if (mlir::succeeded(result))
+        {
+            result = runPasses([&](mlir::PassManager &pm) { addModulePasses(pm.nest<mlir::ModuleOp>()); },
+                               shards.Holder());
+        }
+
+        shards.Join();
+
+        check(result);
+    }
+    else
+    {
+        check(runPasses(
+            [&](mlir::PassManager &pm)
+            {
+                addContainerPasses(pm);
+                addEsiPortPasses(pm);
+                addModulePasses(pm);
+            },
+            _mlirModule));
+    }
+
     verifyLowered();
-    check(exportPm.run(_mlirModule));
+
+    // Writes the module out. A pipeline of its own, so that the module can be
+    // verified in between: the exporter assumes a valid one
+    std::string generatedModule;
+    llvm::raw_string_ostream generatedModuleStr(generatedModule);
+
+    check(runPasses([&](mlir::PassManager &pm)
+                    { pm.addPass(circt::createExportVerilogPass(generatedModuleStr)); },
+                    _mlirModule));
+
     verifyLowered();
 
     pipelineTimer.Stop();
