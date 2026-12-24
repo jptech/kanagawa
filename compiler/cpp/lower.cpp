@@ -8553,6 +8553,16 @@ void OptimizeScheduleAndPipeline(IRContext& context)
         returnSites.insert(contextSaver._afterCall);
     }
 
+    // Start the searches that LocalDataPropagation needs the results of
+    std::unique_ptr<PropagationSearches> propagationSearches;
+
+    if (codeGenConfig._optimize > 1)
+    {
+        CompileTimer ct(*g_compiler, "LocalDataPropagation");
+
+        propagationSearches = std::make_unique<PropagationSearches>(program, returnSites);
+    }
+
     // Add pipeline registers
     for (Function& function : program._functions)
     {
@@ -8592,7 +8602,7 @@ void OptimizeScheduleAndPipeline(IRContext& context)
                 CompileTimer ct(*g_compiler, "LocalDataPropagation");
 
                 // Place long data dependencies in FIFOs
-                LocalDataPropagation(*context._program, basicBlock, liveInMap, returnSites);
+                LocalDataPropagation(*context._program, basicBlock, liveInMap, returnSites, *propagationSearches);
             }
 
             // Remap register accesses to pipeline registers
@@ -8605,6 +8615,8 @@ void OptimizeScheduleAndPipeline(IRContext& context)
 
         RemoveConditionalIgnore(function);
     }
+
+    propagationSearches.reset();
 
     // Record that control flow graphs in pre-pipeline mode can no longer be constructed
     // because pipeline registers are about to be added

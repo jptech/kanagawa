@@ -1782,9 +1782,18 @@ bool GroupedSearch(const GroupedObjective& objective, const std::vector<SearchPo
 }
 } // namespace
 
+struct GroupedSearchMemory
+{
+    GroupedSearchStorage<uint8_t> _storage8;
+    GroupedSearchStorage<uint16_t> _storage16;
+    GroupedSearchStorage<uint32_t> _storage32;
+};
+
+std::shared_ptr<GroupedSearchMemory> CreateGroupedSearchMemory() { return std::make_shared<GroupedSearchMemory>(); }
+
 bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
                                         const ParameterInteractionGraph& interactions, const size_t maxWorkListSize,
-                                        std::vector<size_t>& optimalValues,
+                                        std::vector<size_t>& optimalValues, GroupedSearchMemory& memory,
                                         const BoundObjectiveFunction* const verifyCallback,
                                         const SearchObserver* const observer)
 {
@@ -1827,10 +1836,6 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
 
     // True for the parameters that have an optimal value
     std::vector<bool> solved(parameterCount, false);
-
-    GroupedSearchStorage<uint8_t> storage8;
-    GroupedSearchStorage<uint16_t> storage16;
-    GroupedSearchStorage<uint32_t> storage32;
 
     // Parameters to optimize, in the order in which the search defines them
     std::vector<size_t> order;
@@ -1950,17 +1955,17 @@ bool IntegerBranchAndBoundSparseGrouped(const GroupedObjective& objective,
         if (maxRange <= 0x100)
         {
             optimizeResult = GroupedSearch<uint8_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                    maxWorkListSize, storage8, bestValues, verifyPtr, observer);
+                                                    maxWorkListSize, memory._storage8, bestValues, verifyPtr, observer);
         }
         else if (maxRange <= 0x10000)
         {
             optimizeResult = GroupedSearch<uint16_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                     maxWorkListSize, storage16, bestValues, verifyPtr, observer);
+                                                     maxWorkListSize, memory._storage16, bestValues, verifyPtr, observer);
         }
         else
         {
             optimizeResult = GroupedSearch<uint32_t>(objective, positions, fixedGroups, vectorGroups, rootBounds,
-                                                     maxWorkListSize, storage32, bestValues, verifyPtr, observer);
+                                                     maxWorkListSize, memory._storage32, bestValues, verifyPtr, observer);
         }
 
         if (optimizeResult)
