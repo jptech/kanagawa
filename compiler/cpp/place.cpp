@@ -99,7 +99,7 @@ int32_t FloatToIntClamped(const float x, const float bound)
 }
 
 // The x64 build does not rely on the compiler to vectorize the pairwise loop: MSVC does not, and a compiler that is
-// allowed to use FMA instructions would change the results.
+// allowed to use FMA instructions would change the results. (GCC can fuse intrinsics too: CMakeLists.txt forbids it.)
 #if defined(_M_X64) || defined(__x86_64__)
 #define KG_PLACEMENT_SSE2 1
 #include <emmintrin.h>
