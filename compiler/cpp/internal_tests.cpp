@@ -1887,6 +1887,30 @@ void ThreadPoolAsyncTest()
     }
 }
 
+void ThreadAllowanceTest()
+{
+    using kg::ThreadAllowance;
+
+    const size_t limit = kg::MaxThreads();
+
+    {
+        // The caller is one of the threads that work
+        const ThreadAllowance all(limit + 10, ThreadAllowance::Caller::Works);
+        TestAssert(all.Count() == limit - 1);
+
+        const ThreadAllowance none(1, ThreadAllowance::Caller::Works);
+        TestAssert(none.Count() == 0);
+
+        // The place of the caller alone is not worth a thread
+        const ThreadAllowance waiting(2, ThreadAllowance::Caller::Waits);
+        TestAssert(waiting.Count() == 0);
+    }
+
+    // All are back, and a caller that waits gives its place
+    const ThreadAllowance waiting(limit + 10, ThreadAllowance::Caller::Waits);
+    TestAssert(waiting.Count() == ((limit == 1) ? 0 : limit));
+}
+
 void ThreadPoolMapToListTest()
 {
     ThreadPool tp;
@@ -2551,6 +2575,8 @@ int InternalTests()
         BinaryBranchAndBoundTest();
 
         SparseBinaryBranchAndBoundTest();
+
+        ThreadAllowanceTest();
 
         ThreadPoolAsyncTest();
 

@@ -86,6 +86,7 @@ class PropagationSearches
     std::condition_variable _searchCompleted;
     bool _stop = false;
 
+    std::optional<kg::ThreadAllowance> _allowance;
     std::vector<std::thread> _threads;
 };
 

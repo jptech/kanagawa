@@ -1230,6 +1230,12 @@ PropagationSearches::PropagationSearches(Program& program, const std::unordered_
     return;
 #endif
 
+    // Without other threads, each search is left to the caller that asks for its result
+    if (kg::MaxThreads() == 1)
+    {
+        return;
+    }
+
     // A search takes less time than starting a thread if fewer propagations than this could use a FIFO
     const size_t minPropagations = 8;
 
@@ -1313,10 +1319,9 @@ PropagationSearches::PropagationSearches(Program& program, const std::unordered_
     _searches.sort([](const Search& lhs, const Search& rhs)
                    { return lhs._longPropagationCount > rhs._longPropagationCount; });
 
-    const size_t threadCount =
-        std::min({_searches.size(), maxThreads, static_cast<size_t>(std::thread::hardware_concurrency())});
+    _allowance.emplace(std::min(_searches.size(), maxThreads), kg::ThreadAllowance::Caller::Works);
 
-    for (size_t i = 0; i < threadCount; i++)
+    for (size_t i = 0; i < _allowance->Count(); i++)
     {
         _threads.emplace_back([this]() { ThreadFunction(); });
     }

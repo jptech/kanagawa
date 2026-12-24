@@ -96,6 +96,7 @@ template <class CharT> class SaveIosFmt
 #include "ship_assert.h"
 
 #include "kg_switches.h"
+#include "thread_allowance.h"
 
 typedef boost::multiprecision::cpp_int mp_int;
 

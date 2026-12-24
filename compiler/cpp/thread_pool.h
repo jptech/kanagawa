@@ -28,6 +28,11 @@ class ThreadPool
   private:
     void ThreadFunction();
 
+    void RunTask(const TaskCallback& task);
+
+    const kg::ThreadAllowance _allowance;
+
+    // None if the thread that calls Async() is to run the tasks
     std::list<std::thread> _threads;
 
     std::mutex _lock;
@@ -51,7 +56,7 @@ template <typename T>
 void ThreadPool::MapToList(std::list<T>& resultList, const size_t count,
                            const std::function<void(std::list<T>&, const size_t)>& callback)
 {
-    const size_t threadCount = _threads.size();
+    const size_t threadCount = std::max<size_t>(1, _threads.size());
 
     const size_t elementsPerThread = (count + threadCount - 1) / threadCount;
 

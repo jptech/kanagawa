@@ -3,12 +3,12 @@
 
 #include "pch.h"
 
-ThreadPool::ThreadPool() : _shouldExit(false), _tasksEnqueued(0), _tasksCompleted(0)
+ThreadPool::ThreadPool()
+    : _allowance(kg::MaxThreads(), kg::ThreadAllowance::Caller::Waits), _shouldExit(false), _tasksEnqueued(0),
+      _tasksCompleted(0)
 {
-    const size_t threadCount = std::thread::hardware_concurrency();
-    assert(threadCount > 0);
-
-    for (size_t i = 0; i < threadCount; i++)
+    // Async() runs the tasks if this starts no thread
+    for (size_t i = 0; i < _allowance.Count(); i++)
     {
         _threads.push_back(std::thread([this]() { ThreadFunction(); }));
     }
@@ -88,36 +88,51 @@ void ThreadPool::ThreadFunction()
 
         if (task)
         {
-            boost::optional<std::string> errorString;
-
-            try
-            {
-                (*task)();
-            }
-            catch (std::exception& e)
-            {
-                // Record error string so that exception can be propagated back
-                errorString = e.what();
-            }
-
-            {
-                std::unique_lock<std::mutex> lock(_lock);
-
-                if (errorString && !_errorString)
-                {
-                    _errorString = errorString;
-                }
-
-                _tasksCompleted++;
-            }
-
-            _cvFromThreads.notify_one();
+            RunTask(*task);
         }
     }
 }
 
+void ThreadPool::RunTask(const TaskCallback& task)
+{
+    boost::optional<std::string> errorString;
+
+    try
+    {
+        task();
+    }
+    catch (std::exception& e)
+    {
+        // Record error string so that exception can be propagated back
+        errorString = e.what();
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(_lock);
+
+        if (errorString && !_errorString)
+        {
+            _errorString = errorString;
+        }
+
+        _tasksCompleted++;
+    }
+
+    _cvFromThreads.notify_one();
+}
+
 void ThreadPool::Async(const TaskCallback& callback)
 {
+    if (_threads.empty())
+    {
+        // An error waits for WaitForIdle() here too, and the other tasks still run
+        _tasksEnqueued++;
+
+        RunTask(callback);
+
+        return;
+    }
+
     {
         std::unique_lock<std::mutex> lock(_lock);
 

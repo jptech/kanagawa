@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
+#include <thread>
 
 namespace kg
 {
@@ -36,6 +38,23 @@ inline bool EnvSwitchDefaultOn(const char* const name)
 inline bool StableOrder()
 {
     static const bool value = EnvSwitchDefaultOn("KG_BACKEND_STABLE_ORDER");
+
+    return value;
+}
+
+// KG_BACKEND_THREADS (every core): the most threads that work at the same time.
+// With 1 the backend starts no thread at all. The output does not depend on it.
+// Whatever starts a thread takes it from a ThreadAllowance (thread_allowance.h).
+inline size_t MaxThreads()
+{
+    static const size_t value = []
+    {
+        const char* const text = std::getenv("KG_BACKEND_THREADS");
+        const long wanted = text ? std::strtol(text, nullptr, 10) : 0;
+
+        // 0 also where the text is not a number, or the number of cores is not known
+        return std::max<size_t>(1, (wanted > 0) ? static_cast<size_t>(wanted) : std::thread::hardware_concurrency());
+    }();
 
     return value;
 }
