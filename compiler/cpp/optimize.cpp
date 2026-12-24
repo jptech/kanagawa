@@ -3,6 +3,10 @@
 
 #include "pch.h"
 
+#include <llvm/ADT/bit.h>
+
+#include <deque>
+
 // IR optimization and related functions
 
 // Returns true if optimizations are allowed to replace a source operand
@@ -82,94 +86,18 @@ bool IsGlobalReg(const Program& program, const AccessedRegister& reg)
     return regDesc._type == RegisterType::Global;
 }
 
-// Maps register index to known value
-typedef std::map<size_t, Literal> RegisterValueMap;
-
-bool Equal(const RegisterValueMap& src1, const RegisterValueMap& src2)
+// Returns true if the register is a global with a constant known value
+bool IsConstantGlobal(const RegisterDescription& regDesc)
 {
-    if (src1.size() != src2.size())
-    {
-        return false;
-    }
-
-    for (const auto& p : src1)
-    {
-        const size_t regIndex = p.first;
-        const Literal& val = p.second;
-
-        const auto it = src2.find(regIndex);
-
-        if (it == src2.end())
-        {
-            return false;
-        }
-        else
-        {
-            const Literal& otherVal = it->second;
-
-            if (val != otherVal)
-            {
-                return false;
-            }
-        }
-    }
-
-    return true;
-}
-
-// Returns true if "larger" is a superset of "smaller"
-bool IsSuperSet(const RegisterValueMap& larger, const RegisterValueMap& smaller)
-{
-    for (const auto& p : smaller)
-    {
-        const size_t regIndex = p.first;
-        const Literal& val = p.second;
-
-        const auto it = larger.find(regIndex);
-        if (it == larger.end())
-        {
-            return false;
-        }
-
-        if (it->second != val)
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-// As a part of constant propagation & literal substition
-// Finds all globals with constant known values
-RegisterValueMap ComputeConstantGlobals(Program& program)
-{
-    RegisterValueMap result = {};
-
-    for (size_t registerIndex = 0; registerIndex < program._registerTable.size(); ++registerIndex)
-    {
-        const RegisterDescription& regDesc = program._registerTable[registerIndex];
-
-        if (RegisterType::Global == regDesc._type)
-        {
-            // The register must be constant
-            // and have a known value that fits into a literal struct
-            if (regDesc.Global()._isConstant && regDesc.Global()._hasInitialValue)
-            {
-                result[registerIndex] = regDesc.GetInitialValueLiteral();
-            }
-        }
-    }
-
-    return result;
+    // The register must be constant
+    // and have a known value that fits into a literal struct
+    return (RegisterType::Global == regDesc._type) && regDesc.Global()._isConstant && regDesc.Global()._hasInitialValue;
 }
 
 // Replaces references to constant globals with literals
 // called before scheduling
 bool SubstituteLiterals(Program& program, ChangedBlocks& changedBlocks)
 {
-    const RegisterValueMap globalConstants = ComputeConstantGlobals(program);
-
     bool madeSubstitution = false;
 
     for (Function& function : program._functions)
@@ -184,12 +112,12 @@ bool SubstituteLiterals(Program& program, ChangedBlocks& changedBlocks)
                     {
                         const size_t index = srcOp.GetAccessedRegister()._registerIndex;
 
-                        const auto it = globalConstants.find(index);
+                        const RegisterDescription& regDesc = program._registerTable[index];
 
-                        if (it != globalConstants.end())
+                        if (IsConstantGlobal(regDesc))
                         {
                             // Turn the source operand into a literal
-                            srcOp = SourceOperand(it->second);
+                            srcOp = SourceOperand(regDesc.GetInitialValueLiteral());
                             madeSubstitution = true;
                             changedBlocks.Add(basicBlock);
                         }
@@ -204,6 +132,107 @@ bool SubstituteLiterals(Program& program, ChangedBlocks& changedBlocks)
     return madeSubstitution;
 }
 
+namespace
+{
+// What a register is equal to: a literal, or another register
+struct EqualValue
+{
+    // Null for a register
+    const Literal* _literal;
+
+    size_t _registerIndex;
+
+    bool operator==(const EqualValue& rhs) const
+    {
+        if (_literal && rhs._literal)
+        {
+            return (_literal == rhs._literal) || !(*_literal != *rhs._literal);
+        }
+
+        return !_literal && !rhs._literal && (_registerIndex == rhs._registerIndex);
+    }
+};
+
+// Mapping from register index to the value that is equivalent. Ascending, for the functions below
+typedef std::vector<std::pair<size_t, EqualValue>> EqualValues;
+
+bool IsRegisterLess(const std::pair<size_t, EqualValue>& lhs, const std::pair<size_t, EqualValue>& rhs)
+{
+    return lhs.first < rhs.first;
+}
+
+// Returns null if there is no equal value
+const EqualValue* FindEqualValue(const EqualValues& equalValues, const size_t registerIndex)
+{
+    const auto it = std::lower_bound(equalValues.begin(), equalValues.end(),
+                                     std::pair<size_t, EqualValue>(registerIndex, EqualValue{}), IsRegisterLess);
+
+    return ((it != equalValues.end()) && (it->first == registerIndex)) ? &(it->second) : nullptr;
+}
+
+// Adds values for registers which have none
+void MergeEqualValues(EqualValues& equalValues, const EqualValues& newEqualValues)
+{
+    const size_t oldSize = equalValues.size();
+
+    equalValues.insert(equalValues.end(), newEqualValues.begin(), newEqualValues.end());
+
+    std::inplace_merge(equalValues.begin(), equalValues.begin() + oldSize, equalValues.end(), IsRegisterLess);
+}
+
+// The values at an enqueue operation, in terms of the registers of the successor
+struct PredecessorValues
+{
+    const Operation* _operation;
+
+    EqualValues _equalValues;
+};
+
+// For each basic block of a function, one PredecessorValues for each enqueue operation that targets it
+typedef std::unordered_map<const BasicBlock*, std::vector<PredecessorValues>> PredecessorValuesMap;
+
+EqualValues& FindPredecessorValues(PredecessorValuesMap& map, const BasicBlock* const successor, const Operation& op)
+{
+    const auto it = map.find(successor);
+    assert(it != map.end());
+
+    const auto predecessorIt =
+        std::find_if(it->second.begin(), it->second.end(),
+                     [&](const PredecessorValues& predecessor) { return predecessor._operation == &op; });
+    assert(predecessorIt != it->second.end());
+
+    return predecessorIt->_equalValues;
+}
+
+// Returns the values which all predecessors of a basic block agree on
+EqualValues IntersectPredecessors(const std::vector<PredecessorValues>& predecessors)
+{
+    EqualValues result;
+
+    if (!predecessors.empty())
+    {
+        for (const auto& p : predecessors.front()._equalValues)
+        {
+            const bool isCommon = std::all_of(predecessors.begin() + 1, predecessors.end(),
+                                              [&](const PredecessorValues& predecessor)
+                                              {
+                                                  const EqualValue* const other =
+                                                      FindEqualValue(predecessor._equalValues, p.first);
+
+                                                  return other && (p.second == *other);
+                                              });
+
+            if (isCommon)
+            {
+                result.push_back(p);
+            }
+        }
+    }
+
+    return result;
+}
+} // namespace
+
 // Called before scheduling
 bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
                          const OperationEnumerationMode mode, ChangedBlocks* const changedBlocks)
@@ -213,13 +242,20 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
     // This is set of basic blocks that need to be processed
     DataFlowWorkList workList(controlFlowGraph, function);
 
-    // Mapping from preceeding enqueue operation, to the set of values which are constant at that predecessor
-    typedef std::map<const Operation*, RegisterValueMap> PredecessorMap;
+    // For each basic block, the set of values which are constant at each preceeding enqueue operation
+    PredecessorValuesMap inputValueMap;
 
-    // Tracks values at the start of each basic block
-    std::unordered_map<BasicBlock*, PredecessorMap> inputValueMap;
+    // The literals that EqualValue refers to
+    std::deque<Literal> literals;
 
-    // Initialize PredecessorMap so that the first pass through the convergent algorithm
+    // The known values in the basic block that is being processed. Those at its start come first
+    EqualValues registerValues;
+
+    // Maps register index to the position in registerValues, + 1. 0 if the value is not known
+    // Kept between calls, because it has the size of the register table
+    static thread_local RegisterMap<uint32_t> valueIndices;
+
+    // Initialize inputValueMap so that the first pass through the convergent algorithm
     // will see unknown values where it should
     for (BasicBlock& basicBlock : function._basicBlocks)
     {
@@ -233,9 +269,7 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
 
                 if (successor->_function == &function)
                 {
-                    PredecessorMap& predecessorMap = inputValueMap[successor];
-
-                    predecessorMap[&op] = RegisterValueMap();
+                    inputValueMap[successor].push_back(PredecessorValues{&op, {}});
                 }
             }
         };
@@ -250,63 +284,25 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
         BasicBlock* const basicBlock = workList.Pop();
 
         // Compute the set of known values at the beginning of this basic block
-        RegisterValueMap registerValues;
+        registerValues.clear();
 
         // If this basic block is the start of a function
         // Assume all parameters are unknown
         // This is important for pipelined calls, where the iteration count is transformed into an iteration index
         const bool isFunctionStart = basicBlock->IsFirstInFunction();
 
-        const PredecessorMap& predecessorMap = inputValueMap[basicBlock];
-
-        if (!predecessorMap.empty() && !isFunctionStart)
+        if (!isFunctionStart)
         {
-            // Compute the intersection of all predecessors
+            // Where all predecessors agree, the basic block under consideration can treat the value as known
+            // at the start of the basic block
+            registerValues = IntersectPredecessors(inputValueMap[basicBlock]);
+        }
 
-            // Get the values at the enqueue operation in one of the predecessors
-            const RegisterValueMap& valuesAtPredeccessor0 = (predecessorMap.begin())->second;
+        valueIndices.Begin(program._registerTable.size());
 
-            // For each known value from predecessor 0
-            for (const auto& p : valuesAtPredeccessor0)
-            {
-                const size_t regIndex = p.first;
-                const Literal value = p.second;
-
-                // Check to see if all predecessors agree
-                bool shouldInsert = true;
-
-                for (const auto& p : predecessorMap)
-                {
-                    const RegisterValueMap& valuesAtPredeccessor = p.second;
-
-                    const auto it = valuesAtPredeccessor.find(regIndex);
-
-                    if (it == valuesAtPredeccessor.end())
-                    {
-                        // This predecessor does not have a known value for this register
-                        shouldInsert = false;
-                    }
-                    else
-                    {
-                        // This predecessor does have a known value for this register
-                        // Compare it to predecessor 0
-                        const Literal otherValue = it->second;
-
-                        if (value != otherValue)
-                        {
-                            // The predecessors disagree on the possible value
-                            shouldInsert = false;
-                        }
-                    }
-                }
-
-                if (shouldInsert)
-                {
-                    // All predecessors agree - so the basic block under consideration can treat the value as known
-                    // at the start of the basic block
-                    registerValues[regIndex] = value;
-                }
-            }
+        for (size_t i = 0; i < registerValues.size(); i++)
+        {
+            valueIndices.Get(registerValues[i].first) = static_cast<uint32_t>(i + 1);
         }
 
         bool didChangeBlock = false;
@@ -325,7 +321,7 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
 
                 if (successor->_function == &function)
                 {
-                    RegisterValueMap valuesForSuccessor;
+                    EqualValues valuesForSuccessor;
 
                     // For each value that is known constant in the predecessor block
                     for (const auto& p : registerValues)
@@ -343,27 +339,32 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
                             // renamed)
                             const size_t registerIndex = MapRenamedToOriginalRegisterIndex(op, p.first);
 
-                            valuesForSuccessor[registerIndex] = p.second;
+                            // Two registers do not become the same one: _reverseRenamingTable is the inverse of
+                            // _renamingTable, whose keys were dropped above
+                            valuesForSuccessor.emplace_back(registerIndex, p.second);
                         }
                     }
 
+                    std::sort(valuesForSuccessor.begin(), valuesForSuccessor.end(), IsRegisterLess);
+
                     // inputValueMap should have already been pre-initialized
-                    const auto inputValueMapIt = inputValueMap.find(successor);
-                    assert(inputValueMapIt != inputValueMap.end());
-                    PredecessorMap& predecessorMap = inputValueMapIt->second;
+                    EqualValues& previousValues = FindPredecessorValues(inputValueMap, successor, op);
 
-                    const auto predecessorMapIt = predecessorMap.find(&op);
-                    assert(predecessorMapIt != predecessorMap.end());
-                    RegisterValueMap& previousValues = predecessorMapIt->second;
-
-                    if (!Equal(valuesForSuccessor, previousValues))
+                    if (valuesForSuccessor != previousValues)
                     {
                         // This algorithm must always add new constants, never remove them
-                        assert(IsSuperSet(valuesForSuccessor, previousValues));
+                        assert(std::all_of(previousValues.begin(), previousValues.end(),
+                                           [&](const std::pair<size_t, EqualValue>& p)
+                                           {
+                                               const EqualValue* const value =
+                                                   FindEqualValue(valuesForSuccessor, p.first);
+
+                                               return value && (*value == p.second);
+                                           }));
 
                         // The set of known values from this basic block to the successor has changed
                         // Ensure the successor is processed again
-                        previousValues = valuesForSuccessor;
+                        previousValues = std::move(valuesForSuccessor);
 
                         workList.AddBasicBlock(successor);
                     }
@@ -375,7 +376,7 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
             {
                 if (DestinationOperandType::Register == destOp.Type())
                 {
-                    assert(registerValues.end() == registerValues.find(destOp.GetAccessedRegister()._registerIndex));
+                    assert(0 == valueIndices.Get(destOp.GetAccessedRegister()._registerIndex));
                 }
             }
 
@@ -397,22 +398,21 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
 
                     std::optional<Literal> srcValue;
 
-                    auto registerValuesIt = registerValues.find(srcReg._registerIndex);
+                    const uint32_t valueIndex = valueIndices.Get(srcReg._registerIndex);
 
-                    if (registerValues.end() == registerValuesIt)
+                    if (0 == valueIndex)
                     {
                         // Check to see if the source register is a constant global
                         const RegisterDescription& regDesc = program._registerTable[srcReg._registerIndex];
 
-                        if ((RegisterType::Global == regDesc._type) && regDesc.Global()._isConstant &&
-                            regDesc.Global()._hasInitialValue)
+                        if (IsConstantGlobal(regDesc))
                         {
                             srcValue = regDesc.GetInitialValueLiteral();
                         }
                     }
                     else
                     {
-                        srcValue = registerValuesIt->second;
+                        srcValue = *registerValues[valueIndex - 1].second._literal;
                     }
 
                     if (srcValue)
@@ -568,7 +568,9 @@ bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, F
                     }
 
                     // Update the register value map
-                    registerValues[dstReg._registerIndex] = newValue;
+                    literals.push_back(newValue);
+                    registerValues.emplace_back(dstReg._registerIndex, EqualValue{&literals.back(), 0});
+                    valueIndices.Get(dstReg._registerIndex) = static_cast<uint32_t>(registerValues.size());
                 }
             }
         };
@@ -1284,10 +1286,7 @@ bool RemoveUnusedGlobals(Program& program, ChangedBlocks& changedBlocks)
     return didChangeIR;
 }
 
-// Mapping from register index to the SourceOperand that is equivalent
-typedef std::map<size_t, SourceOperand> EqualValueMap;
-
-void RenameEqualValues(const EqualValueMap& equalValues, EqualValueMap& valuesForSuccessor, const Operation& op)
+void RenameEqualValues(const EqualValues& equalValues, EqualValues& valuesForSuccessor, const Operation& op)
 {
     // For each entry in the predecessor block
     for (const auto& p : equalValues)
@@ -1296,9 +1295,9 @@ void RenameEqualValues(const EqualValueMap& equalValues, EqualValueMap& valuesFo
         // in _renamingTable), then do not pass this equal value relation on to
         // the successor (source of move is no longer valid because it has been
         // overwritten).
-        if (p.second.Type() == SourceOperandType::Register)
+        if (!p.second._literal)
         {
-            if (op._renamingTable.find(p.second.GetAccessedRegister()._registerIndex) != op._renamingTable.end())
+            if (op._renamingTable.find(p.second._registerIndex) != op._renamingTable.end())
             {
                 continue;
             }
@@ -1324,17 +1323,19 @@ void RenameEqualValues(const EqualValueMap& equalValues, EqualValueMap& valuesFo
             const size_t registerIndex = MapRenamedToOriginalRegisterIndex(op, p.first);
 
             // Rename source operand register
-            SourceOperand second = p.second;
-            if (p.second.Type() == SourceOperandType::Register)
+            EqualValue second = p.second;
+            if (!p.second._literal)
             {
-                size_t secondRegisterIndex =
-                    MapRenamedToOriginalRegisterIndex(op, p.second.GetAccessedRegister()._registerIndex);
-                second = SourceOperand(AccessedRegister({secondRegisterIndex}));
+                second._registerIndex = MapRenamedToOriginalRegisterIndex(op, p.second._registerIndex);
             }
 
-            valuesForSuccessor[registerIndex] = second;
+            // Two registers do not become the same one: _reverseRenamingTable is the inverse of _renamingTable, whose
+            // keys were dropped above
+            valuesForSuccessor.emplace_back(registerIndex, second);
         }
     }
+
+    std::sort(valuesForSuccessor.begin(), valuesForSuccessor.end(), IsRegisterLess);
 }
 
 // Makes MOV operations dead
@@ -1354,20 +1355,31 @@ bool KillMoves(Program& program, ControlFlowGraph& controlFlowGraph, Function& f
     // Set of basic blocks that need to be processed
     DataFlowWorkList workList(controlFlowGraph, function);
 
-    // Mapping from preceeding enqueue operation to the EqualValueMap output by that predecessor
-    typedef std::map<const Operation*, EqualValueMap> PredecessorMap;
+    struct BlockState
+    {
+        // Track equal values for each basic block
+        EqualValues _equalValues;
 
-    // Track equal values for each basic block
-    std::unordered_map<BasicBlock*, EqualValueMap> equalValueMaps;
-    // Track new equal values at the start of each basic block
-    std::map<BasicBlock*, PredecessorMap> inputValueMap;
+        // Enqueue operations that target a block of this function
+        std::vector<const Operation*> _jumps;
+    };
+
+    std::unordered_map<const BasicBlock*, BlockState> blockStates;
+
+    // Track equal values at the start of each basic block: those output by each preceeding enqueue operation
+    PredecessorValuesMap inputValueMap;
+
+    // The literals that EqualValue refers to
+    std::deque<Literal> literals;
 
     const bool optimizing = GetCodeGenConfig()._optimize > 0;
 
-    // Initialize equalValueMaps and inputValueMap
+    // Initialize blockStates and inputValueMap
     for (BasicBlock& basicBlock : function._basicBlocks)
     {
-        EqualValueMap& equalValues = equalValueMaps[&basicBlock];
+        BlockState& blockState = blockStates[&basicBlock];
+
+        EqualValues& equalValues = blockState._equalValues;
 
         // Find equal values in this basic block
         for (Operation& op : basicBlock._operations)
@@ -1405,19 +1417,32 @@ bool KillMoves(Program& program, ControlFlowGraph& controlFlowGraph, Function& f
                             newLiteral._value = Truncate(op._src[0].GetLiteral()._value, destWidth);
                             newLiteral._width = destWidth;
 
+                            literals.push_back(newLiteral);
+
                             // Insert a new record into equalValues
-                            equalValues[dstReg._registerIndex] = SourceOperand(newLiteral);
+                            equalValues.emplace_back(dstReg._registerIndex, EqualValue{&literals.back(), 0});
                         }
                     }
                     else if (destWidth ==
                              op._src[0].Width(program)) // Size-changing moves do useful work, do not optimize them away
                     {
                         // Insert a new record into equalValues
-                        equalValues[dstReg._registerIndex] = op._src[0];
+                        equalValues.emplace_back(dstReg._registerIndex,
+                                                 EqualValue{nullptr, srcReg.GetAccessedRegister()._registerIndex});
                     }
                 }
             }
         }
+
+        std::stable_sort(equalValues.begin(), equalValues.end(), IsRegisterLess);
+
+        // The last record counts, should a register be written twice
+        const auto firstToKeep = std::unique(equalValues.rbegin(), equalValues.rend(),
+                                             [](const std::pair<size_t, EqualValue>& lhs,
+                                                const std::pair<size_t, EqualValue>& rhs)
+                                             { return lhs.first == rhs.first; })
+                                     .base();
+        equalValues.erase(equalValues.begin(), firstToKeep);
 
         const auto callback = [&](Operation& op)
         {
@@ -1429,13 +1454,14 @@ bool KillMoves(Program& program, ControlFlowGraph& controlFlowGraph, Function& f
 
                 if (successor->_function == &function)
                 {
-                    // Rename to register indices for successor
-                    EqualValueMap valuesForSuccessor;
-                    RenameEqualValues(equalValues, valuesForSuccessor, op);
+                    blockState._jumps.push_back(&op);
 
                     // Update successor
-                    PredecessorMap& predecessorMap = inputValueMap[successor];
-                    predecessorMap[&op] = valuesForSuccessor;
+                    std::vector<PredecessorValues>& predecessors = inputValueMap[successor];
+                    predecessors.push_back(PredecessorValues{&op, {}});
+
+                    // Rename to register indices for successor
+                    RenameEqualValues(equalValues, predecessors.back()._equalValues, op);
                 }
             }
         };
@@ -1449,125 +1475,81 @@ bool KillMoves(Program& program, ControlFlowGraph& controlFlowGraph, Function& f
         BasicBlock* const basicBlock = workList.Pop();
 
         // New equal values found for this basic block
-        EqualValueMap newEqualValues;
+        EqualValues newEqualValues;
         // Existing equal values for this basic block
-        EqualValueMap& equalValues = equalValueMaps[basicBlock];
-        const PredecessorMap& predecessorMap = inputValueMap[basicBlock];
+        BlockState& blockState = blockStates[basicBlock];
 
-        if (!predecessorMap.empty())
+        // Compute the intersection of all predecessors
+        for (const auto& p : IntersectPredecessors(inputValueMap[basicBlock]))
         {
-            // Compute the intersection of all predecessors
+            const EqualValue* const existingValue = FindEqualValue(blockState._equalValues, p.first);
 
-            // Get the entries at the enqueue operation in one of the predecessors
-            const EqualValueMap& valuesAtPredecessor0 = (predecessorMap.begin())->second;
-
-            // For each entry from predecessor 0
-            for (const auto& p : valuesAtPredecessor0)
+            if (!existingValue)
             {
-                const size_t regIndex = p.first;
-                const SourceOperand srcOp = p.second;
-
-                // Check to see if all predecessors agree
-                bool shouldInsert = true;
-
-                for (const auto& q : predecessorMap)
-                {
-                    const EqualValueMap& valuesAtPredecessor = q.second;
-
-                    const auto it = valuesAtPredecessor.find(regIndex);
-
-                    // Not found in this predecessor
-                    if (it == valuesAtPredecessor.end())
-                    {
-                        shouldInsert = false;
-                    }
-                    else
-                    {
-                        // Compare operands
-                        const SourceOperand& otherSrcOp = it->second;
-                        if (srcOp != otherSrcOp)
-                        {
-                            shouldInsert = false;
-                        }
-                    }
-                }
-
-                if (shouldInsert)
-                {
-                    const auto it = equalValues.find(regIndex);
-                    if (it == equalValues.end())
-                    {
-                        // All predecessors agree and new to equalValues - add to maps
-                        equalValues[regIndex] = srcOp;
-                        newEqualValues[regIndex] = srcOp;
-                    }
-                    else
-                    {
-                        assert(it->second == srcOp);
-                    }
-                }
+                // All predecessors agree and new to this basic block
+                newEqualValues.push_back(p);
             }
-
-            // Clear predecessor maps
-            for (auto& p : predecessorMap)
+            else
             {
-                EqualValueMap q = p.second;
-                q.clear();
+                assert(*existingValue == p.second);
             }
         }
 
         if (!newEqualValues.empty())
         {
-            // Add to new equal values for successors
-            const auto callback = [&](Operation& op)
+            MergeEqualValues(blockState._equalValues, newEqualValues);
+
+            // Add to new equal values for successors, which already have the others
+            for (const Operation* const op : blockState._jumps)
             {
-                // Enqueue operation - Propagate to successors
-                if (op._getSuccessorBlock)
+                BasicBlock* const successor = op->_getSuccessorBlock();
+
+                // Rename to register indices for successor
+                EqualValues valuesForSuccessor;
+                RenameEqualValues(newEqualValues, valuesForSuccessor, *op);
+
+                EqualValues& previousValues = FindPredecessorValues(inputValueMap, successor, *op);
+
+                const auto isKnown = [&](const std::pair<size_t, EqualValue>& p)
                 {
-                    BasicBlock* const successor = op._getSuccessorBlock();
+                    const EqualValue* const previousValue = FindEqualValue(previousValues, p.first);
 
-                    if (successor->_function == &function)
-                    {
-                        // Rename to register indices for successor
-                        EqualValueMap valuesForSuccessor;
-                        RenameEqualValues(equalValues, valuesForSuccessor, op);
+                    assert(!previousValue || (p.second == *previousValue));
 
-                        // Find successor in inputValueMap
-                        const auto inputValueMapIt = inputValueMap.find(successor);
-                        assert(inputValueMapIt != inputValueMap.end());
-                        PredecessorMap& nextPredecessorMap = inputValueMapIt->second;
+                    return previousValue != nullptr;
+                };
 
-                        // Find this enqueue op
-                        const auto predecessorMapIt = nextPredecessorMap.find(&op);
-                        assert(predecessorMapIt != nextPredecessorMap.end());
-                        EqualValueMap& previousValues = predecessorMapIt->second;
+                valuesForSuccessor.erase(
+                    std::remove_if(valuesForSuccessor.begin(), valuesForSuccessor.end(), isKnown),
+                    valuesForSuccessor.end());
 
-                        for (const auto& p : valuesForSuccessor)
-                        {
-                            auto it = previousValues.find(p.first);
-                            if (it != previousValues.end())
-                            {
-                                assert(p.second == it->second);
-                            }
-                            else
-                            {
-                                previousValues[p.first] = p.second;
-                            }
-                        }
+                MergeEqualValues(previousValues, valuesForSuccessor);
 
-                        workList.AddBasicBlock(successor);
-                    }
-                }
-            };
-
-            ForEachOperationForward(*basicBlock, callback);
+                workList.AddBasicBlock(successor);
+            }
         }
     }
+
+    // Maps register index to the equal value in a basic block, null if there is none.
+    // Kept between calls, because it has the size of the register table
+    static thread_local RegisterMap<const EqualValue*> equalValueTable;
 
     // Apply optimization
     for (BasicBlock& basicBlock : function._basicBlocks)
     {
-        const EqualValueMap& equalValues = equalValueMaps[&basicBlock];
+        const EqualValues& equalValues = blockStates[&basicBlock]._equalValues;
+
+        if (equalValues.empty())
+        {
+            continue;
+        }
+
+        equalValueTable.Begin(program._registerTable.size());
+
+        for (const auto& p : equalValues)
+        {
+            equalValueTable.Get(p.first) = &p.second;
+        }
 
         bool didChangeBlock = false;
 
@@ -1583,44 +1565,30 @@ bool KillMoves(Program& program, ControlFlowGraph& controlFlowGraph, Function& f
                 {
                     if (srcOp.Type() == SourceOperandType::Register)
                     {
-                        AccessedRegister& reg = srcOp.GetAccessedRegister();
-                        auto it = equalValues.find(reg._registerIndex);
-                        if (it != equalValues.end())
+                        const size_t registerIndex = srcOp.GetAccessedRegister()._registerIndex;
+
+                        // Get the value that is the same as registerIndex
+                        const EqualValue* const equalValue = equalValueTable.Get(registerIndex);
+
+                        if (equalValue)
                         {
-                            // Get the SourceOperand that have the same value as reg._registerIndex
-                            const SourceOperand& equalValue = it->second;
-
                             // Match - Replace the source operand
-                            if (equalValue.Type() == SourceOperandType::Literal)
+                            if (equalValue->_literal)
                             {
+                                didChangeBlock = true;
+
                                 // Preserve the src width, to ensure sign-extension works
-                                const size_t width = program._registerTable[reg._registerIndex]._width;
-
-                                if (srcOp.Type() == SourceOperandType::Register)
-                                {
-                                    didChangeBlock = true;
-                                }
-                                else
-                                {
-                                    // Only check value because original width is preserved
-                                    if (srcOp.GetLiteral()._value != equalValue.GetLiteral()._value)
-                                    {
-                                        didChangeBlock = true;
-                                    }
-                                }
-
-                                srcOp = equalValue;
-
-                                srcOp.GetLiteral()._width = width;
+                                srcOp = Literal{equalValue->_literal->_value,
+                                                program._registerTable[registerIndex]._width};
                             }
                             else
                             {
-                                if (srcOp != equalValue)
+                                if (registerIndex != equalValue->_registerIndex)
                                 {
                                     didChangeBlock = true;
                                 }
 
-                                srcOp = equalValue;
+                                srcOp = AccessedRegister{equalValue->_registerIndex};
                             }
                         }
                     }
@@ -1739,27 +1707,24 @@ size_t OperationHash(const Operation& op)
 {
     size_t result = static_cast<size_t>(op._opcode);
 
-    const auto hashOperands = [](const std::vector<SourceOperand>& srcOperands, size_t& currHashValue)
+    const auto hashOperand = [&result](const SourceOperand& src)
     {
-        for (const SourceOperand& src : srcOperands)
+        switch (src.Type())
         {
-            switch (src.Type())
-            {
-            case SourceOperandType::Literal:
-                boost::hash_combine(currHashValue, src.GetLiteral()._value);
-                break;
+        case SourceOperandType::Literal:
+            boost::hash_combine(result, src.GetLiteral()._value);
+            break;
 
-            case SourceOperandType::Register:
-                boost::hash_combine(currHashValue, src.GetAccessedRegister()._registerIndex);
-                break;
+        case SourceOperandType::Register:
+            boost::hash_combine(result, src.GetAccessedRegister()._registerIndex);
+            break;
 
-            case SourceOperandType::Fifo:
-                boost::hash_combine(currHashValue, src.GetFifoSubset()._registerIndex);
-                break;
+        case SourceOperandType::Fifo:
+            boost::hash_combine(result, src.GetFifoSubset()._registerIndex);
+            break;
 
-            default:
-                assert(false);
-            }
+        default:
+            assert(false);
         }
     };
 
@@ -1768,11 +1733,20 @@ size_t OperationHash(const Operation& op)
     // (for example, truth table is permuted)
     if (Opcode::Lut == op._opcode)
     {
-        std::vector<SourceOperand> sorted = op._src;
+        boost::container::small_vector<const SourceOperand*, 16> sorted;
 
-        std::sort(sorted.begin(), sorted.end());
+        for (const SourceOperand& src : op._src)
+        {
+            sorted.push_back(&src);
+        }
 
-        hashOperands(sorted, result);
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const SourceOperand* const lhs, const SourceOperand* const rhs) { return *lhs < *rhs; });
+
+        for (const SourceOperand* const src : sorted)
+        {
+            hashOperand(*src);
+        }
 
         // Lookup table contents are not hashed, because of the permutation problem
         // But lookup table sizes are hashed
@@ -1785,7 +1759,10 @@ size_t OperationHash(const Operation& op)
     }
     else
     {
-        hashOperands(op._src, result);
+        for (const SourceOperand& src : op._src)
+        {
+            hashOperand(src);
+        }
     }
 
     return result;
@@ -3943,7 +3920,7 @@ bool AddToOr(Program& program, BasicBlock& basicBlock)
 {
     bool didChangeIR = false;
 
-    LocalDefUseTracker defUseTracker(program, basicBlock);
+    LocalDefUseTracker defUseTracker(program);
 
     LutArenaAllocator allocator;
 
@@ -4118,9 +4095,54 @@ bool ConstSelectBits(Program& program, BasicBlock& basicBlock)
 {
     bool didChangeIR = false;
 
-    LocalDefUseTracker defUseTracker(program, basicBlock);
+    LocalDefUseTracker defUseTracker(program);
 
-    LutArenaAllocator allocator;
+    // The bits of a select index
+    struct SelectBits
+    {
+        // Maps bit index to value
+        std::map<size_t, size_t> _constant;
+
+        std::set<size_t> _dynamic;
+    };
+
+    // Maps the operation that writes a select index to its bits, or to an empty value if they cannot be determined.
+    // Many selects share an index. Operations before the current one are not changed any more.
+    std::unordered_map<const Operation*, std::optional<SelectBits>> selectBitsMap;
+
+    const auto computeSelectBits = [&](const Operation& selectIndexDef)
+    {
+        std::optional<SelectBits> result;
+
+        LutArenaAllocator allocator;
+
+        // Attempt to convert the select index definition into a LUT
+        // Only for the purpose of determining which bits are constants
+        Operation selectIndexAsLut = selectIndexDef;
+
+        if (LowerToLut(program, selectIndexAsLut, allocator.LutFn()))
+        {
+            result.emplace();
+
+            for (size_t bitIndex = 0; bitIndex < selectIndexAsLut._flags._lut._numDestinationBits; bitIndex++)
+            {
+                const LutEntry& lutEntry = selectIndexAsLut._flags._lut._lutEntries[bitIndex];
+
+                if (0 == lutEntry._numSources)
+                {
+                    assert(lutEntry._table < 2);
+
+                    result->_constant[bitIndex] = lutEntry._table;
+                }
+                else
+                {
+                    result->_dynamic.insert(bitIndex);
+                }
+            }
+        }
+
+        return result;
+    };
 
     for (auto it = basicBlock._operations.begin(); it != basicBlock._operations.end(); ++it)
     {
@@ -4141,31 +4163,19 @@ bool ConstSelectBits(Program& program, BasicBlock& basicBlock)
 
                 if (selectIndexDef)
                 {
-                    // Attempt to convert the select index definition into a LUT
-                    // Only for the purpose of determining which bits are constants
-                    Operation selectIndexAsLut = *selectIndexDef;
+                    const auto insertResult = selectBitsMap.try_emplace(selectIndexDef);
 
-                    if (LowerToLut(program, selectIndexAsLut, allocator.LutFn()))
+                    std::optional<SelectBits>& selectBits = insertResult.first->second;
+
+                    if (insertResult.second)
                     {
-                        std::map<size_t, size_t> constantSelectBits;
-                        std::set<size_t> dynamicSelectBits;
+                        selectBits = computeSelectBits(*selectIndexDef);
+                    }
 
-                        for (size_t bitIndex = 0; bitIndex < selectIndexAsLut._flags._lut._numDestinationBits;
-                             bitIndex++)
-                        {
-                            const LutEntry& lutEntry = selectIndexAsLut._flags._lut._lutEntries[bitIndex];
-
-                            if (0 == lutEntry._numSources)
-                            {
-                                assert(lutEntry._table < 2);
-
-                                constantSelectBits[bitIndex] = lutEntry._table;
-                            }
-                            else
-                            {
-                                dynamicSelectBits.insert(bitIndex);
-                            }
-                        }
+                    if (selectBits)
+                    {
+                        const std::map<size_t, size_t>& constantSelectBits = selectBits->_constant;
+                        const std::set<size_t>& dynamicSelectBits = selectBits->_dynamic;
 
                         // The < selectIndexWidth term is to avoid
                         // dealing with the case where all select index bits are constants
@@ -4331,8 +4341,21 @@ bool CommonSubexpressionElimination(Program& program, BasicBlock& basicBlock, co
         return true;
     };
 
-    // Maps hash of operation to list of operations with that hash
-    std::map<size_t, std::list<Operation*>> operationMap;
+    // An operation that later ones can be equal to
+    struct Candidate
+    {
+        Operation* _operation;
+
+        size_t _hash;
+
+        // The next one in the same bucket, + 1. 0 if there is none
+        size_t _next;
+    };
+
+    std::vector<Candidate> candidates;
+
+    // Hash table: for each bucket, the index of the first candidate, + 1
+    std::vector<size_t> buckets;
 
     for (Operation& op : basicBlock._operations)
     {
@@ -4350,16 +4373,32 @@ bool CommonSubexpressionElimination(Program& program, BasicBlock& basicBlock, co
                 continue;
             }
 
-            // See if there was a previous operation that matches `op` (in everything except destination index)
-            const std::list<Operation*>& candidateList = operationMap[OperationHash(op)];
-
-            auto it = std::find_if(candidateList.begin(), candidateList.end(),
-                                   [&](Operation* const candidate)
-                                   { return OperationsProduceSameResult(program, op, *candidate); });
-            if (it != candidateList.end())
+            if (buckets.empty())
             {
-                Operation* const candidate = *it;
+                buckets.resize(llvm::bit_ceil(basicBlock._operations.size()));
+            }
 
+            const size_t hash = OperationHash(op);
+
+            // See if there was a previous operation that matches `op` (in everything except destination index)
+            Operation* candidate = nullptr;
+
+            size_t* next = &buckets[hash & (buckets.size() - 1)];
+
+            while ((0 != *next) && !candidate)
+            {
+                Candidate& previous = candidates[*next - 1];
+
+                if ((previous._hash == hash) && OperationsProduceSameResult(program, op, *previous._operation))
+                {
+                    candidate = previous._operation;
+                }
+
+                next = &previous._next;
+            }
+
+            if (candidate)
+            {
                 // Replace the current operation with a move of the previous result
                 Operation newOp = {};
 
@@ -4380,7 +4419,10 @@ bool CommonSubexpressionElimination(Program& program, BasicBlock& basicBlock, co
             }
             else
             {
-                operationMap[OperationHash(op)].push_back(&op);
+                // At the end of the bucket. Set first: next can be in candidates
+                *next = candidates.size() + 1;
+
+                candidates.push_back(Candidate{&op, hash, 0});
             }
         }
     }
@@ -5798,7 +5840,7 @@ bool SelectIndexPropagation(Program& program, BasicBlock& basicBlock)
 
     const size_t maxRecursion = GetCodeGenConfig().GetMaxSelectIndexOptRecursion();
 
-    LocalDefUseTracker defUseTracker(program, basicBlock);
+    LocalDefUseTracker defUseTracker(program);
 
     for (Operation& op : basicBlock._operations)
     {
@@ -6357,6 +6399,9 @@ void Optimize(IRContext& context)
             }
         } while (makingForwardProgress);
     }
+
+    // The passes that keep them are done, but for a few calls
+    RegisterMapBase::ReleaseAll();
 }
 
 // Simple optimizations

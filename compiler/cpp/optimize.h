@@ -50,8 +50,39 @@ bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
 bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
                             ConstantBitMap* const constantBitMap, ChangedBlocks* const changedBlocks = nullptr);
 
-// A T for each register index. Begin sets all of them back to T(), without visiting them
-template <typename T> class RegisterMap
+// Every RegisterMap of a thread, so that their memory can be given back when the passes that use them are done
+class RegisterMapBase
+{
+  public:
+    static void ReleaseAll()
+    {
+        for (RegisterMapBase* const map : GetAll())
+        {
+            map->Release();
+        }
+    }
+
+    RegisterMapBase(const RegisterMapBase&) = delete;
+    RegisterMapBase& operator=(const RegisterMapBase&) = delete;
+
+  protected:
+    RegisterMapBase() { GetAll().push_back(this); }
+
+    virtual void Release() = 0;
+
+  private:
+    static std::vector<RegisterMapBase*>& GetAll()
+    {
+        static thread_local std::vector<RegisterMapBase*> all;
+
+        return all;
+    }
+};
+
+// A T for each register index. Begin sets all of them back to T(), without visiting them.
+// It has the size of the register table, which can be large, so passes keep one between calls: static thread_local, which
+// RegisterMapBase relies on
+template <typename T> class RegisterMap : public RegisterMapBase
 {
   public:
     void Begin(const size_t registerCount)
@@ -91,6 +122,13 @@ template <typename T> class RegisterMap
         return entry._value;
     }
 
+  protected:
+    void Release() override
+    {
+        _entries = std::vector<Entry>();
+        _overflow.clear();
+    }
+
   private:
     struct Entry
     {
@@ -117,9 +155,9 @@ size_t OptionallyMapIndex(const size_t originalIndex, const RegisterIndexMap& ta
 class LocalDefUseTracker
 {
   public:
-    LocalDefUseTracker(const Program& program, const BasicBlock& basicBlock)
-        : _program(program), _useCountMap(ComputeRegisterReadCountMap(program, basicBlock))
+    explicit LocalDefUseTracker(const Program& program) : _program(program), _definitions(GetDefinitions())
     {
+        ForgetDefinitions();
     }
 
     void HandleOperation(const Operation& operation, const bool trackDef)
@@ -128,7 +166,7 @@ class LocalDefUseTracker
         // information gathered up to this point
         if (DoesOpcodeImplyOptimizationBarrier(operation._opcode))
         {
-            _definitionMap.clear();
+            ForgetDefinitions();
         }
 
         // Only track def-use information for operations that reference only
@@ -137,7 +175,14 @@ class LocalDefUseTracker
         {
             for (const DestinationOperand& dstOp : operation._dst)
             {
-                SafeInsert(_definitionMap, dstOp.GetAccessedRegister()._registerIndex, &operation);
+                const Operation*& definition = _definitions.Get(dstOp.GetAccessedRegister()._registerIndex);
+
+                if (definition)
+                {
+                    throw RuntimeErrorWithTrace("Item already exists in a map");
+                }
+
+                definition = &operation;
             }
         }
     }
@@ -146,14 +191,11 @@ class LocalDefUseTracker
     // Returns nullptr if the lookup fails
     const Operation* GetDef(const size_t registerIndex) const
     {
-        const Operation* result = nullptr;
+        const Operation* const result = _definitions.Get(registerIndex);
 
-        const auto it = _definitionMap.find(registerIndex);
-        if (it != _definitionMap.end())
+        if (result)
         {
-            result = it->second;
-
-            // Only local register should be placed into _definitionMap
+            // Only local register should be placed into _definitions
             assert(RegisterType::Local == _program._registerTable[registerIndex]._type);
         }
 
@@ -172,16 +214,22 @@ class LocalDefUseTracker
         }
     }
 
-    size_t GetUseCount(const size_t registerIndex) const { return SafeLookup(_useCountMap, registerIndex); }
-
   private:
+    // It has the size of the whole program's register table, so the trackers of a thread, of which one exists at a time,
+    // share it
+    static RegisterMap<const Operation*>& GetDefinitions()
+    {
+        static thread_local RegisterMap<const Operation*> definitions;
+
+        return definitions;
+    }
+
+    void ForgetDefinitions() { _definitions.Begin(_program._registerTable.size()); }
+
     const Program& _program;
 
     // Maps local register index to operation that wrote that register
-    std::map<size_t, const Operation*> _definitionMap;
-
-    // Maps register index to the number of uses of that register
-    RegisterReadCountMap _useCountMap;
+    RegisterMap<const Operation*>& _definitions;
 };
 
 bool ConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,

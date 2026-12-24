@@ -1831,7 +1831,7 @@ void Rename(Program& program, BasicBlock& basicBlock)
     OperationList& operationList = basicBlock._operations;
 
     // Maps original register index to renamed register index
-    RegisterIndexMap renameTable;
+    std::unordered_map<size_t, size_t> renameTable;
 
     // Walk forward through operations (including those in appended stages)
     const auto callback = [&](Operation& op)
@@ -1840,15 +1840,24 @@ void Rename(Program& program, BasicBlock& basicBlock)
         {
             // Enqueue operations need a copy of the renaming table
             // To enable cross-basic block liveness to be determined after renaming
-            op._renamingTable = renameTable;
-
             assert(op._reverseRenamingTable.empty());
 
-            // Compute the inverse of the renaming table
+            RegisterIndexMap::sequence_type renamedRegisters(renameTable.begin(), renameTable.end());
+
+            // Compute the inverse of the renaming table. A renamed register is new, so it is in the table once
+            RegisterIndexMap::sequence_type originalRegisters;
+
             for (const auto& p : renameTable)
             {
-                SafeInsert(op._reverseRenamingTable, p.second, p.first);
+                originalRegisters.emplace_back(p.second, p.first);
             }
+
+            std::sort(renamedRegisters.begin(), renamedRegisters.end());
+            std::sort(originalRegisters.begin(), originalRegisters.end());
+
+            op._renamingTable.adopt_sequence(boost::container::ordered_unique_range, std::move(renamedRegisters));
+            op._reverseRenamingTable.adopt_sequence(boost::container::ordered_unique_range,
+                                                    std::move(originalRegisters));
         }
 
         // Update source operands according to the renaming table

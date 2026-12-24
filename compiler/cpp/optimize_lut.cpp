@@ -1183,6 +1183,11 @@ void OptimizeLutOpt(Operation& op)
     }
 }
 
+// The rows of a lookup table, as a mask, where source i is 1
+static const uint64_t c_sourceIsOne[c_maxLutSources] = {0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull,
+                                                        0xF0F0F0F0F0F0F0F0ull, 0xFF00FF00FF00FF00ull,
+                                                        0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
+
 // Helper for PackLuts
 // Attempts to combine the lut operation in prevOp with op
 bool CombineLuts(const Program& program, Operation& opInOut, const Operation& prevOpIn, const size_t selectedSrcOpIdx,
@@ -1249,10 +1254,30 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
 
     Lut lut = allocateScratchLut(dstWidth);
 
-    // Maps a register index into the index of a source operand in the new operation
-    std::map<size_t, size_t> regIndexToSrcOpIndexMap;
+    // The source operands of the new operation, which are registers
+    std::vector<size_t> newSrcRegs;
 
-    // Add all src ops from op (except selectedSrcOpIdx) to regIndexToSrcOpIndexMap
+    // Maps a register index into the index in newSrcRegs, + 1. 0 if it is not there
+    // Kept between calls, because it has the size of the register table
+    static thread_local RegisterMap<uint32_t> regIndexToSrcOpIndexMap;
+
+    regIndexToSrcOpIndexMap.Begin(program._registerTable.size());
+
+    const auto getOrAddSrcReg = [&](const size_t srcReg) -> size_t
+    {
+        uint32_t& index = regIndexToSrcOpIndexMap.Get(srcReg);
+
+        if (0 == index)
+        {
+            newSrcRegs.push_back(srcReg);
+
+            index = static_cast<uint32_t>(newSrcRegs.size());
+        }
+
+        return index - 1;
+    };
+
+    // Add all src ops from op (except selectedSrcOpIdx) to newSrcRegs
     for (size_t srcOpIdx = 0; srcOpIdx < op._src.size(); ++srcOpIdx)
     {
         // skip selectedSrcOpIdx because it is being optimized out
@@ -1262,29 +1287,66 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
 
             if (SourceOperandType::Register == srcOp.Type())
             {
-                const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
-
-                if (regIndexToSrcOpIndexMap.end() == regIndexToSrcOpIndexMap.find(srcReg))
-                {
-                    const size_t index = regIndexToSrcOpIndexMap.size();
-
-                    regIndexToSrcOpIndexMap[srcReg] = index;
-                }
+                getOrAddSrcReg(srcOp.GetAccessedRegister()._registerIndex);
             }
         }
     }
+
+    // Looks up all rows at once: bit r of the result is the output if source i of the LUT is bit r of columns[i]
+    const auto evaluateRows = [](const LutEntry& lutEntry, const std::array<uint64_t, c_maxLutSources>& columns)
+    {
+        std::array<uint64_t, 1ull << c_maxLutSources> results;
+
+        size_t numResults = 1ull << lutEntry._numSources;
+
+        for (size_t i = 0; i < numResults; i++)
+        {
+            results[i] = 0 - ((lutEntry._table >> i) & 1);
+        }
+
+        // Each source selects between 2 results
+        for (size_t source = 0; source < lutEntry._numSources; source++)
+        {
+            numResults /= 2;
+
+            for (size_t i = 0; i < numResults; i++)
+            {
+                results[i] = (results[2 * i] & ~columns[source]) | (results[2 * i + 1] & columns[source]);
+            }
+        }
+
+        return results[0];
+    };
+
+    typedef std::pair<size_t, size_t> SourceIndexAndBitIndex;
+
+    // Defines the sources that make up the LUT of a destination bit
+    std::vector<SourceIndexAndBitIndex> newSources;
+
+    // Returns the index in newSources, which has no duplicates
+    const auto getOrAddSource = [&newSources](const SourceIndexAndBitIndex& source) -> size_t
+    {
+        const auto it = std::find(newSources.begin(), newSources.end(), source);
+
+        const size_t index = it - newSources.begin();
+
+        if (it == newSources.end())
+        {
+            newSources.push_back(source);
+        }
+
+        return index;
+    };
 
     for (size_t dstIdx = 0; dstIdx < dstWidth; ++dstIdx)
     {
         const LutEntry& originalEntry = op._flags._lut._lutEntries[dstIdx];
 
-        typedef std::pair<size_t, size_t> SourceIndexAndBitIndex;
+        newSources.clear();
 
-        // Defines the sources that make up the new LUT
-        std::vector<SourceIndexAndBitIndex> newSources;
-
-        // Used to ensure that duplicate entries are not added to newSourceBits
-        std::set<SourceIndexAndBitIndex> sourceSet;
+        // Maps a source of originalEntry to the index in newSources. If it is replaced by the LUT encoded in prevOp,
+        // then that is one index for each source of prevOp's LUT
+        std::array<std::array<size_t, c_maxLutSources>, c_maxLutSources> newSourceIndices;
 
         // For each source bit in op
         for (size_t i = 0; i < originalEntry._numSources; i++)
@@ -1295,7 +1357,7 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
                 const size_t bitInPrevOp = originalEntry._sourceBit[i];
                 assert(bitInPrevOp < prevOp._flags._lut._numDestinationBits);
 
-                LutEntry& prevEntry = prevOp._flags._lut._lutEntries[bitInPrevOp];
+                const LutEntry& prevEntry = prevOp._flags._lut._lutEntries[bitInPrevOp];
 
                 // All sources from the prev table must be added to the new table
                 for (size_t j = 0; j < prevEntry._numSources; j++)
@@ -1303,24 +1365,8 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
                     const SourceOperand& srcOp = prevOp._src[prevEntry._sourceIndices[j]];
                     assert(SourceOperandType::Register == srcOp.Type());
 
-                    const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
-
-                    if (regIndexToSrcOpIndexMap.end() == regIndexToSrcOpIndexMap.find(srcReg))
-                    {
-                        const size_t index = regIndexToSrcOpIndexMap.size();
-
-                        regIndexToSrcOpIndexMap[srcReg] = index;
-                    }
-
-                    const SourceIndexAndBitIndex sourceIndexAndBitIndex(regIndexToSrcOpIndexMap[srcReg],
-                                                                        prevEntry._sourceBit[j]);
-
-                    if (sourceSet.end() == sourceSet.find(sourceIndexAndBitIndex))
-                    {
-                        newSources.push_back(sourceIndexAndBitIndex);
-
-                        sourceSet.insert(sourceIndexAndBitIndex);
-                    }
+                    newSourceIndices[i][j] = getOrAddSource(SourceIndexAndBitIndex(
+                        getOrAddSrcReg(srcOp.GetAccessedRegister()._registerIndex), prevEntry._sourceBit[j]));
                 }
             }
             else
@@ -1328,19 +1374,9 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
                 const SourceOperand& srcOp = op._src[originalEntry._sourceIndices[i]];
                 assert(SourceOperandType::Register == srcOp.Type());
 
-                const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
-
                 // This source operand remains unchanged
-                const size_t sourceIndex = LookupAndAssert<size_t>(regIndexToSrcOpIndexMap, srcReg);
-
-                const SourceIndexAndBitIndex sourceIndexAndBitIndex(sourceIndex, originalEntry._sourceBit[i]);
-
-                if (sourceSet.end() == sourceSet.find(sourceIndexAndBitIndex))
-                {
-                    newSources.push_back(sourceIndexAndBitIndex);
-
-                    sourceSet.insert(sourceIndexAndBitIndex);
-                }
+                newSourceIndices[i][0] = getOrAddSource(SourceIndexAndBitIndex(
+                    getOrAddSrcReg(srcOp.GetAccessedRegister()._registerIndex), originalEntry._sourceBit[i]));
             }
         }
 
@@ -1350,29 +1386,6 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
         if (newNumSources > c_maxLutSources)
         {
             return false;
-        }
-
-        // Compute the inverse of regIndexToSrcOpIndexMap
-        // Maps register index to src op index in the new table
-        std::map<size_t, size_t> srcOpIndexToRegIndexMap;
-
-        for (const auto& p : regIndexToSrcOpIndexMap)
-        {
-            srcOpIndexToRegIndexMap[p.second] = p.first;
-        }
-
-        // build a mapping { source reg, source bit } -> index in new table
-        std::map<SourceIndexAndBitIndex, size_t> sourceToOutputIndexMap;
-
-        for (size_t i = 0; i < newSources.size(); i++)
-        {
-            const SourceIndexAndBitIndex& sourceIndexAndBitIndex = newSources[i];
-
-            const size_t srcReg = LookupAndAssert<size_t>(srcOpIndexToRegIndexMap, sourceIndexAndBitIndex.first);
-
-            const SourceIndexAndBitIndex srcRegAndBitIndex(srcReg, sourceIndexAndBitIndex.second);
-
-            sourceToOutputIndexMap[srcRegAndBitIndex] = i;
         }
 
         // Fill out new LutEntry
@@ -1389,90 +1402,35 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
         }
 
         // Compute the new table
-        uint64_t newTable = 0;
+        // First the value of each source of the original table, for all entries in the new LUT
+        std::array<uint64_t, c_maxLutSources> originalColumns;
 
-        const size_t newTableSize = 1ull << newNumSources;
-
-        // For all entries in the new LUT
-        for (uint64_t newTableSlot = 0; newTableSlot < newTableSize; newTableSlot++)
+        for (size_t i = 0; i < originalEntry._numSources; i++)
         {
-            // Generate the index in the table associated with "op" that coressponds to the index in newOp
-            // "newTableSlot"
-            uint64_t slotInOriginalTable = 0;
-
-            // For each bit in the addresses of the original table
-            for (size_t bitIndexInOriginalTable = 0; bitIndexInOriginalTable < originalEntry._numSources;
-                 bitIndexInOriginalTable++)
+            if (selectedSrcOpIdx == originalEntry._sourceIndices[i])
             {
-                const size_t srcOpIdxInOriginalTable = originalEntry._sourceIndices[bitIndexInOriginalTable];
+                // The value that the previous operation would produce
+                const LutEntry& prevEntry = prevOp._flags._lut._lutEntries[originalEntry._sourceBit[i]];
 
-                uint64_t val = 0;
+                std::array<uint64_t, c_maxLutSources> prevColumns;
 
-                if (srcOpIdxInOriginalTable == selectedSrcOpIdx)
+                for (size_t j = 0; j < prevEntry._numSources; j++)
                 {
-                    // this bit in the original table corresponds to N bits in the previous operation
-                    const size_t bitInPrevOp = originalEntry._sourceBit[bitIndexInOriginalTable];
-                    assert(bitInPrevOp < prevOp._flags._lut._numDestinationBits);
-
-                    LutEntry& prevEntry = prevOp._flags._lut._lutEntries[bitInPrevOp];
-
-                    // Use the previous operation to lookup the value that the previous operation would produce given
-                    // the values in newTableSlot
-                    if (prevEntry._numSources > 0)
-                    {
-                        uint64_t slotInPrevTable = 0;
-
-                        for (size_t bitIndexInPrevTable = 0; bitIndexInPrevTable < prevEntry._numSources;
-                             bitIndexInPrevTable++)
-                        {
-                            // Lookup which entry in the new table corresponds to this operand in the prev table
-                            const SourceIndexAndBitIndex srcRegAndBitIndex(
-                                prevOp._src[prevEntry._sourceIndices[bitIndexInPrevTable]]
-                                    .GetAccessedRegister()
-                                    ._registerIndex,
-                                prevEntry._sourceBit[bitIndexInPrevTable]);
-
-                            const size_t bitIndexInNewTable =
-                                LookupAndAssert<size_t>(sourceToOutputIndexMap, srcRegAndBitIndex);
-
-                            uint64_t valInNewTable = (newTableSlot >> bitIndexInNewTable) & 0x1;
-
-                            slotInPrevTable |= (valInNewTable << bitIndexInPrevTable);
-                        }
-
-                        val = (prevEntry._table >> slotInPrevTable) & 1;
-                    }
-                    else
-                    {
-                        val = prevEntry._table;
-                    }
-                }
-                else
-                {
-                    // this bit in the original table corresponds to 1 bit in the new table
-
-                    // Lookup which entry in the new table corresponds to this operand in the original table
-                    const SourceIndexAndBitIndex srcRegAndBitIndex(
-                        op._src[srcOpIdxInOriginalTable].GetAccessedRegister()._registerIndex,
-                        originalEntry._sourceBit[bitIndexInOriginalTable]);
-
-                    const size_t bitIndexInNewTable =
-                        LookupAndAssert<size_t>(sourceToOutputIndexMap, srcRegAndBitIndex);
-
-                    val = (newTableSlot >> bitIndexInNewTable) & 0x1;
+                    prevColumns[j] = c_sourceIsOne[newSourceIndices[i][j]];
                 }
 
-                slotInOriginalTable |= (val << bitIndexInOriginalTable);
+                // The low bit is the value of a table without sources
+                assert((prevEntry._numSources > 0) || (prevEntry._table < 2));
+
+                originalColumns[i] = evaluateRows(prevEntry, prevColumns);
             }
-
-            // Lookup the value in the original table
-            const uint64_t valInOriginalTable = (originalEntry._table >> slotInOriginalTable) & 1;
-
-            // Store the value in the new table
-            newTable |= (valInOriginalTable << newTableSlot);
+            else
+            {
+                originalColumns[i] = c_sourceIsOne[newSourceIndices[i][0]];
+            }
         }
 
-        newEntry._table = newTable;
+        newEntry._table = evaluateRows(originalEntry, originalColumns) & newEntry.TableMask();
     }
 
     // On success, opInOut is converted to a LUT operation
@@ -1489,18 +1447,13 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
     newOp._flags._lut = lut;
     newOp._signExtendSourceMask = 0;
 
-    const size_t numSrc = regIndexToSrcOpIndexMap.size();
+    newOp._src.reserve(newSrcRegs.size());
 
-    newOp._src.resize(numSrc);
-
-    for (const auto& p : regIndexToSrcOpIndexMap)
+    for (const size_t srcReg : newSrcRegs)
     {
-        const size_t regIndex = p.first;
-        const size_t srcOpIndex = p.second;
+        const AccessedRegister ar = {srcReg};
 
-        const AccessedRegister ar = {regIndex};
-
-        newOp._src[srcOpIndex] = SourceOperand(ar);
+        newOp._src.push_back(SourceOperand(ar));
     }
 
     newOp._dst.push_back(op._dst[0]);
@@ -1820,10 +1773,6 @@ bool RemoveUnusedLutSourceRegisters(Operation& op)
                 // The 2 tables below are the rows where the candidate is 0 and the rows where it is 1,
                 // each in row order: they are equal exactly when every row equals
                 // the row that differs from it in the candidate only
-                static const uint64_t c_sourceIsOne[c_maxLutSources] = {
-                    0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull, 0xF0F0F0F0F0F0F0F0ull,
-                    0xFF00FF00FF00FF00ull, 0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
-
                 const size_t tableSize = 1ull << lutEntry._numSources;
 
                 const uint64_t rowMask = (tableSize == 64) ? std::numeric_limits<uint64_t>::max()
@@ -3943,11 +3892,6 @@ class BitConstantSolver
     // given the known bits of the sources, and (if asked) which known bits say so
     void EvaluateEntries(const PlanEntry* const entries, const size_t numEntries, const bool recordOptimizations)
     {
-        // Bit r of c_sourceIsOne[i]: source i is 1 in row r of a lut's table
-        static const uint64_t c_sourceIsOne[c_maxLutSources] = {0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull,
-                                                                0xF0F0F0F0F0F0F0F0ull, 0xFF00FF00FF00FF00ull,
-                                                                0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
-
         for (size_t dstBitIndex = 0; dstBitIndex < numEntries; dstBitIndex++)
         {
             const PlanEntry& entry = entries[dstBitIndex];
@@ -4388,7 +4332,24 @@ bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
 
     // Maps register index to operation that wrote to that register (the operation must be one that can be lowered
     // to a LUT) and a token that identifies WAW hazards
-    LocalDefUseTracker lutWriteMap(program, basicBlock);
+    LocalDefUseTracker lutWriteMap(program);
+
+    // Maps register index to the number of uses of that register, before this pass changes the basic block.
+    // Kept between calls, because it has the size of the register table
+    static thread_local RegisterMap<uint32_t> useCounts;
+
+    useCounts.Begin(program._registerTable.size());
+
+    for (const Operation& op : basicBlock._operations)
+    {
+        for (const SourceOperand& srcOp : op._src)
+        {
+            if (SourceOperandType::Register == srcOp.Type())
+            {
+                useCounts.Get(srcOp.GetAccessedRegister()._registerIndex)++;
+            }
+        }
+    }
 
     for (Operation& op : basicBlock._operations)
     {
@@ -4401,7 +4362,7 @@ bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
             // in case multiple sources can be merged in
             bool makingProgress = false;
 
-            std::set<const Operation*> prevOperationSet;
+            std::vector<const Operation*> prevOperations;
 
             do
             {
@@ -4420,7 +4381,7 @@ bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
 
                         // Count the number of reads of the sources
                         // This affects merging (to avoid duplicating logic in multiple consumers)
-                        const size_t numReads = lutWriteMap.GetUseCount(srcReg);
+                        const size_t numReads = useCounts.Get(srcReg);
                         assert(numReads > 0);
 
                         // There are multiple consumers of the output of the previous operation then don't merge
@@ -4440,7 +4401,8 @@ bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
 
                             // Only process each unique previous operation once - to avoid processing the same
                             // prev/curr pair over and over
-                            if ((prevOperationSet.end() == prevOperationSet.find(prevOperation)) &&
+                            if ((prevOperations.end() ==
+                                 std::find(prevOperations.begin(), prevOperations.end(), prevOperation)) &&
                                 CombineLuts(program, op, *prevOperation, srcOpIdx, maxLutSources))
                             {
                                 // If CombineLuts succeeded, then op._src was changed
@@ -4449,7 +4411,7 @@ bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
 
                                 didChangeIR = true;
 
-                                prevOperationSet.insert(prevOperation);
+                                prevOperations.push_back(prevOperation);
 
                                 break;
                             }
