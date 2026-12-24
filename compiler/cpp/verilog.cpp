@@ -7539,11 +7539,14 @@ public:
                 // (Str() first: it writes the line break before the generated text even when Generate throws)
                 std::ostream &svStream = _writer.Str();
 
-                const std::string generated = mlirModule->Generate();
+                const std::vector<std::string> generated = mlirModule->Generate();
 
                 OutputStageTimer svWriteTimer("Output: write SV");
 
-                svStream << generated;
+                for (const std::string &text : generated)
+                {
+                    svStream << text;
+                }
             }
         }
 

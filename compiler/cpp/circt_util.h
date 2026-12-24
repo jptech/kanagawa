@@ -512,7 +512,8 @@ class MlirModule
   public:
     MlirModule(const std::string& circtDesignName);
 
-    std::string Generate();
+    // The text is in pieces, to be written one after the other
+    std::vector<std::string> Generate();
 
     mlir::ModuleOp& Module();
 
