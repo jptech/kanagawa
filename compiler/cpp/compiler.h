@@ -59,6 +59,10 @@ class Compiler
     void RegisterFunction(const ClassType* const classType, const Scope& scope, const std::string& name,
                           const FunctionDesc& functionDesc, const Location& location);
 
+    // Returns null if the function is not registered: it could still be a callback
+    const FunctionDesc* TryGetRegisteredFunctionDesc(const ClassType* const classType, const Scope& scope,
+                                                     const std::string& name) const;
+
     FunctionDesc GetFunctionDesc(const ClassType* const classType, const Scope& scope, const std::string& name,
                                  const Location& location);
 
@@ -201,8 +205,9 @@ class Compiler
 
     void CheckStartingGlobalWrites(const Program& program);
 
-    using DestroyFunction = std::function<void(void)>;
-    using ParseTreeCleanupList = std::list<DestroyFunction>;
+    // An object, and the function that destroys it
+    using CleanupEntry = std::pair<void*, void (*)(void*)>;
+    using ParseTreeCleanupList = std::vector<CleanupEntry>;
 
     void FreeCleanupList(ParseTreeCleanupList& cleanupList);
 
@@ -307,9 +312,8 @@ class Compiler
     std::unique_ptr<FunctionInstanceEnumerator> _functionEnumerator;
 
     // Lookup function by containing class type and flattened name
-    using FunctionByNameKey = std::pair<const ClassType*, std::string>;
-
-    std::map<FunctionByNameKey, const FunctionNode*> _functionByName;
+    // The function is null if there are many with that name
+    std::unordered_map<const ClassType*, llvm::StringMap<const FunctionNode*>> _functionByName;
 
     // The MLIR context is a boundary for de-duplication.
     // 2 pointers associated with the same contxt can be compared
@@ -352,16 +356,16 @@ template <typename T, typename... ConstructorArgsT> T* Compiler::Create(const Co
     T* const result = new T(args...);
 
     // Remember that the object should be destroyed
-    const DestroyFunction destroyFunction = [result]() { delete result; };
+    const CleanupEntry cleanupEntry(result, [](void* const p) { delete static_cast<T*>(p); });
 
     // Types created during parsing are not destroyed
     if (_doneParsing && !std::is_base_of_v<Type, T>)
     {
-        _temporaryParseTreeCleanupList.push_back(destroyFunction);
+        _temporaryParseTreeCleanupList.push_back(cleanupEntry);
     }
     else
     {
-        _permanentParseTreeCleanupList.push_back(destroyFunction);
+        _permanentParseTreeCleanupList.push_back(cleanupEntry);
     }
 
     return result;

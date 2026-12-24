@@ -46,7 +46,8 @@ static const size_t c_defaultMemoryReadLatency = 2;
 typedef std::map<size_t, size_t> FifoOffsetMap;
 
 // Maps 1 register index to another
-typedef std::map<size_t, size_t> RegisterIndexMap;
+// Not a std::map because each operation has two of these, nearly always empty, and an empty std::map can allocate memory
+typedef boost::container::map<size_t, size_t> RegisterIndexMap;
 
 using RegisterSet = std::set<size_t>;
 
@@ -130,6 +131,23 @@ struct FifoCode
     std::vector<FifoCodeOutputRange> _outputRanges;
 };
 
+// What a register keeps of its source variable. Registers that stem from the same one share it, and most registers are
+// temporaries that have none: all of its fields then read as empty.
+class RegisterSourceVariable
+{
+  public:
+    void Initialize(const SourceVariable& source, const size_t bitSize);
+
+    const SourceVariable* operator->() const { return _source ? _source.get() : &s_none; }
+
+    size_t _bitSize = 0;
+
+  private:
+    static const SourceVariable s_none;
+
+    std::shared_ptr<const SourceVariable> _source;
+};
+
 struct RegisterDescription
 {
     ~RegisterDescription();
@@ -152,7 +170,7 @@ struct RegisterDescription
     bool _preserve;
 
     // Source variable information for this, if any
-    SourceVariable _sourceVariable;
+    RegisterSourceVariable _sourceVariable;
 
     // Used to differentiate registers that stem directly from source variables
     // Registers marked with this make it to the DebugSymbols
@@ -1237,6 +1255,20 @@ struct QueueRegisters
     std::vector<size_t>* _offsets;
 };
 
+// The source locations of an operation. It behaves like the std::set it converts to and from, but does not allocate
+// memory for a single location, which is what nearly every operation has.
+class LocationSet : public boost::container::small_flat_set<FileAndLineNumber, 1>
+{
+  public:
+    LocationSet() = default;
+
+    LocationSet(const std::set<FileAndLineNumber>& locations) { insert(locations.begin(), locations.end()); }
+
+    operator std::set<FileAndLineNumber>() const { return std::set<FileAndLineNumber>(begin(), end()); }
+};
+
+inline void Union(LocationSet& result, const LocationSet& src) { result.insert(src.begin(), src.end()); }
+
 // A single operation
 struct Operation
 {
@@ -1276,7 +1308,7 @@ struct Operation
 
     uint64_t _signExtendSourceMask;
 
-    std::set<FileAndLineNumber> _locations;
+    LocationSet _locations;
 
     std::vector<SourceOperand> _src;
     std::vector<DestinationOperand> _dst;
@@ -2116,9 +2148,23 @@ struct Program
     // Maps index to function that defines a global view
     std::map<size_t, OperationList> _globalViewFunctions;
 
+    // A call stack: its innermost frame, and the stack of the frames outside that one. Equal stacks are the same
+    // node, so finding a stack that has one more frame than a known one compares a single frame.
+    struct CallStackNode
+    {
+        size_t _callers; // index into _callStackNodes
+        StackFrame _frame;
+        std::optional<size_t> _index; // GetCallStackIndex's answer, once it has been asked
+    };
+
+    // The empty call stack
+    static constexpr size_t c_emptyCallStackNode = 0;
+
+    std::vector<CallStackNode> _callStackNodes = {{c_emptyCallStackNode, StackFrame(std::string(), 0, 0, 0), {}}};
+    std::map<std::pair<size_t, StackFrame>, size_t> _callStackToNode; // (_callers, _frame) -> node
+
     // Call stacks, identified by index
-    std::map<CallStack, size_t> _callStackToIndex;
-    std::map<size_t, CallStack> _indexToCallStack;
+    std::vector<size_t> _indexToCallStackNode;
 
     // Information about which bits are constant in each register/wire
     ConstantBitMap _constantBits;
@@ -2133,13 +2179,19 @@ struct Program
 
     size_t _stringAllocationLocation;
 
-    size_t GetCallStackIndex(const CallStack& callStack);
+    // Returns the node of the call stack that has one more (innermost) frame than another one
+    size_t GetCallStackNode(const size_t callers, const StackFrame& frame);
+
+    // Indices are handed out in the order in which this function first sees each call stack
+    size_t GetCallStackIndex(const size_t callStackNode);
 
     size_t GetCallstackIndexForFunction(const Function& function, const Location& location);
 
-    const CallStack& GetCallstackFromIndex(const size_t index) const;
+    CallStack GetCallstackFromIndex(const size_t index) const;
 
     CallStack GetLimitedCallstackFromIndex(const size_t index) const;
+
+    CallStack GetInnermostFrames(const size_t index, const size_t frameLimit) const;
 
     Placement::Vec2 GetBasicBlockPosition(const BasicBlock* const basicBlock) const
     {
@@ -2223,7 +2275,7 @@ struct Program
 
     void AddExportedType(const Type* const type, const ExportTypeBehavior behavior)
     {
-        if (const auto classType = dynamic_cast<const ClassType*>(type))
+        if (const auto classType = kind_cast<const ClassType*>(type))
         {
             // exported classes are handled separately
         }
@@ -2421,6 +2473,12 @@ struct IRContext : public KnownValueContext
 
     size_t GetCallStackIndex();
 
+    // Returns the call stack outside of a function instance (a node of Program::_callStackNodes)
+    size_t GetCallersCallStackNode(const FunctionInstance& instance);
+
+    // GetCallersCallStackNode's answers. Instances and their callers are fixed once they are enumerated.
+    std::map<FunctionInstance, size_t> _callersCallStackNodes;
+
     // GetCallStackIndex's answer for the innermost function instance, kept by the PushPopFunctionInstance that pushed
     // it (null when none has). An instance's call stack is its chain of unique callers, fixed once instances are
     // enumerated, and Program::GetCallStackIndex never forgets an index, so the first answer holds for as long as the
@@ -2533,7 +2591,7 @@ class SetOperationLocation
   public:
     SetOperationLocation(IRContext& context, const Location& location);
     SetOperationLocation(OperationList& ops, const Location& location);
-    SetOperationLocation(OperationList& ops, const std::set<FileAndLineNumber>& locations);
+    SetOperationLocation(OperationList& ops, const LocationSet& locations);
     SetOperationLocation(OperationList& ops, const Location& location, const size_t callStackIndex);
     SetOperationLocation(OperationList& ops, const Operation& srcOp);
     ~SetOperationLocation();
@@ -2543,7 +2601,7 @@ class SetOperationLocation
     BasicBlock* _startBlock;
     OperationList& _ops;
     size_t _beginSize;
-    std::set<FileAndLineNumber> _locations;
+    LocationSet _locations;
 };
 
 // RAII class for IRContext::_writtenRegisters
@@ -3027,7 +3085,7 @@ class AllocatedRegister
     std::optional<size_t> _conditionStackDepth;
 };
 
-size_t AllocateRegister(Program* const program, const RegisterDescription& regDesc);
+size_t AllocateRegister(Program* const program, RegisterDescription regDesc);
 
 size_t AllocateRegister(Program* const program, const size_t bitWidth, const RegisterType type, const std::string& name,
                         const ObjectPath& containerPath = {}, const SourceVariable& source = {});
@@ -3173,7 +3231,7 @@ class AllocatedStructRegister : public AllocatedRegister
     void Initialize(IRContext& context, const ParseTreeNode* const initialValueNode) const override
     {
         // Initializing a class instance with an initializer list is not yet supported
-        if (dynamic_cast<const ClassType*>(GetType()))
+        if (kind_cast<const ClassType*>(GetType()))
         {
             return;
         }

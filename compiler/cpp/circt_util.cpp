@@ -252,15 +252,16 @@ mlir::Location GetUnknownLocation() { return mlir::UnknownLoc::get(g_compiler->G
 mlir::Location RegDescToLocation(const RegisterDescription &regDesc)
 {
     // Not all registers in the IR have an associated source variable
-    if (regDesc._sourceVariable._name.empty())
+    if (regDesc._sourceVariable->_name.empty())
     {
         return GetUnknownLocation();
     }
 
     return mlir::FileLineColLoc::get(
         g_compiler->GetMlirContext(),
-        g_compiler->GetSourceFileNameWithoutLeadingPath(regDesc._sourceVariable._declaredLocation._fileIndex),
-        regDesc._sourceVariable._declaredLocation._lineNumber, regDesc._sourceVariable._declaredLocation._columnNumber);
+        g_compiler->GetSourceFileNameWithoutLeadingPath(regDesc._sourceVariable->_declaredLocation._fileIndex),
+        regDesc._sourceVariable->_declaredLocation._lineNumber,
+        regDesc._sourceVariable->_declaredLocation._columnNumber);
 }
 
 // Count the number of bits which are set

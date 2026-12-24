@@ -199,9 +199,9 @@ FunctionInstanceEnumerator::TraverseParseTree(const ParseTreeNode* root)
 
     const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
     {
-        const FunctionNode* const functionNode = dynamic_cast<const FunctionNode*>(node);
-        const NamespaceNode* const namespaceNode = dynamic_cast<const NamespaceNode*>(node);
-        const ClassNode* const classNode = dynamic_cast<const ClassNode*>(node);
+        const FunctionNode* const functionNode = kind_cast<const FunctionNode*>(node);
+        const NamespaceNode* const namespaceNode = kind_cast<const NamespaceNode*>(node);
+        const ClassNode* const classNode = kind_cast<const ClassNode*>(node);
 
         if (functionNode)
         {
@@ -220,7 +220,7 @@ FunctionInstanceEnumerator::TraverseParseTree(const ParseTreeNode* root)
         }
         else if (classNode)
         {
-            const ClassType* const classType = dynamic_cast<const ClassType*>(classNode->GetType());
+            const ClassType* const classType = kind_cast<const ClassType*>(classNode->GetType());
 
             context._classTypeStack.push(classType);
 
@@ -271,15 +271,20 @@ const FunctionNode* ResolveFunctionNode(const ClassType* const calledClassType, 
 {
     const FunctionNode* result = nullptr;
 
-    const FunctionDesc functionDesc =
-        g_compiler->GetFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup, location);
+    const FunctionDesc* const registeredDesc =
+        g_compiler->TryGetRegisteredFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup);
+
+    const ParseTreeFunctionModifier modifiers =
+        registeredDesc
+            ? registeredDesc->_modifiers
+            : g_compiler->GetFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup, location)
+                  ._modifiers;
 
     const ParseTreeFunctionModifier inlineIntrinsicMask =
         static_cast<ParseTreeFunctionModifier>(ParseTreeFunctionModifierInline | ParseTreeFunctionModifierIntrinsic);
 
-    if ((inlineIntrinsicMask == (functionDesc._modifiers & inlineIntrinsicMask)) ||
-        (ParseTreeFunctionModifierExternalFixedLatency ==
-         (functionDesc._modifiers & ParseTreeFunctionModifierExternalFixedLatency)))
+    if ((inlineIntrinsicMask == (modifiers & inlineIntrinsicMask)) ||
+        (ParseTreeFunctionModifierExternalFixedLatency == (modifiers & ParseTreeFunctionModifierExternalFixedLatency)))
     {
         result = nullptr;
     }
@@ -354,16 +359,16 @@ ResolvedCall ResolveFunctionCall(const UnresolvedCall& unresolvedCall, const Loc
         const Type* const calledObjectType = explictObject->GetType();
 
         // explictObject can either be an instance of a class or it can be an external module
-        calledClassType = dynamic_cast<const ClassType*>(calledObjectType);
+        calledClassType = kind_cast<const ClassType*>(calledObjectType);
 
-        const ReferenceType* const calledReferenceType = dynamic_cast<const ReferenceType*>(calledObjectType);
+        const ReferenceType* const calledReferenceType = kind_cast<const ReferenceType*>(calledObjectType);
 
-        const FunctionType* const calledFunctionType = dynamic_cast<const FunctionType*>(calledObjectType);
+        const FunctionType* const calledFunctionType = kind_cast<const FunctionType*>(calledObjectType);
 
         if (calledReferenceType)
         {
             assert(!calledClassType);
-            calledClassType = dynamic_cast<const ClassType*>(calledReferenceType->_referencedType);
+            calledClassType = kind_cast<const ClassType*>(calledReferenceType->_referencedType);
             assert(calledClassType);
 
             result._callByReference = true;
@@ -466,14 +471,12 @@ ResolvedCall ResolveFunctionCall(const UnresolvedCall& unresolvedCall, const Loc
         }
     }
 
-    const FunctionDesc functionDesc =
+    result._functionDesc =
         g_compiler->GetFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup, callSiteLocation);
 
     result._functionNode = resolveFunctionNode ? ResolveFunctionNode(calledClassType, calledFunctionScope,
                                                                      functionNameForNodeLookup, callSiteLocation)
                                                : nullptr;
-
-    result._functionDesc = functionDesc;
 
     result._flatFunctionScope = calledFunctionScope;
 
@@ -503,13 +506,11 @@ ResolvedCall ResolveFlatFunctionCall(const std::string& functionName, const Scop
     const Scope calledFunctionScope =
         g_compiler->GetFlatFunctionScope(callSiteScope, functionScope, functionName, location);
 
-    const FunctionDesc functionDesc =
+    result._functionDesc =
         g_compiler->GetFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup, location);
 
     result._functionNode =
         ResolveFunctionNode(calledClassType, calledFunctionScope, functionNameForNodeLookup, location);
-
-    result._functionDesc = functionDesc;
 
     result._flatFunctionScope = calledFunctionScope;
 
@@ -749,15 +750,16 @@ void FunctionInstanceEnumerator::EvaluateCallbacks(const ParseTreeNode* const ro
             g_compiler->ObjectNameToPath(_moduleToCompile._placeholderObjectName), objectCallback,
             DefaultDefaultInitializeCallback, objectToFunctions);
 
-        // Export class instances should not be found as instances of globals in the traversal below
-        expectExportClassInstances = false;
+        // Globals are only registered during the default pass. That pass comes first, so the traversal below would only
+        // repeat a walk that has already succeeded.
+        return;
     }
 
     const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
     {
-        const ClassNode* const classNode = dynamic_cast<const ClassNode*>(node);
-        const NamespaceNode* const namespaceNode = dynamic_cast<const NamespaceNode*>(node);
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+        const ClassNode* const classNode = kind_cast<const ClassNode*>(node);
+        const NamespaceNode* const namespaceNode = kind_cast<const NamespaceNode*>(node);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
         if (classNode)
         {
@@ -774,14 +776,10 @@ void FunctionInstanceEnumerator::EvaluateCallbacks(const ParseTreeNode* const ro
         else if (declareNode)
         {
             const ReferenceType* const referenceType =
-                dynamic_cast<const ReferenceType*>(declareNode->GetDeclaredType());
+                kind_cast<const ReferenceType*>(declareNode->GetDeclaredType());
 
             // Static variables are handled while enumerating the containing function instance
-            // The _moduleToCompile._isDefaultPass term ensures that globals are only registered
-            // during the default pass.
-            // They should not be used in other passes.
-            if (declareNode->ContainsClassType() && !referenceType && !declareNode->IsStatic() &&
-                _moduleToCompile._isDefaultPass)
+            if (declareNode->ContainsClassType() && !referenceType && !declareNode->IsStatic())
             {
                 const AssignNode* const assignNode = declareNode->GetAssignNode();
 
@@ -853,7 +851,9 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
     // Maps a function instance to the set of function instances
     // topologically before it in the call graph
     // This is used to detect recursion
-    std::map<RecursionDetectionFunctionInstance, std::set<RecursionDetectionFunctionInstance>> callGraphParentInstances;
+    // All functions called by an instance share one set
+    using ParentInstanceSet = std::set<RecursionDetectionFunctionInstance>;
+    std::map<RecursionDetectionFunctionInstance, std::shared_ptr<const ParentInstanceSet>> callGraphParentInstances;
 
     // Traverse the call graph, starting with exported functions and continuing on to functions they call
     for (const auto& p : perFunctionSymbolTable)
@@ -894,7 +894,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
 
                 workList.insert(fi);
                 SafeInsert(callGraphParentInstances, RecursionDetectionFunctionInstance(fi),
-                           std::set<RecursionDetectionFunctionInstance>());
+                           std::shared_ptr<const ParentInstanceSet>(std::make_shared<ParentInstanceSet>()));
             }
         }
 
@@ -924,8 +924,14 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
         _currentInstance = std::optional<FunctionInstance>(functionInstance);
         ExitScope clearCurrentInstance([this]() { _currentInstance.reset(); });
 
-        std::set<RecursionDetectionFunctionInstance> parentInstances = callGraphParentInstances[functionInstance];
-        parentInstances.insert(functionInstance);
+        const auto parentInstances = std::make_shared<ParentInstanceSet>();
+
+        if (const std::shared_ptr<const ParentInstanceSet>& p = callGraphParentInstances[functionInstance])
+        {
+            *parentInstances = *p;
+        }
+
+        parentInstances->insert(functionInstance);
 
         _allInstanceMap[functionInstance._functionNode].push_back(functionInstance);
 
@@ -967,12 +973,12 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
 
         const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
         {
-            const CallNode* const callNode = dynamic_cast<const CallNode*>(node);
-            const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
-            const BinaryOpNode* const binaryOpNode = dynamic_cast<const BinaryOpNode*>(node);
-            const AssignNode* const assignNode = dynamic_cast<const AssignNode*>(node);
-            const VariableAccessNode* const variableAccessNode = dynamic_cast<const VariableAccessNode*>(node);
-            const ArrayAccessNode* const arrayAccessNode = dynamic_cast<const ArrayAccessNode*>(node);
+            const CallNode* const callNode = kind_cast<const CallNode*>(node);
+            const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
+            const BinaryOpNode* const binaryOpNode = kind_cast<const BinaryOpNode*>(node);
+            const AssignNode* const assignNode = kind_cast<const AssignNode*>(node);
+            const VariableAccessNode* const variableAccessNode = kind_cast<const VariableAccessNode*>(node);
+            const ArrayAccessNode* const arrayAccessNode = kind_cast<const ArrayAccessNode*>(node);
 
             const auto addToWorkList = [&](const FunctionInstance& fi)
             {
@@ -997,13 +1003,17 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
                 }
 
                 // Record parameter references at this call site
-                _parameterReferencesAtCallSites[std::pair<FunctionInstance, const CallNode*>(functionInstance,
-                                                                                             callNode)] = referenceMap;
+                // No entry means the same as an empty map
+                if (!referenceMap.empty() || !_parameterReferencesAtCallSites.empty())
+                {
+                    _parameterReferencesAtCallSites[std::pair<FunctionInstance, const CallNode*>(
+                        functionInstance, callNode)] = referenceMap;
+                }
 
                 // No processing needed for inline intrinsics
                 if (calledInstance._functionNode)
                 {
-                    if (parentInstances.end() != parentInstances.find(calledInstance))
+                    if (parentInstances->end() != parentInstances->find(calledInstance))
                     {
                         std::cout << "Error " << static_cast<uint32_t>(CompileError::RecursionNotSupported)
                                   << " recursion detected in function: "
@@ -1130,7 +1140,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
                     // Validate that static local objects do not have exported methods
                     const auto validateCallback = [&](const Type* const type)
                     {
-                        const ClassType* const classType = dynamic_cast<const ClassType*>(type);
+                        const ClassType* const classType = kind_cast<const ClassType*>(type);
 
                         if (classType)
                         {
@@ -1160,7 +1170,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
                 assignNode->HandleReferenceAssignment(resolveReferenceCallback, functionInstance._objectName,
                                                       functionInstance._functionNode, referenceMap);
             }
-            else if (variableAccessNode)
+            else if (variableAccessNode && !referenceMap.empty())
             {
                 // If a variable access node refers to a reference
                 // replace it with the name of the referenced object
@@ -1277,7 +1287,7 @@ void FunctionInstanceEnumerator::RegisterExportClassInstance(
             continue;
         }
 
-        if (dynamic_cast<const FunctionType*>(member.second->GetDeclaredType()))
+        if (kind_cast<const FunctionType*>(member.second->GetDeclaredType()))
         {
             // Generate a FunctionNode for an export function
             // When the exported class calls the callback

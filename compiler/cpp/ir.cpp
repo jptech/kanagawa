@@ -20,6 +20,28 @@ RegisterDescription::~RegisterDescription()
 const Scope g_dspScope = {"@hardware@dsp"};
 const Scope g_float32OperatorScope = {"@numeric@float32@operator"};
 
+const SourceVariable RegisterSourceVariable::s_none;
+
+void RegisterSourceVariable::Initialize(const SourceVariable& source, const size_t bitSize)
+{
+    _bitSize = bitSize;
+
+    const SourceLocation& location = source._declaredLocation;
+
+    const bool isEmpty = source._name.empty() && source._scope.empty() && source._dataType.empty() &&
+                         !source._container && (0 == location._fileIndex) && (0 == location._lineNumber) &&
+                         (0 == location._columnNumber);
+
+    if (!isEmpty)
+    {
+        const auto copy = std::make_shared<SourceVariable>(source._name, source._scope, source._dataType, bitSize,
+                                                           source._declaredLocation);
+        copy->_container = source._container;
+
+        _source = copy;
+    }
+}
+
 Location SourceVariableToLocation(const SourceVariable& sv)
 {
     Location result = {};
@@ -93,7 +115,7 @@ void ExportTypeHelper(Program& program, const Type* const type, const ExportType
 void ExportTypeHelper(Program& program, const ParseTreeNode* const node, const Type* const type,
                       const ExportTypeBehavior behavior)
 {
-    if (const TypeNode* typeNode = dynamic_cast<const TypeNode*>(node))
+    if (const TypeNode* typeNode = kind_cast<const TypeNode*>(node))
     {
         if (auto name = typeNode->GetTypedefName())
         {
@@ -213,7 +235,7 @@ class DebugViewBuilder
         debugViewArgument._typeName = argType->GetVerilogName();
         debugViewArgument._beginSrcOperand =
             _op._src.size(); // index of first SourceOperand corresponding to this argument
-        debugViewArgument._isEnum = (nullptr != dynamic_cast<const EnumType*>(argType));
+        debugViewArgument._isEnum = (nullptr != kind_cast<const EnumType*>(argType));
 
         const auto callback = [&](const AccessedRegister reg, const Type* const type)
         {
@@ -354,21 +376,21 @@ const size_t c_invalidAccessedRegisterIndex = std::numeric_limits<size_t>::max()
 
 bool IsLeafType(const Type* const type)
 {
-    const LeafType* const leafType = dynamic_cast<const LeafType*>(type);
+    const LeafType* const leafType = kind_cast<const LeafType*>(type);
 
     return leafType != nullptr;
 }
 
 bool IsSignedLeafType(const Type* const type)
 {
-    const LeafType* const leafType = dynamic_cast<const LeafType*>(type);
+    const LeafType* const leafType = kind_cast<const LeafType*>(type);
 
     return (leafType && (leafType->_baseType == BaseType::Int));
 }
 
 bool IsUnsignedLeafType(const Type* const type)
 {
-    const LeafType* const leafType = dynamic_cast<const LeafType*>(type);
+    const LeafType* const leafType = kind_cast<const LeafType*>(type);
 
     return (leafType && (leafType->_baseType == BaseType::Uint));
 }
@@ -429,12 +451,7 @@ size_t AllocateRegister(Program* const program, const size_t bitWidth, const Reg
     registerDescription._name = name;
 
     // Source variable information
-    registerDescription._sourceVariable._name = source._name;
-    registerDescription._sourceVariable._scope = source._scope;
-    registerDescription._sourceVariable._dataType = source._dataType;
-    registerDescription._sourceVariable._bitSize = bitWidth;
-    registerDescription._sourceVariable._declaredLocation = source._declaredLocation;
-    registerDescription._sourceVariable._container = source._container;
+    registerDescription._sourceVariable.Initialize(source, bitWidth);
 
     // Allocate internal pointers based on register type
     registerDescription.AllocatePointer();
@@ -469,9 +486,9 @@ size_t AllocateDuplicateRegister(Program* const program, const size_t otherRegis
 {
     assert(otherRegisterIndex < program->_registerTable.size());
 
-    const RegisterDescription registerDescription = program->_registerTable[otherRegisterIndex];
+    RegisterDescription registerDescription = program->_registerTable[otherRegisterIndex];
 
-    return AllocateRegister(program, registerDescription);
+    return AllocateRegister(program, std::move(registerDescription));
 }
 
 // Inserts MovLatencyPlaceholder operations to match latency of externally-defined blocks (like dsps)
@@ -514,7 +531,7 @@ const AllocatedRegister* AddDelayStages(IRContext& context, const AllocatedRegis
     return result;
 }
 
-size_t AllocateRegister(Program* const program, const RegisterDescription& regDesc)
+size_t AllocateRegister(Program* const program, RegisterDescription regDesc)
 {
     // Assert that caller has allocated any required pointers
     regDesc.AssertPointers();
@@ -579,12 +596,12 @@ void AppendFormatStringEntry(
 void InterpolateRegister(IRContext& context, Operation& op, const size_t alignment, const size_t precision,
                          const ParseTreeFormatSpecifier format, const AccessedRegister reg, const Type* const type)
 {
-    const LeafType* const leafType = dynamic_cast<const LeafType*>(type);
-    const StringType* const stringType = dynamic_cast<const StringType*>(type);
-    const BoolType* const boolType = dynamic_cast<const BoolType*>(type);
-    const FloatType* const floatType = dynamic_cast<const FloatType*>(type);
-    const EnumType* const enumType = dynamic_cast<const EnumType*>(type);
-    const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(type);
+    const LeafType* const leafType = kind_cast<const LeafType*>(type);
+    const StringType* const stringType = kind_cast<const StringType*>(type);
+    const BoolType* const boolType = kind_cast<const BoolType*>(type);
+    const FloatType* const floatType = kind_cast<const FloatType*>(type);
+    const EnumType* const enumType = kind_cast<const EnumType*>(type);
+    const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(type);
 
     const bool isDecOrNoneSpecifier =
         (format == ParseTreeFormatSpecifierDec) || (format == ParseTreeFormatSpecifierNone);
@@ -721,7 +738,7 @@ void AllocatedLeafRegister::Initialize(IRContext& context, const ParseTreeNode* 
             regDesc.Global()._hasInitialValue = true;
             regDesc.Global()._initialValue = 0; // the null handle, which corresponds to the empty string
         }
-        else if (regDesc.Global()._isConstant && dynamic_cast<const StringType*>(initialValueNode->GetType()))
+        else if (regDesc.Global()._isConstant && kind_cast<const StringType*>(initialValueNode->GetType()))
         {
             // For non-interpolated strings, front-end constexpr evaluation will replace all
             // references to the shared variable with the literal value
@@ -761,7 +778,7 @@ void AllocatedLeafRegister::Initialize(IRContext& context, const ParseTreeNode* 
 void AllocatedLeafRegister::Interpolate(IRContext& context, Operation& op, const size_t alignment,
                                         const size_t precision, const ParseTreeFormatSpecifier format) const
 {
-    const StructUnionType* const sut = dynamic_cast<const StructUnionType*>(GetType());
+    const StructUnionType* const sut = kind_cast<const StructUnionType*>(GetType());
 
     if (sut)
     {
@@ -789,7 +806,7 @@ void AllocatedStructRegister::Interpolate(IRContext& context, Operation& op, con
 
     for (const auto& member : _members)
     {
-        const ReferenceType* const referenceType = dynamic_cast<const ReferenceType*>(member.second->GetType());
+        const ReferenceType* const referenceType = kind_cast<const ReferenceType*>(member.second->GetType());
 
         if (referenceType)
         {
@@ -957,24 +974,29 @@ AllocatedRegister* ArrayType::AllocateRegisters(Program& program, const Register
 
     const size_t totalCount = GetTotalCount();
 
+    const std::string elementTypeName = _elementType->GetName();
+    const size_t elementWidth = _elementType->GetBitWidth();
+
+    elements.reserve(totalCount);
+
     for (size_t i = 0; i < totalCount; ++i)
     {
         // Append the element index to the name
         const std::string elementName = GetArrayElementObjectName(name, i);
 
-        std::ostringstream elementSourceName;
-        elementSourceName << source._name << "[" << i << "]";
+        const std::string elementSubscript = "[" + std::to_string(i) + "]";
+        const std::string elementSourceName = source._name + elementSubscript;
+        const std::string elementScope = source._scope + elementSubscript;
 
-        std::ostringstream elementScope;
-        elementScope << source._scope << "[" << i << "]";
+        // Local registers do not keep their path
+        const ObjectPath elementPath = (RegisterType::Local == registerType)
+                                           ? ObjectPath()
+                                           : AppendToPath(containerPath, "element_" + std::to_string(i));
 
-        const ObjectPath elementPath = AppendToPath(containerPath, "element_" + std::to_string(i));
-
-        SourceVariable elementSource(elementSourceName.str(), elementScope.str(), _elementType->GetName(),
-                                               _elementType->GetBitWidth(), source._declaredLocation);
+        SourceVariable elementSource(elementSourceName, elementScope, elementTypeName, elementWidth,
+                                     source._declaredLocation);
         elementSource._container = container;
-        elementSource._container->_members.push_back(
-            {elementSourceName.str(), _elementType->GetName(), 0, _elementType->GetBitWidth()});
+        elementSource._container->_members.push_back({elementSourceName, elementTypeName, 0, elementWidth});
 
         elements.push_back(
             _elementType->AllocateRegisters(program, registerType, elementName, elementPath, elementSource));
@@ -1083,7 +1105,7 @@ AllocatedRegister* AllocateClassStructRegisters(Program& program, const Register
 {
     AllocatedStructRegister::ContainerType memberRegisters;
 
-    const bool isClass = (nullptr != dynamic_cast<const ClassType*>(type));
+    const bool isClass = (nullptr != kind_cast<const ClassType*>(type));
 
     // For debug symbols
     program._sourceContainers.push_back(SourceContainer(type->GetName(), source._name, source._scope));
@@ -1091,6 +1113,8 @@ AllocatedRegister* AllocateClassStructRegisters(Program& program, const Register
     container->_parent = source._container;
 
     program._objectNameToContainers[name] = container;
+
+    memberRegisters.reserve(members.size());
 
     // It is important that members stay in the same order
     // To ensure that the VisitRegisters() functions run in the correct order
@@ -1110,9 +1134,7 @@ AllocatedRegister* AllocateClassStructRegisters(Program& program, const Register
             const_cast<DeclareNode*>(declareNode)->SetAllocatedRegisterForObject(allocatedRegister, name);
         }
 
-        const AllocatedStructRegister::EntryType member(memberName, allocatedRegister);
-
-        memberRegisters.push_back(member);
+        memberRegisters.emplace_back(memberName, allocatedRegister);
     }
 
     return g_compiler->Create<AllocatedStructRegister>(registerType, type, memberRegisters);
@@ -2129,7 +2151,7 @@ void IRContext::PredicatedIgnore(const AccessedRegister reg, const Location& loc
 
 KnownValue IRContext::LookupKnownValueForSymbol(const Scope& scope, const std::string& name, const Location& location)
 {
-    const GenerateIRVariableData variableData = _typeContext.LookupSymbol(scope, name, location);
+    const GenerateIRVariableData& variableData = _typeContext.LookupSymbol(scope, name, location);
 
     return variableData._value;
 }
@@ -2260,49 +2282,51 @@ size_t IRContext::GetCallStackIndex()
         return *_callStackIndexSlot;
     }
 
-    // the first entry in this list is the outermost frame
-    std::list<StackFrame> stackFrames;
+    size_t callStackNode = Program::c_emptyCallStackNode;
 
     if (!_functionInstanceStack.empty())
     {
-        FunctionInstanceEnumerator::InstanceAndLocation instAndLocation(
-            _functionInstanceStack.back(), _functionInstanceStack.back()._functionNode->GetLocation());
+        const FunctionInstance& instance = _functionInstanceStack.back();
+        assert(instance._functionNode);
 
-        while (true)
-        {
-            // Add one frame to the call stack
-            assert(instAndLocation.first._functionNode);
-            stackFrames.push_front(
-                StackFrame(instAndLocation.first.GetUnmangledObjectAndFunctionName(), instAndLocation.second));
-
-            // Move to the next frame
-            const std::optional<FunctionInstanceEnumerator::InstanceAndLocation> nextInst =
-                g_compiler->GetFunctionInstanceEnumerator().GetCaller(instAndLocation.first);
-
-            if (nextInst)
-            {
-                instAndLocation = *nextInst;
-            }
-            else
-            {
-                break;
-            }
-        }
+        callStackNode = _program->GetCallStackNode(
+            GetCallersCallStackNode(instance),
+            StackFrame(instance.GetUnmangledObjectAndFunctionName(), instance._functionNode->GetLocation()));
     }
 
-    CallStack callStack;
-
-    for (const StackFrame& frame : stackFrames)
-    {
-        callStack.push(frame);
-    }
-
-    const size_t result = _program->GetCallStackIndex(callStack);
+    const size_t result = _program->GetCallStackIndex(callStackNode);
 
     if (haveSlot)
     {
         *_callStackIndexSlot = result;
     }
+
+    return result;
+}
+
+size_t IRContext::GetCallersCallStackNode(const FunctionInstance& instance)
+{
+    const auto it = _callersCallStackNodes.find(instance);
+    if (it != _callersCallStackNodes.end())
+    {
+        return it->second;
+    }
+
+    size_t result = Program::c_emptyCallStackNode;
+
+    const std::optional<FunctionInstanceEnumerator::InstanceAndLocation> caller =
+        g_compiler->GetFunctionInstanceEnumerator().GetCaller(instance);
+
+    if (caller)
+    {
+        assert(caller->first._functionNode);
+
+        result = _program->GetCallStackNode(
+            GetCallersCallStackNode(caller->first),
+            StackFrame(caller->first.GetUnmangledObjectAndFunctionName(), caller->second));
+    }
+
+    _callersCallStackNodes.emplace(instance, result);
 
     return result;
 }
@@ -2335,66 +2359,70 @@ class PushPopReturnValueRegister
     const AllocatedRegister* _saved;
 };
 
-size_t Program::GetCallStackIndex(const CallStack& callStack)
+size_t Program::GetCallStackNode(const size_t callers, const StackFrame& frame)
 {
-    assert(_callStackToIndex.size() == _indexToCallStack.size());
+    assert(callers < _callStackNodes.size());
 
-    size_t result = 0;
+    const auto insertResult = _callStackToNode.emplace(std::make_pair(callers, frame), _callStackNodes.size());
 
-    const auto it = _callStackToIndex.find(callStack);
-    if (it == _callStackToIndex.end())
+    if (insertResult.second)
     {
-        result = _callStackToIndex.size();
-        SafeInsert(_callStackToIndex, callStack, result);
-        SafeInsert(_indexToCallStack, result, callStack);
-    }
-    else
-    {
-        result = it->second;
+        _callStackNodes.push_back({callers, frame, {}});
     }
 
-    return result;
+    return insertResult.first->second;
+}
+
+size_t Program::GetCallStackIndex(const size_t callStackNode)
+{
+    assert(callStackNode < _callStackNodes.size());
+
+    std::optional<size_t>& index = _callStackNodes[callStackNode]._index;
+
+    if (!index)
+    {
+        index = _indexToCallStackNode.size();
+        _indexToCallStackNode.push_back(callStackNode);
+    }
+
+    return *index;
 }
 
 // Used in cases where there are no inline calls, just 1 non-inline function
 size_t Program::GetCallstackIndexForFunction(const Function& function, const Location& location)
 {
-    CallStack stack;
-    stack.push(StackFrame(function._unmangledName, location));
-    return GetCallStackIndex(stack);
+    return GetCallStackIndex(GetCallStackNode(c_emptyCallStackNode, StackFrame(function._unmangledName, location)));
 }
 
-const CallStack& Program::GetCallstackFromIndex(const size_t index) const
+CallStack Program::GetCallstackFromIndex(const size_t index) const
 {
-    return SafeLookup(_indexToCallStack, index);
+    return GetInnermostFrames(index, std::numeric_limits<size_t>::max());
 }
 
 CallStack Program::GetLimitedCallstackFromIndex(const size_t index) const
 {
-    CallStack fullStack = GetCallstackFromIndex(index);
+    return GetInnermostFrames(index, GetCodeGenConfig()._maxStackDepth);
+}
 
-    std::list<StackFrame> frames;
+// Returns a call stack without the outermost frames that exceed a limit
+CallStack Program::GetInnermostFrames(const size_t index, const size_t frameLimit) const
+{
+    assert(index < _indexToCallStackNode.size());
 
-    const size_t frameLimit = GetCodeGenConfig()._maxStackDepth;
+    // Innermost frame first
+    std::vector<const StackFrame*> frames;
 
-    for (size_t i = 0; i < frameLimit; i++)
+    for (size_t node = _indexToCallStackNode[index]; (node != c_emptyCallStackNode) && (frames.size() < frameLimit);
+         node = _callStackNodes[node]._callers)
     {
-        if (fullStack.empty())
-        {
-            break;
-        }
-        else
-        {
-            frames.push_front(fullStack.top());
-            fullStack.pop();
-        }
+        frames.push_back(&_callStackNodes[node]._frame);
     }
 
     CallStack result;
 
-    for (const StackFrame& frame : frames)
+    for (auto it = frames.rbegin(); it != frames.rend(); ++it)
     {
-        result.push(frame);
+        result.push(**it);
     }
 
     assert(result.size() <= frameLimit);
@@ -3460,7 +3488,7 @@ void FunctionNode::GenerateIR(IRContext& context) const
             // If there is a ReturnNode in the function, use the location of the ReturnNode
             const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
             {
-                const ReturnNode* const returnNode = dynamic_cast<const ReturnNode*>(node);
+                const ReturnNode* const returnNode = kind_cast<const ReturnNode*>(node);
 
                 if (returnNode)
                 {
@@ -3628,7 +3656,7 @@ void FunctionNode::GenerateIR(IRContext& context) const
             context._program->_entryPoints.push_back(entryPoint);
         }
 
-        const NodeList* const parameters = dynamic_cast<const NodeList*>(_params);
+        const NodeList* const parameters = kind_cast<const NodeList*>(_params);
 
         const auto callback = [&](const AccessedRegister reg, const Type* const type)
         { bodyBlocks.first->_liveInReg.push_back(reg._registerIndex); };
@@ -3968,7 +3996,7 @@ void FunctionNode::GenerateInlineIR(IRContext& context, const std::string& objec
 void FunctionNode::AddParameterSymbols(IRContext& context,
                                        const std::vector<KnownValue>* const parameterKnownValues) const
 {
-    const NodeList* const parameters = dynamic_cast<const NodeList*>(_params);
+    const NodeList* const parameters = kind_cast<const NodeList*>(_params);
 
     const std::vector<const ParseTreeNode*>& children = parameters->Children();
 
@@ -3979,7 +4007,7 @@ void FunctionNode::AddParameterSymbols(IRContext& context,
 
     for (size_t i = 0; i < children.size(); i++)
     {
-        const DeclareNode* const parameter = dynamic_cast<const DeclareNode*>(children[i]);
+        const DeclareNode* const parameter = kind_cast<const DeclareNode*>(children[i]);
 
         // GenerateIR* will add parameters to the symbol table
         if (parameterKnownValues)
@@ -4084,11 +4112,11 @@ const AllocatedLeafRegister* FunctionNode::Instance::GetThreadCountOneRegister()
 
 const AllocatedRegister* FunctionNode::Instance::GetParameterRegisters(const size_t index) const
 {
-    const std::vector<const ParseTreeNode*>& parameters = dynamic_cast<const NodeList*>(_parent->_params)->Children();
+    const std::vector<const ParseTreeNode*>& parameters = kind_cast<const NodeList*>(_parent->_params)->Children();
 
     assert(index < parameters.size());
 
-    const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(parameters[index]);
+    const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(parameters[index]);
 
     return declareNode->GetRegisters(_objectName);
 }
@@ -4213,16 +4241,20 @@ const AllocatedRegister* DeclareNode::AllocateRegistersInternal(Program& program
     SourceLocation sourceLocation = {static_cast<size_t>(GetLocation()._fileIndex),
                                                static_cast<size_t>(GetLocation()._beginLine),
                                                static_cast<size_t>(GetLocation()._beginColumn)};
-    SourceVariable source(GetFlattenedName(), scopeName, GetDeclaredType()->GetName(),
-                                    GetDeclaredType()->GetBitWidth(), sourceLocation);
+    SourceVariable source(GetFlattenedName(), scopeName, type->GetName(), type->GetBitWidth(), sourceLocation);
     if (container)
     {
-        container->_members.push_back(
-            {GetFlattenedName(), GetDeclaredType()->GetName(), 0, GetDeclaredType()->GetBitWidth()});
+        container->_members.push_back({source._name, source._dataType, 0, source._bitSize});
         source._container = container;
     }
 
-    ObjectPath path = AppendToPath(containerPath, GetDeclaredName());
+    // Local registers do not keep their path
+    ObjectPath path;
+
+    if ((RegisterType::Local != registerType) || !instanceNamePrefix.empty())
+    {
+        path = AppendToPath(containerPath, GetDeclaredName());
+    }
 
     // For static objects, prepend the instance name to the container name
     if (!instanceNamePrefix.empty())
@@ -4325,7 +4357,7 @@ bool DeclareNode::ContainsClassType() const
 
     const auto visitCallback = [&containsClassType](const Type* const type)
     {
-        const ClassType* const classType = dynamic_cast<const ClassType*>(type);
+        const ClassType* const classType = kind_cast<const ClassType*>(type);
 
         if (classType != nullptr)
         {
@@ -4370,7 +4402,7 @@ void DeclareNode::GenerateIRImpl(IRContext& context, const KnownValue* inlineCal
 
         const auto callback = [&](const Type* const containedType)
         {
-            if (dynamic_cast<const StringType*>(containedType))
+            if (kind_cast<const StringType*>(containedType))
             {
                 result = true;
             }
@@ -4387,7 +4419,7 @@ void DeclareNode::GenerateIRImpl(IRContext& context, const KnownValue* inlineCal
 
         const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
         {
-            const VariableAccessNode* const var = dynamic_cast<const VariableAccessNode*>(node);
+            const VariableAccessNode* const var = kind_cast<const VariableAccessNode*>(node);
 
             if (var && !var->IsKnownConstInitializer())
             {
@@ -4461,7 +4493,7 @@ void DeclareNode::GenerateIRImpl(IRContext& context, const KnownValue* inlineCal
             // exceeding what OS supports and generate a runtime error.
             // This will make the generated RTL more readable when the same local static variable name is used in
             // multiple functions
-            const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(GetDeclaredType());
+            const MemoryType* const memoryType = kind_cast<const MemoryType*>(GetDeclaredType());
             std::ostringstream functionNamePrefix;
             if (memoryType == nullptr)
             {
@@ -4681,8 +4713,8 @@ void AssignNode::GenerateIR(IRContext& context) const
 
     const auto isCompileTimeAssignment = [](const ParseTreeNode* const node)
     {
-        const ReferenceType* const referenceType = dynamic_cast<const ReferenceType*>(node->GetType());
-        const FunctionType* const functionType = dynamic_cast<const FunctionType*>(node->GetType());
+        const ReferenceType* const referenceType = kind_cast<const ReferenceType*>(node->GetType());
+        const FunctionType* const functionType = kind_cast<const FunctionType*>(node->GetType());
 
         return (referenceType != nullptr) || (functionType != nullptr);
     };
@@ -4781,7 +4813,7 @@ void AssignNode::GenerateIR(IRContext& context) const
         // global variable, set the initialization value rather than emitting operations
         assert(_isGlobalInit);
 
-        const ClassType* const rhsClassType = dynamic_cast<const ClassType*>(_rhs->GetType());
+        const ClassType* const rhsClassType = kind_cast<const ClassType*>(_rhs->GetType());
 
         const DesignatedInitializerListNode* const rhsDesignatedInitializerList =
             dynamic_cast<const DesignatedInitializerListNode*>(_rhs);
@@ -4930,7 +4962,7 @@ std::string LValNode::GetObjectName(KnownValueContext& context, const std::strin
 
 void VariableAccessNode::CheckGlobalRestrictions(IRContext& context) const
 {
-    const GenerateIRVariableData variableData = context._typeContext.LookupSymbol(
+    const GenerateIRVariableData& variableData = context._typeContext.LookupSymbol(
         _scopedIdentifierNode->GetScope(), _scopedIdentifierNode->GetName(), _location);
 
     if (!variableData._isConst && (variableData._declarationScope == DeclareNode::DeclarationScope::Global) &&
@@ -4947,7 +4979,7 @@ const AllocatedRegister* VariableAccessNode::Load(IRContext& context) const
 {
     CheckGlobalRestrictions(context);
 
-    const GenerateIRVariableData variableData = context._typeContext.LookupSymbol(
+    const GenerateIRVariableData& variableData = context._typeContext.LookupSymbol(
         _scopedIdentifierNode->GetScope(), _scopedIdentifierNode->GetName(), _location);
 
     if (variableData._constantInitialValueNode)
@@ -4964,7 +4996,7 @@ void VariableAccessNode::Store(IRContext& context, const StoreCallback& storeCal
 {
     CheckGlobalRestrictions(context);
 
-    const GenerateIRVariableData variableData = context._typeContext.LookupSymbol(
+    const GenerateIRVariableData& variableData = context._typeContext.LookupSymbol(
         _scopedIdentifierNode->GetScope(), _scopedIdentifierNode->GetName(), _location);
 
     if (!_isKnownConstInitialSet)
@@ -4980,7 +5012,7 @@ void VariableAccessNode::Store(IRContext& context, const StoreCallback& storeCal
     }
 
     const ReferenceType* const referenceType =
-        dynamic_cast<const ReferenceType*>(variableData._allocatedRegisters->GetType());
+        kind_cast<const ReferenceType*>(variableData._allocatedRegisters->GetType());
 
     const AllocatedRegister* containerRegisters = variableData._allocatedRegisters;
 
@@ -4991,7 +5023,7 @@ void VariableAccessNode::Store(IRContext& context, const StoreCallback& storeCal
         const std::string objectName = g_compiler->GetFunctionInstanceEnumerator().GetReferencedObject(
             this, context._functionInstanceStack.back());
 
-        const ClassType* const referencedClassType = dynamic_cast<const ClassType*>(referenceType->_referencedType);
+        const ClassType* const referencedClassType = kind_cast<const ClassType*>(referenceType->_referencedType);
         assert(referencedClassType);
 
         containerRegisters = referencedClassType->GetRegistersForObject(objectName);
@@ -5002,7 +5034,7 @@ void VariableAccessNode::Store(IRContext& context, const StoreCallback& storeCal
 
 void VariableAccessNode::Initialize(IRContext& context, const ParseTreeNode* const rhs) const
 {
-    const GenerateIRVariableData variableData = context._typeContext.LookupSymbol(
+    const GenerateIRVariableData& variableData = context._typeContext.LookupSymbol(
         _scopedIdentifierNode->GetScope(), _scopedIdentifierNode->GetName(), _location);
 
     variableData._allocatedRegisters->Initialize(context, rhs);
@@ -5035,7 +5067,7 @@ std::string VariableAccessNode::GetObjectName(KnownValueContext& context, const 
 {
     std::string result = _scopedIdentifierNode->GetName();
 
-    if (dynamic_cast<const ReferenceType*>(GetType()))
+    if (kind_cast<const ReferenceType*>(GetType()))
     {
         // Change from reference variable name ("this") to name of referenced object
         result = resolveReferenceCallback(result);
@@ -5110,7 +5142,7 @@ void EmitStoreMemory(IRContext& context, const MemoryType* const memoryType,
 
 void ArrayAccessNode::Store(IRContext& context, const StoreCallback& storeCallbackIn) const
 {
-    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(_array->GetType());
+    const MemoryType* const memoryType = kind_cast<const MemoryType*>(_array->GetType());
 
     if (memoryType)
     {
@@ -5272,7 +5304,7 @@ const AllocatedRegister* ArrayAccessNode::Load(IRContext& context) const
 
     const ArrayTypeBase* const arrayType = dynamic_cast<const ArrayTypeBase*>(_array->GetType());
 
-    const ClassType* const classType = dynamic_cast<const ClassType*>(arrayType->_elementType);
+    const ClassType* const classType = kind_cast<const ClassType*>(arrayType->_elementType);
 
     if (classType)
     {
@@ -5291,7 +5323,7 @@ const AllocatedRegister* ArrayAccessNode::Load(IRContext& context) const
     }
     else
     {
-        const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(_array->GetType());
+        const MemoryType* const memoryType = kind_cast<const MemoryType*>(_array->GetType());
 
         if (memoryType)
         {
@@ -5328,7 +5360,7 @@ void EmitLoadMemory(IRContext& context, const AllocatedRegister* const destRegis
     // Add the index
     op._src.push_back(indexRegister->GetAccessedRegister());
 
-    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(memoryRegister->GetType());
+    const MemoryType* const memoryType = kind_cast<const MemoryType*>(memoryRegister->GetType());
 
     // Predicated loads matter because if the predicate is false:
     //   - On non-replicated memory, an unnecessary load might unnecessarily compete with a load from another call site
@@ -5393,7 +5425,7 @@ void EmitLoadMemory(IRContext& context, const AllocatedRegister* const destRegis
 // before the atomic block
 const AllocatedLeafRegister* ArrayAccessNode::EvaluateIndexExpression(IRContext& context) const
 {
-    const VariableAccessNode* const variableAccessNode = dynamic_cast<const VariableAccessNode*>(_indexNode);
+    const VariableAccessNode* const variableAccessNode = kind_cast<const VariableAccessNode*>(_indexNode);
 
     if (variableAccessNode)
     {
@@ -5414,7 +5446,7 @@ const AllocatedRegister* ArrayAccessNode::Load_Memory(IRContext& context) const
     // Evaluate the index into a register
     const AllocatedLeafRegister* const indexRegister = EvaluateIndexExpression(context);
 
-    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(_array->GetType());
+    const MemoryType* const memoryType = kind_cast<const MemoryType*>(_array->GetType());
 
     // Allocate destination registers of the same type as the memory element
     // This handles the case where the array elements are integers, and the language allows implicit bit-width
@@ -5500,7 +5532,7 @@ size_t ArrayAccessNode::GetIndexRegister(IRContext& context, const IndexAccessMo
 {
     assert(!IsIndexKnown(context));
 
-    const LeafType* const indexLeafType = dynamic_cast<const LeafType*>(_indexNode->GetType());
+    const LeafType* const indexLeafType = kind_cast<const LeafType*>(_indexNode->GetType());
 
     const bool isSigned = indexLeafType->_baseType == BaseType::Int;
 
@@ -5658,7 +5690,7 @@ bool ArrayAccessNode::SupportsPartialWrites() const { return !IsMemory(); }
 // Partial writes to memories do not make sense
 bool ArrayAccessNode::IsMemory() const
 {
-    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(_array->GetType());
+    const MemoryType* const memoryType = kind_cast<const MemoryType*>(_array->GetType());
 
     return memoryType != nullptr;
 }
@@ -5695,7 +5727,7 @@ void UnaryOpNode::GenerateIR(IRContext& context) const
         entry._registerIndex = childRegister->GetAccessedRegister()._registerIndex;
         entry._str = _expression->PrettyPrint();
         entry._inverting = tracker._conditionCoverageFlags._inverting;
-        entry._callNode = (bool)(dynamic_cast<const CallNode*>(_expression));
+        entry._callNode = (bool)(kind_cast<const CallNode*>(_expression));
         tracker._conditionCoverageLeafCondition = entry;
     }
 
@@ -5732,7 +5764,7 @@ void UnaryOpNode::GenerateIR(IRContext& context) const
     {
         assert(_opType == ParseTreeUnaryOpTypeNegate);
 
-        const FloatType* const expressionFloatType = dynamic_cast<const FloatType*>(_expression->GetType());
+        const FloatType* const expressionFloatType = kind_cast<const FloatType*>(_expression->GetType());
 
         if (expressionFloatType)
         {
@@ -5755,7 +5787,7 @@ void UnaryOpNode::GenerateIR(IRContext& context) const
         }
         else
         {
-            const LeafType* const expressionType = dynamic_cast<const LeafType*>(_expression->GetType());
+            const LeafType* const expressionType = kind_cast<const LeafType*>(_expression->GetType());
 
             const LeafType* const signedExpressionType = ToSigned(expressionType, _location);
 
@@ -5831,11 +5863,11 @@ KnownValue UnaryOpNode::TryGetKnownValueImpl(KnownValueContext& context) const
 
     const KnownValue childValue = _expression->TryGetKnownValue(context, expressionType);
 
-    const LeafType* const leafExpressionType = dynamic_cast<const LeafType*>(expressionType);
+    const LeafType* const leafExpressionType = kind_cast<const LeafType*>(expressionType);
 
-    const BoolType* const boolExpressionType = dynamic_cast<const BoolType*>(expressionType);
+    const BoolType* const boolExpressionType = kind_cast<const BoolType*>(expressionType);
 
-    const FloatType* const floatExpressionType = dynamic_cast<const FloatType*>(expressionType);
+    const FloatType* const floatExpressionType = kind_cast<const FloatType*>(expressionType);
 
     KnownValue result;
 
@@ -5893,10 +5925,10 @@ void MuxOpNode::GenerateIR(IRContext& context) const
     }
 
     const std::vector<const ParseTreeNode*>& childExpressions =
-        dynamic_cast<const NodeList*>(_expressionList)->Children();
+        kind_cast<const NodeList*>(_expressionList)->Children();
 
     // Determine if mux predicate is an EnumType
-    const EnumType* enumType = dynamic_cast<const EnumType*>(_predicate->GetType());
+    const EnumType* enumType = kind_cast<const EnumType*>(_predicate->GetType());
 
     const size_t numMuxCaseValues = (enumType != nullptr) ? enumType->_constants.size() : childExpressions.size();
 
@@ -5996,7 +6028,7 @@ KnownValue MuxOpNode::TryGetKnownValueImpl(KnownValueContext& context) const
         const size_t index = MpToSizeT(predicateValue._intVal);
 
         const std::vector<const ParseTreeNode*>& expressionList =
-            dynamic_cast<const NodeList*>(_expressionList)->Children();
+            kind_cast<const NodeList*>(_expressionList)->Children();
 
         const ParseTreeNode* const expression = expressionList[index];
 
@@ -6008,9 +6040,9 @@ KnownValue MuxOpNode::TryGetKnownValueImpl(KnownValueContext& context) const
 
 bool BinaryOpNode::IsFloatOperation() const
 {
-    const FloatType* const lhsFloatType = dynamic_cast<const FloatType*>(_lhs->GetType());
+    const FloatType* const lhsFloatType = kind_cast<const FloatType*>(_lhs->GetType());
 
-    const FloatType* const rhsFloatType = dynamic_cast<const FloatType*>(_rhs->GetType());
+    const FloatType* const rhsFloatType = kind_cast<const FloatType*>(_rhs->GetType());
 
     return lhsFloatType && rhsFloatType;
 }
@@ -6090,7 +6122,7 @@ void GenerateIntegerMultConstant(IRContext& context, const mp_int& knownValue, c
                                  const Location& location)
 {
     const bool knownValueSigned = knownValueType->_baseType == BaseType::Int;
-    const bool otherValueSigned = dynamic_cast<const LeafType*>(otherValue->GetType())->_baseType == BaseType::Int;
+    const bool otherValueSigned = kind_cast<const LeafType*>(otherValue->GetType())->_baseType == BaseType::Int;
 
     const size_t otherWidth = otherValue->GetType()->GetBitWidth();
 
@@ -6274,7 +6306,7 @@ const AllocatedRegister* IntegerMultExtend(IRContext& context, const AllocatedRe
     Program& program = *(context._program);
 
     // Allocate a result register that is 1 bit wider than the source
-    const LeafType* const srcType = dynamic_cast<const LeafType*>(srcReg->GetType());
+    const LeafType* const srcType = kind_cast<const LeafType*>(srcReg->GetType());
 
     const LeafType* const resultType = g_compiler->GetLeafType(srcType->_baseType, resultWidth, location);
 
@@ -6349,8 +6381,8 @@ void GenerateIntegerMultParameterized(
 {
     Program& program = *(context._program);
 
-    const bool lhsSigned = (dynamic_cast<const LeafType*>(lhsRegister->GetType())->_baseType == BaseType::Int);
-    const bool rhsSigned = (dynamic_cast<const LeafType*>(rhsRegister->GetType())->_baseType == BaseType::Int);
+    const bool lhsSigned = (kind_cast<const LeafType*>(lhsRegister->GetType())->_baseType == BaseType::Int);
+    const bool rhsSigned = (kind_cast<const LeafType*>(rhsRegister->GetType())->_baseType == BaseType::Int);
 
     const bool eitherOperandSigned = lhsSigned || rhsSigned;
 
@@ -6601,8 +6633,8 @@ void GenerateIntegerMult(IRContext& context, const BinaryOpNode* const binaryOpN
             srcOperands.push_back(lhsRegister);
             srcOperands.push_back(rhsRegister);
 
-            const bool lhsSigned = (dynamic_cast<const LeafType*>(lhsRegister->GetType())->_baseType == BaseType::Int);
-            const bool rhsSigned = (dynamic_cast<const LeafType*>(rhsRegister->GetType())->_baseType == BaseType::Int);
+            const bool lhsSigned = (kind_cast<const LeafType*>(lhsRegister->GetType())->_baseType == BaseType::Int);
+            const bool rhsSigned = (kind_cast<const LeafType*>(rhsRegister->GetType())->_baseType == BaseType::Int);
 
             emitMult(context._writtenRegisters, srcOperands, nullptr, {lhsSigned, rhsSigned});
         }
@@ -6881,7 +6913,7 @@ void BinaryOpNode::GenerateIR(IRContext& context) const
                     nodeString = node->PrettyPrint();
                     registerIndex = registers[i]->GetAccessedRegister()._registerIndex;
                     inverting = tracker->_conditionCoverageFlags._inverting;
-                    callNode = (bool)(dynamic_cast<const CallNode*>(node));
+                    callNode = (bool)(kind_cast<const CallNode*>(node));
                 }
 
                 const bool hasNonMaskingCondition = (tracker->_nonMaskingConditionStack.size() != 0);
@@ -7009,8 +7041,8 @@ void BinaryOpNode::GenerateIR(IRContext& context) const
         }
         else if (ParseTreeBinaryOpTypeMul == _opType)
         {
-            const LeafType* const lhsType = dynamic_cast<const LeafType*>(nodes[0]->GetType());
-            const LeafType* const rhsType = dynamic_cast<const LeafType*>(nodes[1]->GetType());
+            const LeafType* const lhsType = kind_cast<const LeafType*>(nodes[0]->GetType());
+            const LeafType* const rhsType = kind_cast<const LeafType*>(nodes[1]->GetType());
 
             if ((knownValues[0]._type == KnownValueType::Int) || (knownValues[1]._type == KnownValueType::Int))
             {
@@ -7019,7 +7051,7 @@ void BinaryOpNode::GenerateIR(IRContext& context) const
 
                 const KnownValue knownValue = knownValues[knownValueIndex];
 
-                const LeafType* const knownValueType = dynamic_cast<const LeafType*>(nodes[knownValueIndex]->GetType());
+                const LeafType* const knownValueType = kind_cast<const LeafType*>(nodes[knownValueIndex]->GetType());
 
                 const AllocatedLeafRegister* const otherValue = registers[1 - knownValueIndex];
 
@@ -7049,7 +7081,7 @@ void BinaryOpNode::GenerateIR(IRContext& context) const
             case ParseTreeBinaryOpTypeDiv:
                 if ((knownValues[1]._type == KnownValueType::Int) && IsPow2(knownValues[1]._intVal))
                 {
-                    const LeafType* const lhsLeafType = dynamic_cast<const LeafType*>(_lhs->GetType());
+                    const LeafType* const lhsLeafType = kind_cast<const LeafType*>(_lhs->GetType());
                     assert(lhsLeafType);
 
                     AccessedRegister shiftSrcReg = registers[0]->GetAccessedRegister();
@@ -7162,7 +7194,7 @@ void BinaryOpNode::GenerateIR(IRContext& context) const
                 if ((knownValues[1]._type == KnownValueType::Int) && IsPow2(knownValues[1]._intVal) &&
                     (knownValues[1]._intVal > 0))
                 {
-                    const LeafType* const lhsLeafType = dynamic_cast<const LeafType*>(_lhs->GetType());
+                    const LeafType* const lhsLeafType = kind_cast<const LeafType*>(_lhs->GetType());
                     assert(lhsLeafType);
 
                     if (BaseType::Int == lhsLeafType->_baseType)
@@ -8598,7 +8630,7 @@ void UnrolledForLoopNode::GenerateIR(IRContext& context) const
             << "`static for` loop bound is not known by the compiler";
     }
 
-    const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(_declareNode);
+    const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(_declareNode);
 
     const std::string& inductionVariableName = declareNode->GetDeclaredName();
 
@@ -8961,7 +8993,7 @@ void CastNode::GenerateIR(IRContext& context) const
 
     // Check if _value should be saved as a leaf condition for condition coverage
     const bool saveLeafCondition = SaveLeafCondition(context, _value->IsConditionCoverageLeaf());
-    const CallNode* const callNode = dynamic_cast<const CallNode*>(_value);
+    const CallNode* const callNode = kind_cast<const CallNode*>(_value);
 
     if (IsLeafType(destType) && IsLeafType(sourceType))
     {
@@ -10811,7 +10843,7 @@ void CallNode::GenerateIR(IRContext& context) const
         }
 
         // Lookup information about the called function instance
-        const std::vector<const ParseTreeNode*>& args = dynamic_cast<const NodeList*>(_args)->Children();
+        const std::vector<const ParseTreeNode*>& args = kind_cast<const NodeList*>(_args)->Children();
 
         if (isExternalFixedLatency)
         {
@@ -11299,7 +11331,7 @@ void CallNode::GenerateIR(IRContext& context) const
 
 CallModifiers CallNode::GetCallParams(IRContext& context) const
 {
-    const std::vector<const ParseTreeNode*>& modifiers = dynamic_cast<const NodeList*>(_modifiers)->Children();
+    const std::vector<const ParseTreeNode*>& modifiers = kind_cast<const NodeList*>(_modifiers)->Children();
 
     CallModifiers params = {};
 
@@ -11336,7 +11368,7 @@ void CallNode::GenerateAssert(IRContext& context) const
     PushPopIsInSimAssert pushPopIsInSimAssert(context);
 
     // Evaluate the assertion expression into a register
-    const std::vector<const ParseTreeNode*>& args = dynamic_cast<const NodeList*>(_args)->Children();
+    const std::vector<const ParseTreeNode*>& args = kind_cast<const NodeList*>(_args)->Children();
     assert(args.size() == 1);
 
     const AllocatedLeafRegister* const conditionRegister =
@@ -11378,7 +11410,7 @@ void CallNode::GenerateStringCount(IRContext& context) const
 
 void CallNode::GenerateAssertStringEqual(IRContext& context) const
 {
-    const std::vector<const ParseTreeNode*>& args = dynamic_cast<const NodeList*>(_args)->Children();
+    const std::vector<const ParseTreeNode*>& args = kind_cast<const NodeList*>(_args)->Children();
     assert(args.size() == 2);
 
     Operation op = {};
@@ -11419,7 +11451,7 @@ void CallNode::GenerateAssertStringEqual(IRContext& context) const
 
 void CallNode::GeneratePrint(IRContext& context) const
 {
-    const std::vector<const ParseTreeNode*>& args = dynamic_cast<const NodeList*>(_args)->Children();
+    const std::vector<const ParseTreeNode*>& args = kind_cast<const NodeList*>(_args)->Children();
     assert(args.size() >= 1);
 
     Operation op = {};
@@ -11515,7 +11547,7 @@ void CallNode::GeneratePrint(IRContext& context) const
 
 void CallNode::GenerateDebugView(IRContext& context) const
 {
-    const std::vector<const ParseTreeNode*>& args = dynamic_cast<const NodeList*>(_args)->Children();
+    const std::vector<const ParseTreeNode*>& args = kind_cast<const NodeList*>(_args)->Children();
 
     assert(!args.empty());
 
@@ -11588,7 +11620,7 @@ void StructUnionNode::GenerateIR(IRContext& context) const {}
 const AllocatedRegister* MemberAccessNode::GetRegisterFromContainer(IRContext& context,
                                                                     const AllocatedRegister* const inputContainer) const
 {
-    const ReferenceType* const containerReferenceType = dynamic_cast<const ReferenceType*>(inputContainer->GetType());
+    const ReferenceType* const containerReferenceType = kind_cast<const ReferenceType*>(inputContainer->GetType());
 
     const AllocatedStructRegister* const containerRegisters =
         dynamic_cast<const AllocatedStructRegister*>(inputContainer);
@@ -11611,7 +11643,7 @@ const AllocatedRegister* MemberAccessNode::GetRegisterFromContainer(IRContext& c
 // then partial writes are not supported
 bool MemberAccessNode::SupportsPartialWrites() const
 {
-    const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(_container->GetType());
+    const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(_container->GetType());
 
     const bool isUnion = structUnionType && (structUnionType->_type == ContainerType::Union);
 
@@ -11627,7 +11659,7 @@ bool MemberAccessNode::SupportsPartialWrites() const
 
 bool MemberAccessNode::ContainerIsUnion() const
 {
-    const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(_container->GetType());
+    const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(_container->GetType());
 
     const bool isUnion = structUnionType && (structUnionType->_type == ContainerType::Union);
 
@@ -11642,18 +11674,18 @@ const AllocatedRegister* MemberAccessNode::Load(IRContext& context) const
     const AllocatedRegister* const containerRegisters = dynamic_cast<const LValNode*>(_container)->Load(context);
 
     const ReferenceType* const containerReferenceType =
-        dynamic_cast<const ReferenceType*>(containerRegisters->GetType());
+        kind_cast<const ReferenceType*>(containerRegisters->GetType());
 
     if (containerReferenceType)
     {
-        const VariableAccessNode* const van = dynamic_cast<const VariableAccessNode*>(_container);
+        const VariableAccessNode* const van = kind_cast<const VariableAccessNode*>(_container);
         assert(van);
 
         const std::string objectName =
             g_compiler->GetFunctionInstanceEnumerator().GetReferencedObject(van, context._functionInstanceStack.back());
 
         const ClassType* const referencedClassType =
-            dynamic_cast<const ClassType*>(containerReferenceType->_referencedType);
+            kind_cast<const ClassType*>(containerReferenceType->_referencedType);
         assert(referencedClassType);
 
         return referencedClassType->GetRegistersForMember(objectName, _containedName, _location);
@@ -11875,7 +11907,7 @@ void ClassNode::GenerateIR(IRContext& context) const
         PushPopObjectNameStack pushObjectName(context, objectName);
 
         // Push the class type onto the stack
-        PushPopClassType pushClassType(context, dynamic_cast<const ClassType*>(GetType()));
+        PushPopClassType pushClassType(context, kind_cast<const ClassType*>(GetType()));
 
         // Initialize function nodes associated with callbacks
         // contained within the export class being compiled
@@ -11953,7 +11985,7 @@ void ClassNode::GenerateIR(IRContext& context) const
             pushPopExternalClassInstanceStack = std::make_unique<PushPopExternalClassInstanceStack>(context, &irModule);
         }
 
-        const std::vector<const ParseTreeNode*>& memberNodes = dynamic_cast<const NodeList*>(_members)->Children();
+        const std::vector<const ParseTreeNode*>& memberNodes = kind_cast<const NodeList*>(_members)->Children();
 
         for (const ParseTreeNode* const member : memberNodes)
         {
@@ -11983,9 +12015,9 @@ void ClassNode::CreateCallbacksHelper(const ParseTreeFunctionModifier modifier, 
     // Search for callbacks within this class
     const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
     {
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
-        if (declareNode && dynamic_cast<const FunctionType*>(declareNode->GetDeclaredType()))
+        if (declareNode && kind_cast<const FunctionType*>(declareNode->GetDeclaredType()))
         {
             if (declareNode->GetAssignNode())
             {
@@ -12118,7 +12150,7 @@ void SwitchNode::GenerateIR(IRContext& context) const
         dynamic_cast<const AllocatedLeafRegister*>(EvaluateExpression(context, _testExpression));
 
     // Compare the test expression to each case statement
-    const std::vector<const ParseTreeNode*>& switchBlocks = dynamic_cast<const NodeList*>(_blockList)->Children();
+    const std::vector<const ParseTreeNode*>& switchBlocks = kind_cast<const NodeList*>(_blockList)->Children();
 
     std::vector<AccessedRegister> conditionRegisters;
 
@@ -12197,7 +12229,7 @@ void SwitchNode::GenerateIR(IRContext& context) const
     assert(conditionRegisters.size() == switchBlocks.size());
 
     // Given the width of the test expression, compute the maximum number of possible switch blocks
-    const size_t maxSwitchBlocks = 1ull << dynamic_cast<const LeafType*>(_testExpression->GetType())->_width;
+    const size_t maxSwitchBlocks = 1ull << kind_cast<const LeafType*>(_testExpression->GetType())->_width;
 
     // Evaluate the inverse condition for the default block
     // (false means that no other block was taken)
@@ -12341,7 +12373,7 @@ void StageNode::GenerateIR(IRContext& context) const
 
 void ConcatNode::GenerateIR(IRContext& context) const
 {
-    const std::vector<const ParseTreeNode*>& elements = dynamic_cast<const NodeList*>(_elements)->Children();
+    const std::vector<const ParseTreeNode*>& elements = kind_cast<const NodeList*>(_elements)->Children();
 
     // Allocate a register to hold the result
     const AllocatedRegister* const resultReg =
@@ -12451,7 +12483,7 @@ void InlineExternalModuleNode::GenerateIR(IRContext& context) const
                 << "Fixed-latency extern methods cannot have composite return types";
         }
 
-        const std::vector<const ParseTreeNode*>& params = dynamic_cast<const NodeList*>(_paramsNode)->Children();
+        const std::vector<const ParseTreeNode*>& params = kind_cast<const NodeList*>(_paramsNode)->Children();
 
         for (const ParseTreeNode* const param : params)
         {
@@ -12502,7 +12534,7 @@ void ExportTypeNode::GenerateIR(IRContext& context) const
     // Exported classes are not added to the listed of exported types
     // Instead exported classes are handled at a higher level
     // by treating each exported class as a separate compilation unit.
-    if (dynamic_cast<const ClassType*>(type) == nullptr)
+    if (kind_cast<const ClassType*>(type) == nullptr)
     {
         ExportTypeHelper(*context._program, _typeNode, type, ExportTypeBehavior::Default);
     }
@@ -12534,7 +12566,7 @@ void InitializerListNode::GenerateIR(IRContext& context) const
     const AllocatedLeafRegister* const destLeafRegisters =
         dynamic_cast<const AllocatedLeafRegister*>(context._writtenRegisters);
 
-    const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(GetType());
+    const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(GetType());
 
     std::vector<const AllocatedRegister*> destRegisters;
 
@@ -12616,7 +12648,7 @@ void InitializerListNode::GenerateIR(IRContext& context) const
 // all bits are concatenated
 mp_int BaseInitializerListNode::GetFlatValue(IRContext& context) const
 {
-    const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(GetType());
+    const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(GetType());
     const ArrayTypeBase* const arrayType = dynamic_cast<const ArrayTypeBase*>(GetType());
 
     // This covers the case of an empty initializer list
@@ -14230,7 +14262,7 @@ SetOperationLocation::SetOperationLocation(OperationList& ops, const Location& l
     _locations.insert(LocationToFileAndLineNumber(location));
 }
 
-SetOperationLocation::SetOperationLocation(OperationList& ops, const std::set<FileAndLineNumber>& locations)
+SetOperationLocation::SetOperationLocation(OperationList& ops, const LocationSet& locations)
     : _context(nullptr), _startBlock(nullptr), _ops(ops), _beginSize(ops.size())
 {
     _locations = locations;

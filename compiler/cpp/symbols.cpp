@@ -499,14 +499,14 @@ uint64_t CreateDebugSymbols(const std::string& fileName, const Program& program,
             pipelineRegisterNames.push_back(GetRegisterName(reg, regDesc));
         }
 
-        const std::string& name = regDesc._sourceVariable._name;
-        const std::string& scope = regDesc._sourceVariable._scope;
-        const std::string& dataType = regDesc._sourceVariable._dataType;
+        const std::string& name = regDesc._sourceVariable->_name;
+        const std::string& scope = regDesc._sourceVariable->_scope;
+        const std::string& dataType = regDesc._sourceVariable->_dataType;
         const size_t bitSize = regDesc._sourceVariable._bitSize;
-        const SourceLocation& declaredLocation = regDesc._sourceVariable._declaredLocation;
+        const SourceLocation& declaredLocation = regDesc._sourceVariable->_declaredLocation;
 
         const std::string& containingObjectName =
-            (regDesc._sourceVariable._container) ? regDesc._sourceVariable._container->_scope : "";
+            (regDesc._sourceVariable->_container) ? regDesc._sourceVariable->_container->_scope : "";
 
         if (pipelineRegisters.empty())
         {

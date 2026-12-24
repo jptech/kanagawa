@@ -320,9 +320,9 @@ const Type* Compiler::GetNamedType(const Scope& implicitScope, const Scope& expl
                                    const Location& location)
 {
     // Search through all possible namespaces
-    const std::list<Scope> searchList = GetScopeSearchList(implicitScope, explicitScope);
+    Scope combinedScope = explicitScope.empty() ? implicitScope : explicitScope;
 
-    for (const Scope& combinedScope : searchList)
+    do
     {
         const std::string combinedName = FlattenScopeAndAppendName(combinedScope, name);
 
@@ -332,7 +332,7 @@ const Type* Compiler::GetNamedType(const Scope& implicitScope, const Scope& expl
         {
             return it->second;
         }
-    }
+    } while (explicitScope.empty() && MoveToOuterScope(combinedScope));
 
     // This case occurs for external template classes with no instances
     // Because the named typed is referened by ExternNode
@@ -354,9 +354,9 @@ Scope Compiler::GetFlatFunctionScope(const Scope& callSiteScope, const Scope& ex
     const FunctionDescMap& functionDescMap = _functionDescMaps[GetGlobalClassType()];
 
     // Search through all posibilities
-    const std::list<Scope> searchList = GetScopeSearchList(callSiteScope, explicitScope);
+    Scope combinedScope = explicitScope.empty() ? callSiteScope : explicitScope;
 
-    for (const Scope& combinedScope : searchList)
+    do
     {
         const std::string combinedName = FlattenScopeAndAppendName(combinedScope, functionName);
 
@@ -364,7 +364,7 @@ Scope Compiler::GetFlatFunctionScope(const Scope& callSiteScope, const Scope& ex
         {
             return combinedScope;
         }
-    }
+    } while (explicitScope.empty() && MoveToOuterScope(combinedScope));
 
     // Check for an extern function that is generated to implement
     // callbacks from an exported class
@@ -379,22 +379,35 @@ Scope Compiler::GetFlatFunctionScope(const Scope& callSiteScope, const Scope& ex
     throw std::runtime_error("Undefined function");
 }
 
-FunctionDesc Compiler::GetFunctionDesc(const ClassType* const classType, const Scope& scope, const std::string& name,
-                                       const Location& location)
+const FunctionDesc* Compiler::TryGetRegisteredFunctionDesc(const ClassType* const classType, const Scope& scope,
+                                                           const std::string& name) const
 {
     // Global functions use GetGlobalClassType()
     assert(classType);
 
+    const auto mapIt = _functionDescMaps.find(classType);
+
+    if (mapIt == _functionDescMaps.end())
+    {
+        return nullptr;
+    }
+
     // combine name with scope
-    const std::string combinedName = FlattenScopeAndAppendFunctionName(classType, scope, name);
+    const auto it = mapIt->second.find(FlattenScopeAndAppendFunctionName(classType, scope, name));
 
-    FunctionDescMap& functionDescMap = _functionDescMaps[classType];
+    return (it == mapIt->second.end()) ? nullptr : &it->second;
+}
 
-    const auto it = functionDescMap.find(combinedName);
-
+FunctionDesc Compiler::GetFunctionDesc(const ClassType* const classType, const Scope& scope, const std::string& name,
+                                       const Location& location)
+{
     FunctionDesc result = {};
 
-    if (it == functionDescMap.end())
+    if (const FunctionDesc* const registeredDesc = TryGetRegisteredFunctionDesc(classType, scope, name))
+    {
+        result = *registeredDesc;
+    }
+    else
     {
         // Check to see if name represents a callback
         const Type* const callbackType = classType->GetCallbackType(scope, name);
@@ -423,14 +436,11 @@ FunctionDesc Compiler::GetFunctionDesc(const ClassType* const classType, const S
         }
         else
         {
-            ErrorStream(location, CompileError::UnknownFunction) << "Undefined function: " << combinedName;
+            ErrorStream(location, CompileError::UnknownFunction)
+                << "Undefined function: " << FlattenScopeAndAppendFunctionName(classType, scope, name);
 
             result._returnType = GetVoidType();
         }
-    }
-    else
-    {
-        result = it->second;
     }
 
     return result;
@@ -607,7 +617,7 @@ void Compiler::RegisterObjects(const CompiledModule& moduleToCompile)
 {
     const ClassType* const topLevelClass =
         moduleToCompile._isDefaultPass ? _globalClassType
-                                       : dynamic_cast<const ClassType*>(moduleToCompile._classNodeToCompile->GetType());
+                                       : kind_cast<const ClassType*>(moduleToCompile._classNodeToCompile->GetType());
 
     const std::string topLevelObjectName =
         moduleToCompile._isDefaultPass ? g_globalObjectName : moduleToCompile._placeholderObjectName;
@@ -626,7 +636,7 @@ void Compiler::RegisterObjects(const CompiledModule& moduleToCompile)
         // Register global objects declared in the code
         for (ParseTreeNode* const node : _parseTreeNodes)
         {
-            const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+            const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
             if (declareNode)
             {
@@ -652,7 +662,7 @@ void SortExportedTypes(Program& program)
     program._exportedTypes.clear();
 
     // Used to avoid iterating into exported classes
-    const auto isClassType = [](const Type* const t) { return dynamic_cast<const ClassType*>(t) != nullptr; };
+    const auto isClassType = [](const Type* const t) { return kind_cast<const ClassType*>(t) != nullptr; };
 
     while (!remainingTypes.empty())
     {
@@ -1096,7 +1106,7 @@ const Program* Compiler::GenerateIR(const CompiledModule& moduleToCompile)
     // Generate IR for return statements
     for (ParseTreeNode* const node : _parseTreeNodes)
     {
-        ReturnNode* const returnNode = dynamic_cast<ReturnNode*>(node);
+        ReturnNode* const returnNode = kind_cast<ReturnNode*>(node);
 
         if (returnNode)
         {
@@ -1112,7 +1122,7 @@ const Program* Compiler::GenerateIR(const CompiledModule& moduleToCompile)
     // Link call sites to target basic blocks
     for (ParseTreeNode* node : _parseTreeNodes)
     {
-        CallNode* const call = dynamic_cast<CallNode*>(node);
+        CallNode* const call = kind_cast<CallNode*>(node);
 
         if (call)
         {
@@ -1456,10 +1466,10 @@ void Compiler::DeviceCapabilityCheck()
             // Check for ECC memories on devices that do not support ECC
             if (!GetCodeGenDeviceConfig()._eccMemorySupport)
             {
-                const auto declareNode = dynamic_cast<const DeclareNode*>(node);
+                const auto declareNode = kind_cast<const DeclareNode*>(node);
                 if (nullptr != declareNode)
                 {
-                    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(declareNode->GetDeclaredType());
+                    const MemoryType* const memoryType = kind_cast<const MemoryType*>(declareNode->GetDeclaredType());
 
                     if (memoryType && (ParseTreeMemoryTypeEcc == memoryType->GetMemoryType()))
                     {
@@ -1471,10 +1481,10 @@ void Compiler::DeviceCapabilityCheck()
             }
             if (!GetCodeGenDeviceConfig()._quadPortRamSupport)
             {
-                const auto declareNode = dynamic_cast<const DeclareNode*>(node);
+                const auto declareNode = kind_cast<const DeclareNode*>(node);
                 if (nullptr != declareNode)
                 {
-                    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(declareNode->GetDeclaredType());
+                    const MemoryType* const memoryType = kind_cast<const MemoryType*>(declareNode->GetDeclaredType());
 
                     if (memoryType && (ParseTreeMemoryTypeQuadPort == memoryType->GetMemoryType()))
                     {
@@ -1643,13 +1653,13 @@ void Compiler::FindModifiedParameters()
 
     const auto visitCallback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& visitChildren)
     {
-        const AssignNode* const assignNode = dynamic_cast<const AssignNode*>(node);
+        const AssignNode* const assignNode = kind_cast<const AssignNode*>(node);
 
         if (assignNode && !assignNode->IsInitialAssignment())
         {
             // This assignment is modifying the value of a variable
             const VariableAccessNode* const variableAccessNode =
-                dynamic_cast<const VariableAccessNode*>(assignNode->GetLhs());
+                kind_cast<const VariableAccessNode*>(assignNode->GetLhs());
 
             if (variableAccessNode)
             {
@@ -1691,7 +1701,7 @@ void Compiler::ExternalizeClasses()
 {
     for (ParseTreeNode* const node : _parseTreeNodes)
     {
-        ClassNode* const classNode = dynamic_cast<ClassNode*>(node);
+        ClassNode* const classNode = kind_cast<ClassNode*>(node);
 
         if (classNode && classNode->IsExternal())
         {
@@ -1722,9 +1732,9 @@ void Compiler::RenameStaticLocals()
 
     const auto visitCallback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& visitChildren)
     {
-        const FunctionNode* const functionNode = dynamic_cast<const FunctionNode*>(node);
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
-        const VariableAccessNode* const variableAccessNode = dynamic_cast<const VariableAccessNode*>(node);
+        const FunctionNode* const functionNode = kind_cast<const FunctionNode*>(node);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
+        const VariableAccessNode* const variableAccessNode = kind_cast<const VariableAccessNode*>(node);
 
         const auto checkRename = [&](const std::string& name) -> boost::optional<std::string>
         {
@@ -1839,11 +1849,11 @@ void Compiler::ReorderDeclarations()
 
     const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
     {
-        const FunctionNode* const functionNode = dynamic_cast<const FunctionNode*>(node);
-        const ClassNode* const classNode = dynamic_cast<const ClassNode*>(node);
-        const NodeList* const nodeList = dynamic_cast<const NodeList*>(node);
-        const NamespaceNode* const namespaceNode = dynamic_cast<const NamespaceNode*>(node);
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+        const FunctionNode* const functionNode = kind_cast<const FunctionNode*>(node);
+        const ClassNode* const classNode = kind_cast<const ClassNode*>(node);
+        const NodeList* const nodeList = kind_cast<const NodeList*>(node);
+        const NamespaceNode* const namespaceNode = kind_cast<const NamespaceNode*>(node);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
         if (functionNode || classNode)
         {
@@ -1882,11 +1892,11 @@ void Compiler::ReorderDeclarations()
     // Remove declarations from the parse tree that will be added in another location
     const auto removeCallback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
     {
-        const FunctionNode* const functionNode = dynamic_cast<const FunctionNode*>(node);
-        const ClassNode* const classNode = dynamic_cast<const ClassNode*>(node);
-        const NodeList* const nodeList = dynamic_cast<const NodeList*>(node);
-        const NamespaceNode* const namespaceNode = dynamic_cast<const NamespaceNode*>(node);
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+        const FunctionNode* const functionNode = kind_cast<const FunctionNode*>(node);
+        const ClassNode* const classNode = kind_cast<const ClassNode*>(node);
+        const NodeList* const nodeList = kind_cast<const NodeList*>(node);
+        const NamespaceNode* const namespaceNode = kind_cast<const NamespaceNode*>(node);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
         if (functionNode || classNode)
         {
@@ -1989,7 +1999,7 @@ std::list<CompiledModule> Compiler::EnumerateCompiledModules(const std::string& 
     // Find export classes
     for (ParseTreeNode* const node : _parseTreeNodes)
     {
-        ClassNode* const classNode = dynamic_cast<ClassNode*>(node);
+        ClassNode* const classNode = kind_cast<ClassNode*>(node);
 
         if (classNode)
         {
@@ -2004,7 +2014,7 @@ std::list<CompiledModule> Compiler::EnumerateCompiledModules(const std::string& 
                     CompiledModule classModule = {};
 
                     const std::string exportedName =
-                        dynamic_cast<const ClassType*>(classNode->GetType())->GetExportedName();
+                        kind_cast<const ClassType*>(classNode->GetType())->GetExportedName();
 
                     classModule._isDefaultPass = false;
                     classModule._classNodeToCompile = classNode;
@@ -2024,29 +2034,38 @@ std::list<CompiledModule> Compiler::EnumerateCompiledModules(const std::string& 
 const FunctionNode* Compiler::TryLookupFunctionByName(const ClassType* const containingClass,
                                                       const std::string& flattenedName)
 {
-    const FunctionByNameKey key(containingClass, flattenedName);
-
-    const FunctionNode* result = nullptr;
-
-    const auto it = _functionByName.find(key);
-
-    if (it == _functionByName.end())
+    if (_functionByName.empty())
     {
+        // Search all functions once, rather than once per name
+        for (const FunctionNode* const fn : _functionNodes)
+        {
+            const auto insertResult = _functionByName[fn->GetClassType()].try_emplace(fn->GetFlattenedNameRef(), fn);
+
+            if (!insertResult.second)
+            {
+                insertResult.first->second = nullptr;
+            }
+        }
+    }
+
+    const FunctionNode*& result = _functionByName[containingClass][flattenedName];
+
+    if (!result)
+    {
+        // The function could have been created since then
         for (const FunctionNode* const fn : _functionNodes)
         {
             if ((containingClass == fn->GetClassType()) && (fn->GetFlattenedNameRef() == flattenedName))
             {
-                const FunctionByNameKey key(fn->GetClassType(), fn->GetFlattenedName());
-
-                SafeInsert(_functionByName, key, fn);
+                if (result)
+                {
+                    result = nullptr;
+                    throw RuntimeErrorWithTrace("Item already exists in a map");
+                }
 
                 result = fn;
             }
         }
-    }
-    else
-    {
-        result = it->second;
     }
 
     return result;
@@ -2097,7 +2116,7 @@ void Compiler::Reset(const CompiledModule& moduleToCompile)
         // compilation.
         for (const ParseTreeNode* const node : _parseTreeNodes)
         {
-            const FunctionNode* const function = dynamic_cast<const FunctionNode*>(node);
+            const FunctionNode* const function = kind_cast<const FunctionNode*>(node);
 
             if (function && (!function->GetClassType()->IsExternal()))
             {
@@ -2121,7 +2140,7 @@ void Compiler::Reset(const CompiledModule& moduleToCompile)
     // Add extern to all public members of export classes not begin compiled
     for (const ParseTreeNode* const node : _parseTreeNodes)
     {
-        ClassNode* const classNode = const_cast<ClassNode*>(dynamic_cast<const ClassNode*>(node));
+        ClassNode* const classNode = const_cast<ClassNode*>(kind_cast<const ClassNode*>(node));
 
         if (classNode && classNode->IsExport() && (classNode != moduleToCompile._classNodeToCompile))
         {
@@ -2155,9 +2174,9 @@ void Compiler::RegisterObjectPath(const std::string& name, const ObjectPath& pat
 
 void Compiler::FreeCleanupList(ParseTreeCleanupList& cleanupList)
 {
-    for (const DestroyFunction& fn : cleanupList)
+    for (const CleanupEntry& entry : cleanupList)
     {
-        fn();
+        entry.second(entry.first);
     }
 
     cleanupList.clear();
