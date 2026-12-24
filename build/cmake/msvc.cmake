@@ -8,7 +8,7 @@
 # these settings.
 
 
-if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
+if (MSVC) # clang-cl as well
     set(CMAKE_C_FLAGS "/nologo /DWIN32")
     set(CMAKE_CXX_FLAGS "${CMAKE_C_FLAGS}")
 

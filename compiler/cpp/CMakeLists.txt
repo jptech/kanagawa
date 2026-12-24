@@ -60,6 +60,12 @@ if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /GR /EHsc /bigobj /MP4")
 endif()
 
+# clang-cl: MSVC's settings above, less its warning numbers. LLVM's headers and
+# upstream's sources are written against MSVC's warnings, not clang-cl's /W3.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DBOOST_INTERPROCESS_DETAIL_STD_FWD_HPP /DBOOST_ALL_NO_LIB /GR /EHsc /W0")
+endif()
+
 if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
     set(CMAKE_CXX_FLAGS "-fstandalone-debug -DNDEBUG -DBOOST_USES_XMM")
 endif()
@@ -67,7 +73,9 @@ endif()
 # Clang's default, stated explicitly: place.cpp's floating-point results match
 # the original code only while `a * b + c` fuses within one expression and
 # never across two.
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /clang:-ffp-contract=on")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=on")
 endif()
 
@@ -92,7 +100,7 @@ set_source_files_properties(stack_trace.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS O
 # Adds Boost to the include path
 target_link_libraries(kanagawa_lib PRIVATE Boost::headers)
 
-if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
+if(MSVC)
     # Ensure that interface functions are exported
     target_compile_definitions(kanagawa_lib PRIVATE "EXPORT_API")
 endif()
@@ -102,7 +110,12 @@ if(WIN32)
 endif()
 
 # Make boost stack trace print function names in addition to addresses
-target_compile_definitions(kanagawa_lib PRIVATE "BOOST_STACKTRACE_USE_ADDR2LINE")
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # What Boost chooses by itself for MSVC alone
+    target_compile_definitions(kanagawa_lib PRIVATE "BOOST_STACKTRACE_USE_WINDBG")
+else()
+    target_compile_definitions(kanagawa_lib PRIVATE "BOOST_STACKTRACE_USE_ADDR2LINE")
+endif()
 
 if(APPLE)
     target_compile_definitions(kanagawa_lib PRIVATE "BOOST_STACKTRACE_GNU_SOURCE_NOT_REQUIRED")
