@@ -3,8 +3,11 @@
 
 #include "pch.h"
 
+// kgrust: upstream has one for every core. The pools live for milliseconds, and each thread costs 4 MB for its heap
+static constexpr size_t c_maxPoolThreads = 8;
+
 ThreadPool::ThreadPool()
-    : _allowance(kg::MaxThreads(), kg::ThreadAllowance::Caller::Waits), _shouldExit(false), _tasksEnqueued(0),
+    : _allowance(c_maxPoolThreads, kg::ThreadAllowance::Caller::Waits), _shouldExit(false), _tasksEnqueued(0),
       _tasksCompleted(0)
 {
     // Async() runs the tasks if this starts no thread
