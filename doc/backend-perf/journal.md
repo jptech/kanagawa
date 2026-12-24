@@ -1191,7 +1191,7 @@ drafts these were made from. `backend-instructions.py`: `cache.k` 93.5 →
 together, output unchanged; merge each piece when it is reviewed; threads are welcome if the
 backend can still be told to use one, or up to N. Base: `7356e12`. Four agents, one each for the
 optimizer, lowering and scheduling, IR generation and the output stage, each on a branch, each
-then reviewed by another that tried to break it. Merged on `jptech/perf-next`, unpushed.
+then reviewed by another that tried to break it. Merged into `jptech/perf-work`.
 
 **What came of it.** Whole compiles at `-O2`, with kgrust as frontend, which had a round of its own
 at the same time. Ryzen 9 7950X, Windows 11, seconds, medians of five; one run each for `risc-v.k`
