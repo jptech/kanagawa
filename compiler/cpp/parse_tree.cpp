@@ -7849,23 +7849,9 @@ ScopeAndName StringToScopeAndName(const std::string& str)
     return result;
 }
 
-// If explicit scope is specified then search in that scope.
-// If explicit scope is empty then search in implicit scope and its ancestors, e.g.:
-//
-// namespace X
-// {
-//   namespace Y
-//   {
-//     Foo();
-//   }
-// }
-// implicitScope = X::Y
-// explicitScope = empty
-//
-// returns [X::Y, X]
-// Callers can use this to search for the correct symbol
-// A name without an explicit scope is looked up in the namespaces that enclose the place it is used in, innermost first
-// Moves to the next one to search. Returns false if that was the last one, the global namespace.
+// A name without an explicit scope is looked up in the namespaces that enclose the place it is used in, innermost
+// first: Foo() used inside namespace X::Y is X::Y::Foo, else X::Foo, else Foo.
+// Moves to the next namespace to search. Returns false if that was the last one, the global namespace.
 bool MoveToOuterScope(Scope& scope)
 {
     if (scope.empty())
