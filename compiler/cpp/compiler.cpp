@@ -320,9 +320,9 @@ const Type* Compiler::GetNamedType(const Scope& implicitScope, const Scope& expl
                                    const Location& location)
 {
     // Search through all possible namespaces
-    const std::list<Scope> searchList = GetScopeSearchList(implicitScope, explicitScope);
+    Scope combinedScope = explicitScope.empty() ? implicitScope : explicitScope;
 
-    for (const Scope& combinedScope : searchList)
+    do
     {
         const std::string combinedName = FlattenScopeAndAppendName(combinedScope, name);
 
@@ -332,7 +332,7 @@ const Type* Compiler::GetNamedType(const Scope& implicitScope, const Scope& expl
         {
             return it->second;
         }
-    }
+    } while (explicitScope.empty() && MoveToOuterScope(combinedScope));
 
     // This case occurs for external template classes with no instances
     // Because the named typed is referened by ExternNode
@@ -354,9 +354,9 @@ Scope Compiler::GetFlatFunctionScope(const Scope& callSiteScope, const Scope& ex
     const FunctionDescMap& functionDescMap = _functionDescMaps[GetGlobalClassType()];
 
     // Search through all posibilities
-    const std::list<Scope> searchList = GetScopeSearchList(callSiteScope, explicitScope);
+    Scope combinedScope = explicitScope.empty() ? callSiteScope : explicitScope;
 
-    for (const Scope& combinedScope : searchList)
+    do
     {
         const std::string combinedName = FlattenScopeAndAppendName(combinedScope, functionName);
 
@@ -364,7 +364,7 @@ Scope Compiler::GetFlatFunctionScope(const Scope& callSiteScope, const Scope& ex
         {
             return combinedScope;
         }
-    }
+    } while (explicitScope.empty() && MoveToOuterScope(combinedScope));
 
     // Check for an extern function that is generated to implement
     // callbacks from an exported class
@@ -379,22 +379,35 @@ Scope Compiler::GetFlatFunctionScope(const Scope& callSiteScope, const Scope& ex
     throw std::runtime_error("Undefined function");
 }
 
-FunctionDesc Compiler::GetFunctionDesc(const ClassType* const classType, const Scope& scope, const std::string& name,
-                                       const Location& location)
+const FunctionDesc* Compiler::TryGetRegisteredFunctionDesc(const ClassType* const classType, const Scope& scope,
+                                                           const std::string& name) const
 {
     // Global functions use GetGlobalClassType()
     assert(classType);
 
+    const auto mapIt = _functionDescMaps.find(classType);
+
+    if (mapIt == _functionDescMaps.end())
+    {
+        return nullptr;
+    }
+
     // combine name with scope
-    const std::string combinedName = FlattenScopeAndAppendFunctionName(classType, scope, name);
+    const auto it = mapIt->second.find(FlattenScopeAndAppendFunctionName(classType, scope, name));
 
-    FunctionDescMap& functionDescMap = _functionDescMaps[classType];
+    return (it == mapIt->second.end()) ? nullptr : &it->second;
+}
 
-    const auto it = functionDescMap.find(combinedName);
-
+FunctionDesc Compiler::GetFunctionDesc(const ClassType* const classType, const Scope& scope, const std::string& name,
+                                       const Location& location)
+{
     FunctionDesc result = {};
 
-    if (it == functionDescMap.end())
+    if (const FunctionDesc* const registeredDesc = TryGetRegisteredFunctionDesc(classType, scope, name))
+    {
+        result = *registeredDesc;
+    }
+    else
     {
         // Check to see if name represents a callback
         const Type* const callbackType = classType->GetCallbackType(scope, name);
@@ -423,14 +436,11 @@ FunctionDesc Compiler::GetFunctionDesc(const ClassType* const classType, const S
         }
         else
         {
-            ErrorStream(location, CompileError::UnknownFunction) << "Undefined function: " << combinedName;
+            ErrorStream(location, CompileError::UnknownFunction)
+                << "Undefined function: " << FlattenScopeAndAppendFunctionName(classType, scope, name);
 
             result._returnType = GetVoidType();
         }
-    }
-    else
-    {
-        result = it->second;
     }
 
     return result;
@@ -2024,29 +2034,38 @@ std::list<CompiledModule> Compiler::EnumerateCompiledModules(const std::string& 
 const FunctionNode* Compiler::TryLookupFunctionByName(const ClassType* const containingClass,
                                                       const std::string& flattenedName)
 {
-    const FunctionByNameKey key(containingClass, flattenedName);
-
-    const FunctionNode* result = nullptr;
-
-    const auto it = _functionByName.find(key);
-
-    if (it == _functionByName.end())
+    if (_functionByName.empty())
     {
+        // Search all functions once, rather than once per name
+        for (const FunctionNode* const fn : _functionNodes)
+        {
+            const auto insertResult = _functionByName[fn->GetClassType()].try_emplace(fn->GetFlattenedNameRef(), fn);
+
+            if (!insertResult.second)
+            {
+                insertResult.first->second = nullptr;
+            }
+        }
+    }
+
+    const FunctionNode*& result = _functionByName[containingClass][flattenedName];
+
+    if (!result)
+    {
+        // The function could have been created since then
         for (const FunctionNode* const fn : _functionNodes)
         {
             if ((containingClass == fn->GetClassType()) && (fn->GetFlattenedNameRef() == flattenedName))
             {
-                const FunctionByNameKey key(fn->GetClassType(), fn->GetFlattenedName());
-
-                SafeInsert(_functionByName, key, fn);
+                if (result)
+                {
+                    result = nullptr;
+                    throw RuntimeErrorWithTrace("Item already exists in a map");
+                }
 
                 result = fn;
             }
         }
-    }
-    else
-    {
-        result = it->second;
     }
 
     return result;

@@ -59,6 +59,10 @@ class Compiler
     void RegisterFunction(const ClassType* const classType, const Scope& scope, const std::string& name,
                           const FunctionDesc& functionDesc, const Location& location);
 
+    // Returns null if the function is not registered: it could still be a callback
+    const FunctionDesc* TryGetRegisteredFunctionDesc(const ClassType* const classType, const Scope& scope,
+                                                     const std::string& name) const;
+
     FunctionDesc GetFunctionDesc(const ClassType* const classType, const Scope& scope, const std::string& name,
                                  const Location& location);
 
@@ -307,9 +311,8 @@ class Compiler
     std::unique_ptr<FunctionInstanceEnumerator> _functionEnumerator;
 
     // Lookup function by containing class type and flattened name
-    using FunctionByNameKey = std::pair<const ClassType*, std::string>;
-
-    std::map<FunctionByNameKey, const FunctionNode*> _functionByName;
+    // The function is null if there are many with that name
+    std::unordered_map<const ClassType*, llvm::StringMap<const FunctionNode*>> _functionByName;
 
     // The MLIR context is a boundary for de-duplication.
     // 2 pointers associated with the same contxt can be compared

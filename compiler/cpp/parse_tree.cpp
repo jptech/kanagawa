@@ -7749,16 +7749,23 @@ std::string FlattenScope(const Scope& scope)
 
 std::string FlattenScopeAndAppendName(const Scope& scope, const std::string& name)
 {
-    std::string str;
+    size_t size = name.size();
 
-    if (scope.empty())
+    for (const std::string& s : scope)
     {
-        str = name;
+        size += s.size() + 2;
     }
-    else
+
+    std::string str;
+    str.reserve(size);
+
+    for (const std::string& s : scope)
     {
-        str = FlattenScope(scope) + "::" + name;
+        str += s;
+        str += "::";
     }
+
+    str += name;
 
     return str;
 }
@@ -7775,15 +7782,6 @@ std::string FlattenScopeAndAppendFunctionName(const ClassType* const classType, 
                                               const std::string& name)
 {
     return (classType == g_compiler->GetGlobalClassType()) ? FlattenScopeAndAppendName(scope, name) : name;
-}
-
-Scope CombineScopes(const Scope& lhsIn, const Scope& rhsIn)
-{
-    Scope lhs = lhsIn;
-
-    lhs.insert(lhs.end(), rhsIn.begin(), rhsIn.end());
-
-    return lhs;
 }
 
 bool ScopesEqual(const Scope& lhs, const Scope& rhs)
@@ -7860,36 +7858,18 @@ ScopeAndName StringToScopeAndName(const std::string& str)
 //
 // returns [X::Y, X]
 // Callers can use this to search for the correct symbol
-std::list<Scope> GetScopeSearchList(const Scope& implicitScope, const Scope& explicitScope)
+// A name without an explicit scope is looked up in the namespaces that enclose the place it is used in, innermost first
+// Moves to the next one to search. Returns false if that was the last one, the global namespace.
+bool MoveToOuterScope(Scope& scope)
 {
-    if (!explicitScope.empty())
+    if (scope.empty())
     {
-        return {explicitScope};
+        return false;
     }
 
-    std::list<Scope> result;
+    scope.pop_back();
 
-    // Search through all posibilities
-    // starting with implicitScope::explicitScope
-    // and remove entries from implicitScope 1 by 1
-    // This searches the innermost namespace first
-    Scope currOuterScope = implicitScope;
-
-    while (true)
-    {
-        const Scope combinedScope = CombineScopes(currOuterScope, explicitScope);
-
-        result.push_back(combinedScope);
-
-        if (currOuterScope.empty())
-        {
-            break;
-        }
-
-        currOuterScope.pop_back();
-    }
-
-    return result;
+    return true;
 }
 
 // Determines if an integer value is negative

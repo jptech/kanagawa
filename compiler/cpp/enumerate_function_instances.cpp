@@ -271,15 +271,20 @@ const FunctionNode* ResolveFunctionNode(const ClassType* const calledClassType, 
 {
     const FunctionNode* result = nullptr;
 
-    const FunctionDesc functionDesc =
-        g_compiler->GetFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup, location);
+    const FunctionDesc* const registeredDesc =
+        g_compiler->TryGetRegisteredFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup);
+
+    const ParseTreeFunctionModifier modifiers =
+        registeredDesc
+            ? registeredDesc->_modifiers
+            : g_compiler->GetFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup, location)
+                  ._modifiers;
 
     const ParseTreeFunctionModifier inlineIntrinsicMask =
         static_cast<ParseTreeFunctionModifier>(ParseTreeFunctionModifierInline | ParseTreeFunctionModifierIntrinsic);
 
-    if ((inlineIntrinsicMask == (functionDesc._modifiers & inlineIntrinsicMask)) ||
-        (ParseTreeFunctionModifierExternalFixedLatency ==
-         (functionDesc._modifiers & ParseTreeFunctionModifierExternalFixedLatency)))
+    if ((inlineIntrinsicMask == (modifiers & inlineIntrinsicMask)) ||
+        (ParseTreeFunctionModifierExternalFixedLatency == (modifiers & ParseTreeFunctionModifierExternalFixedLatency)))
     {
         result = nullptr;
     }
@@ -466,14 +471,12 @@ ResolvedCall ResolveFunctionCall(const UnresolvedCall& unresolvedCall, const Loc
         }
     }
 
-    const FunctionDesc functionDesc =
+    result._functionDesc =
         g_compiler->GetFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup, callSiteLocation);
 
     result._functionNode = resolveFunctionNode ? ResolveFunctionNode(calledClassType, calledFunctionScope,
                                                                      functionNameForNodeLookup, callSiteLocation)
                                                : nullptr;
-
-    result._functionDesc = functionDesc;
 
     result._flatFunctionScope = calledFunctionScope;
 
@@ -503,13 +506,11 @@ ResolvedCall ResolveFlatFunctionCall(const std::string& functionName, const Scop
     const Scope calledFunctionScope =
         g_compiler->GetFlatFunctionScope(callSiteScope, functionScope, functionName, location);
 
-    const FunctionDesc functionDesc =
+    result._functionDesc =
         g_compiler->GetFunctionDesc(calledClassType, calledFunctionScope, functionNameForNodeLookup, location);
 
     result._functionNode =
         ResolveFunctionNode(calledClassType, calledFunctionScope, functionNameForNodeLookup, location);
-
-    result._functionDesc = functionDesc;
 
     result._flatFunctionScope = calledFunctionScope;
 
@@ -850,7 +851,9 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
     // Maps a function instance to the set of function instances
     // topologically before it in the call graph
     // This is used to detect recursion
-    std::map<RecursionDetectionFunctionInstance, std::set<RecursionDetectionFunctionInstance>> callGraphParentInstances;
+    // All functions called by an instance share one set
+    using ParentInstanceSet = std::set<RecursionDetectionFunctionInstance>;
+    std::map<RecursionDetectionFunctionInstance, std::shared_ptr<const ParentInstanceSet>> callGraphParentInstances;
 
     // Traverse the call graph, starting with exported functions and continuing on to functions they call
     for (const auto& p : perFunctionSymbolTable)
@@ -891,7 +894,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
 
                 workList.insert(fi);
                 SafeInsert(callGraphParentInstances, RecursionDetectionFunctionInstance(fi),
-                           std::set<RecursionDetectionFunctionInstance>());
+                           std::shared_ptr<const ParentInstanceSet>(std::make_shared<ParentInstanceSet>()));
             }
         }
 
@@ -921,8 +924,14 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
         _currentInstance = std::optional<FunctionInstance>(functionInstance);
         ExitScope clearCurrentInstance([this]() { _currentInstance.reset(); });
 
-        std::set<RecursionDetectionFunctionInstance> parentInstances = callGraphParentInstances[functionInstance];
-        parentInstances.insert(functionInstance);
+        const auto parentInstances = std::make_shared<ParentInstanceSet>();
+
+        if (const std::shared_ptr<const ParentInstanceSet>& p = callGraphParentInstances[functionInstance])
+        {
+            *parentInstances = *p;
+        }
+
+        parentInstances->insert(functionInstance);
 
         _allInstanceMap[functionInstance._functionNode].push_back(functionInstance);
 
@@ -994,13 +1003,17 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
                 }
 
                 // Record parameter references at this call site
-                _parameterReferencesAtCallSites[std::pair<FunctionInstance, const CallNode*>(functionInstance,
-                                                                                             callNode)] = referenceMap;
+                // No entry means the same as an empty map
+                if (!referenceMap.empty() || !_parameterReferencesAtCallSites.empty())
+                {
+                    _parameterReferencesAtCallSites[std::pair<FunctionInstance, const CallNode*>(
+                        functionInstance, callNode)] = referenceMap;
+                }
 
                 // No processing needed for inline intrinsics
                 if (calledInstance._functionNode)
                 {
-                    if (parentInstances.end() != parentInstances.find(calledInstance))
+                    if (parentInstances->end() != parentInstances->find(calledInstance))
                     {
                         std::cout << "Error " << static_cast<uint32_t>(CompileError::RecursionNotSupported)
                                   << " recursion detected in function: "
@@ -1157,7 +1170,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
                 assignNode->HandleReferenceAssignment(resolveReferenceCallback, functionInstance._objectName,
                                                       functionInstance._functionNode, referenceMap);
             }
-            else if (variableAccessNode)
+            else if (variableAccessNode && !referenceMap.empty())
             {
                 // If a variable access node refers to a reference
                 // replace it with the name of the referenced object

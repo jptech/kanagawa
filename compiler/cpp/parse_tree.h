@@ -445,8 +445,7 @@ std::string FlattenScope(const Scope& scope);
 std::string FlattenScopeAndAppendName(const Scope& scope, const std::string& name);
 std::string FlattenScopeAndAppendFunctionName(const ClassType* const classType, const Scope& scope,
                                               const std::string& name);
-Scope CombineScopes(const Scope& lhsIn, const Scope& rhsIn);
-std::list<Scope> GetScopeSearchList(const Scope& implicitScope, const Scope& explicitScope);
+bool MoveToOuterScope(Scope& scope);
 
 typedef std::pair<Scope, std::string> ScopeAndName;
 ScopeAndName StringToScopeAndName(const std::string& str);
@@ -1415,7 +1414,7 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
     std::pair<size_t, const MapEntry*> LookupNoException(const Scope& explicitScope, const std::string& name) const
     {
         // An explicit scope says which namespace to search. Without one, the namespaces that enclose the scopes
-        // searched so far apply, as in GetScopeSearchList. This is the innermost first
+        // searched so far apply. This is the innermost first
         llvm::SmallVector<llvm::StringRef, 4> implicitNamespaces;
 
         const std::string explicitName = explicitScope.empty() ? "" : FlattenScopeAndAppendName(explicitScope, name);
