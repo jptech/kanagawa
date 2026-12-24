@@ -299,8 +299,14 @@ class Compiler
     // Mapping of compilation step name to compilation time
     std::map<std::string, double> _compileStageTimeSeconds;
 
+    // The path length report is put together in another thread (PathLengthReport), which has timers too
+    std::mutex _compileStageTimeMutex;
+
     // Maps hash to long string
     std::map<size_t, std::string> _clampStringMap;
+
+    // The path length report shortens names at the same time as the rest of the output stage
+    std::mutex _clampStringMutex;
 
     std::map<std::string, ObjectPath> _nameToPath;
 

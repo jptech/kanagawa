@@ -1543,6 +1543,8 @@ bool Compiler::IsTypeName(const std::string& name) const { return _namedTypeMap.
 
 void Compiler::IncrementCompileStageTime(const std::string& name, const double sec)
 {
+    const std::lock_guard<std::mutex> lock(_compileStageTimeMutex);
+
     _compileStageTimeSeconds[name] += sec;
 }
 
@@ -1942,6 +1944,8 @@ std::string Compiler::ClampStringLength(const std::string& stringIn)
         std::hash<std::string> hasher;
 
         const size_t hash = hasher(stringIn);
+
+        const std::lock_guard<std::mutex> lock(_clampStringMutex);
 
         // If an entry exists in _clampStringMap[hash], it must be for the same input strings
         // Hash collisions are fatal
