@@ -32,7 +32,6 @@
 #include <circt/Dialect/Seq/SeqPasses.h>
 #include <circt/Support/LoweringOptions.h>
 #include <circt/Support/Passes.h>
-#include <llvm/Support/FormattedStream.h>
 #include <mlir/IR/Threading.h>
 #include <mlir/IR/Verifier.h>
 #include <mlir/Parser/Parser.h>
@@ -41,8 +40,7 @@
 #include <mlir/Transforms/GreedyPatternRewriteDriver.h>
 #include <mlir/Transforms/Passes.h>
 
-#include "Conversion/ExportVerilog/ExportVerilogInternals.h"
-
+#include "export_modules.h"
 #include "mlir_thread_pool.h"
 #include "output_timing.h"
 
@@ -2997,33 +2995,6 @@ void MlirModule::VerifyRoundTrip()
 
 namespace
 {
-// The order to give operations to threads in: those that contain most first. One module can be a third of a design, and
-// the other threads would wait for it if it were started late.
-std::vector<size_t> LargestFirst(mlir::MLIRContext *context, const std::vector<mlir::Operation *> &ops)
-{
-    std::vector<size_t> sizes(ops.size());
-
-    mlir::parallelFor(context, 0, ops.size(),
-                      [&](const size_t i)
-                      {
-                          size_t size = 0;
-
-                          if (ops[i])
-                          {
-                              ops[i]->walk([&](mlir::Operation *) { size++; });
-                          }
-
-                          sizes[i] = size;
-                      });
-
-    std::vector<size_t> order(ops.size());
-    std::iota(order.begin(), order.end(), 0);
-
-    llvm::stable_sort(order, [&](const size_t a, const size_t b) { return sizes[a] > sizes[b]; });
-
-    return order;
-}
-
 // While the passes that lower the design run, gives every hw.module a builtin.module of its own ("shard").
 //
 // Most of those passes are declared on builtin.module, though what they do to one hw.module depends on that hw.module
@@ -3386,62 +3357,6 @@ void ResolvePathsToInstances(mlir::ModuleOp module)
             }
         }
     }
-}
-
-// What the pass from circt::createExportVerilogPass does after its preparations, when MLIR has threads. That one starts
-// the modules in the order of the design, so that all may wait for a large one in the end. It then copies all text into
-// one string, through a stream that looks at each character.
-mlir::LogicalResult ExportModules(mlir::ModuleOp design, std::vector<std::string> &text)
-{
-    using circt::ExportVerilog::SharedEmitterState;
-
-    const circt::LoweringOptions options(design);
-
-    SharedEmitterState emitter(design, options, circt::ExportVerilog::legalizeGlobalNames(design, options));
-
-    emitter.gatherFiles(false);
-
-    // The output stage makes no operations for these, which need more than is done here
-    assert(emitter.files.empty() && emitter.fileLists.empty() && emitter.modulesContainingBinds.empty());
-
-    SharedEmitterState::EmissionList entries;
-    emitter.collectOpsForFile(emitter.rootFile, entries);
-
-    text.resize(entries.size());
-
-    const mlir::StringAttr fileName = mlir::StringAttr::get(design.getContext(), "");
-
-    std::vector<mlir::Operation *> ops;
-
-    for (const circt::ExportVerilog::StringOrOpToEmit &entry : entries)
-    {
-        ops.push_back(entry.getOperation());
-    }
-
-    const std::vector<size_t> order = LargestFirst(design.getContext(), ops);
-
-    mlir::parallelFor(design.getContext(), 0, entries.size(),
-                      [&](const size_t i)
-                      {
-                          const size_t index = order[i];
-
-                          if (mlir::Operation *const op = ops[index])
-                          {
-                              SharedEmitterState::EmissionList entry;
-                              entry.emplace_back(op);
-
-                              llvm::raw_string_ostream stream(text[index]);
-                              llvm::formatted_raw_ostream formattedStream(stream);
-
-                              emitter.emitOps(entry, formattedStream, fileName, /*parallelize=*/false);
-                          }
-                          else
-                          {
-                              text[index] = entries[index].getStringData().str();
-                          }
-                      });
-
-    return mlir::failure(emitter.encounteredError);
 }
 
 // The number of threads to lower the design with, 0 for none but the caller's
