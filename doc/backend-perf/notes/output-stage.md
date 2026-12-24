@@ -440,6 +440,24 @@ may start any other task.
 An exception must not leave a task of MLIR's `parallelFor`: the deferred `std::async` behind it
 keeps it, and nobody asks. So no `assert` of ours in one, as it throws in release builds.
 
+What a review of this section found that no recorded program shows:
+
+- **Errors keep the order of the design only if somebody sees to it.** MLIR sorts the
+  diagnostics of a parallel loop by the loop's index, which is the module's rank by size here.
+  User text can cause errors in the exporter: `print("{{{{70}}}}\n")` is an operand to
+  `sv.verbatim`. `ExportModules` therefore has its own loop, with the place in the design as the
+  index. `mlir::verify` needs nothing: it goes through the design in order.
+- **A CIRCT pass that fails on a module is still not the same** as in the whole design, where
+  the pipeline ends with that pass: the other modules go on, may add errors of their own, and
+  are printed as they are at the end. The one failure that 2,683 recordings with other options
+  have (`--code-coverage`: "failed to legalize operation 'kanagawa.container.instance'") is in
+  the container passes, which see the whole design, and is the same.
+- **The reports beside the Verilog share the `Compiler`** with it: `ClampStringLength`'s map and
+  the stage times have a mutex each. Anything else a report calls must not change state.
+- **RTTI.** CIRCT and LLVM have none, the backend does, and off Windows a vtable that is made in
+  one of our files needs the base's typeinfo. Hence `export_modules.cpp` and
+  `mlir_thread_pool.cpp`, compiled with `-fno-rtti`; a Windows build shows nothing.
+
 **Medians**, seconds, interleaved runs. The first five columns are from one session (16 runs of
 `cache.k`, 6 of `float.k`), each later pair of columns from another:
 
