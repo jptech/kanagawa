@@ -3506,59 +3506,94 @@ void CompactRegisterTable(Program& program)
         }
     }
 
-    // Generate the set of registers which are used in the program
-    std::set<size_t> usedRegisters;
+    // Mark the registers which are used in the program
+    // (an index past the end of the table is left for remap below to reject)
+    const size_t oldRegisterCount = program._registerTable.size();
+
+    std::vector<bool> usedRegisters(oldRegisterCount, false);
+
+    const auto markUsed = [&](const size_t registerIndex)
+    {
+        if (registerIndex < oldRegisterCount)
+        {
+            usedRegisters[registerIndex] = true;
+        }
+    };
 
     for (const size_t* const registerIndexPointer : registerIndexPointers)
     {
-        usedRegisters.insert(*registerIndexPointer);
+        markUsed(*registerIndexPointer);
     }
 
     for (const RegisterIndexMap* const registerIndexMap : registerIndexMapPointers)
     {
         for (const auto& p : *registerIndexMap)
         {
-            usedRegisters.insert(p.first);
-            usedRegisters.insert(p.second);
+            markUsed(p.first);
+            markUsed(p.second);
         }
     }
 
-    // Create a new register table, and a mapping of old register indices to new register indices
-    std::map<size_t, size_t> registerMap;
-    RegisterTable newRegisterTable;
+    // Move the used registers to the front of the table, and record a mapping of old register indices to new register
+    // indices
+    const size_t c_unusedRegister = std::numeric_limits<size_t>::max();
 
-    for (size_t oldRegIndex = 0; oldRegIndex < program._registerTable.size(); ++oldRegIndex)
+    std::vector<size_t> registerMap(oldRegisterCount, c_unusedRegister);
+
+    size_t newRegisterCount = 0;
+
+    for (size_t oldRegIndex = 0; oldRegIndex < oldRegisterCount; ++oldRegIndex)
     {
-        if (usedRegisters.end() != usedRegisters.find(oldRegIndex))
+        if (usedRegisters[oldRegIndex])
         {
-            // Allocate new index
-            const size_t newRegIndex = newRegisterTable.size();
+            if (newRegisterCount != oldRegIndex)
+            {
+                program._registerTable[newRegisterCount] = std::move(program._registerTable[oldRegIndex]);
+            }
 
-            // Copy register description
-            newRegisterTable.push_back(program._registerTable[oldRegIndex]);
+            registerMap[oldRegIndex] = newRegisterCount;
 
-            // Update mapping
-            registerMap[oldRegIndex] = newRegIndex;
+            ++newRegisterCount;
         }
     }
+
+    program._registerTable.erase(program._registerTable.begin() + newRegisterCount, program._registerTable.end());
+
+    // Returns the new index of a register, or c_unusedRegister
+    const auto findNewIndex = [&](const size_t oldRegIndex)
+    { return (oldRegIndex < oldRegisterCount) ? registerMap[oldRegIndex] : c_unusedRegister; };
+
+    // Returns the new index of a register that must be in the table
+    const auto remap = [&](const size_t oldRegIndex)
+    {
+        const size_t newRegIndex = findNewIndex(oldRegIndex);
+
+        if (newRegIndex == c_unusedRegister)
+        {
+            throw RuntimeErrorWithTrace("Failed to lookup value in a map");
+        }
+
+        return newRegIndex;
+    };
 
     // Update all register indices in structures
     for (size_t* const registerIndexPointer : registerIndexPointers)
     {
-        *registerIndexPointer = SafeLookup(registerMap, *registerIndexPointer);
+        *registerIndexPointer = remap(*registerIndexPointer);
     }
 
     // Update all register index maps
+    // New indices are in the order of the old ones, so each new key goes at the end
     for (RegisterIndexMap* const registerIndexMap : registerIndexMapPointers)
     {
         RegisterIndexMap newMap;
 
         for (const auto& p : *registerIndexMap)
         {
-            SafeInsert(newMap, SafeLookup(registerMap, p.first), SafeLookup(registerMap, p.second));
+            newMap.emplace_hint(newMap.end(), remap(p.first), remap(p.second));
         }
 
-        *registerIndexMap = newMap;
+        registerIndexMap->swap(newMap);
     }
 
     // Update allocated leaf registers
@@ -3569,17 +3604,10 @@ void CompactRegisterTable(Program& program)
 
     for (AllocatedLeafRegister* reg : leafRegisters)
     {
-        const auto it = registerMap.find(reg->_registerIndex);
+        const size_t newRegIndex = findNewIndex(reg->_registerIndex);
 
-        if (it != registerMap.end())
-        {
-            reg->_registerIndex = it->second;
-        }
-        else
-        {
-            // This register index should not be used beyond this point
-            reg->_registerIndex = 0xbeefcafe;
-        }
+        // An index that is not in the table should not be used beyond this point
+        reg->_registerIndex = (newRegIndex != c_unusedRegister) ? newRegIndex : 0xbeefcafe;
     }
 
     // Update global register indices in _objectNameToGlobals map
@@ -3592,22 +3620,17 @@ void CompactRegisterTable(Program& program)
 
         for (const auto global : globals)
         {
-            const auto it = registerMap.find(global);
+            const size_t newRegIndex = findNewIndex(global);
 
-            if (it != registerMap.end())
+            if (newRegIndex != c_unusedRegister)
             {
-                assert(global == it->first);
-
-                newGlobals.insert(it->second);
+                newGlobals.insert(newGlobals.end(), newRegIndex);
             }
             // else - this global is no longer used. Do not add to the new set
         }
 
         globals.swap(newGlobals);
     }
-
-    // Replace the register table
-    program._registerTable = newRegisterTable;
 }
 
 void SetupSynchronousExterns(Program& program)
