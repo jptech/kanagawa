@@ -455,7 +455,7 @@ such runs all ended.
 An exception must not leave a task of MLIR's `parallelFor`: the deferred `std::async` behind it
 keeps it, and nobody asks. So no `assert` of ours in one, as it throws in release builds.
 
-What a review of this section found that no recorded program shows:
+What a review of this section found that the recorded programs do not show, or hardly ever:
 
 - **Errors keep the order of the design only if somebody sees to it.** MLIR sorts the
   diagnostics of a parallel loop by the loop's index, which is the module's rank by size here.
@@ -469,6 +469,10 @@ What a review of this section found that no recorded program shows:
   the container passes, which see the whole design, and is the same.
 - **The reports beside the Verilog share the `Compiler`** with it: `ClampStringLength`'s map and
   the stage times have a mutex each. Anything else a report calls must not change state.
+- **`llvm::parallel` must stay off**, as above. With a delay put into its executor after the first
+  thread, 8 of 8 runs of `cache.k` and of `loop_test_cases_1.k` hang without that, with default
+  settings too, and none with it. What is left at the end are the idle pool threads behind two
+  `std::async`.
 - **RTTI.** CIRCT and LLVM have none, the backend does, and off Windows a vtable that is made in
   one of our files needs the base's typeinfo. Hence `export_modules.cpp` and
   `mlir_thread_pool.cpp`, compiled with `-fno-rtti`; a Windows build shows nothing.
