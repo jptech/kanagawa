@@ -130,6 +130,23 @@ struct FifoCode
     std::vector<FifoCodeOutputRange> _outputRanges;
 };
 
+// What a register keeps of its source variable. Registers that stem from the same one share it, and most registers are
+// temporaries that have none: all of its fields then read as empty.
+class RegisterSourceVariable
+{
+  public:
+    void Initialize(const SourceVariable& source, const size_t bitSize);
+
+    const SourceVariable* operator->() const { return _source ? _source.get() : &s_none; }
+
+    size_t _bitSize = 0;
+
+  private:
+    static const SourceVariable s_none;
+
+    std::shared_ptr<const SourceVariable> _source;
+};
+
 struct RegisterDescription
 {
     ~RegisterDescription();
@@ -152,7 +169,7 @@ struct RegisterDescription
     bool _preserve;
 
     // Source variable information for this, if any
-    SourceVariable _sourceVariable;
+    RegisterSourceVariable _sourceVariable;
 
     // Used to differentiate registers that stem directly from source variables
     // Registers marked with this make it to the DebugSymbols
@@ -3053,7 +3070,7 @@ class AllocatedRegister
     std::optional<size_t> _conditionStackDepth;
 };
 
-size_t AllocateRegister(Program* const program, const RegisterDescription& regDesc);
+size_t AllocateRegister(Program* const program, RegisterDescription regDesc);
 
 size_t AllocateRegister(Program* const program, const size_t bitWidth, const RegisterType type, const std::string& name,
                         const ObjectPath& containerPath = {}, const SourceVariable& source = {});

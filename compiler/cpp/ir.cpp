@@ -20,6 +20,28 @@ RegisterDescription::~RegisterDescription()
 const Scope g_dspScope = {"@hardware@dsp"};
 const Scope g_float32OperatorScope = {"@numeric@float32@operator"};
 
+const SourceVariable RegisterSourceVariable::s_none;
+
+void RegisterSourceVariable::Initialize(const SourceVariable& source, const size_t bitSize)
+{
+    _bitSize = bitSize;
+
+    const SourceLocation& location = source._declaredLocation;
+
+    const bool isEmpty = source._name.empty() && source._scope.empty() && source._dataType.empty() &&
+                         !source._container && (0 == location._fileIndex) && (0 == location._lineNumber) &&
+                         (0 == location._columnNumber);
+
+    if (!isEmpty)
+    {
+        const auto copy = std::make_shared<SourceVariable>(source._name, source._scope, source._dataType, bitSize,
+                                                           source._declaredLocation);
+        copy->_container = source._container;
+
+        _source = copy;
+    }
+}
+
 Location SourceVariableToLocation(const SourceVariable& sv)
 {
     Location result = {};
@@ -429,12 +451,7 @@ size_t AllocateRegister(Program* const program, const size_t bitWidth, const Reg
     registerDescription._name = name;
 
     // Source variable information
-    registerDescription._sourceVariable._name = source._name;
-    registerDescription._sourceVariable._scope = source._scope;
-    registerDescription._sourceVariable._dataType = source._dataType;
-    registerDescription._sourceVariable._bitSize = bitWidth;
-    registerDescription._sourceVariable._declaredLocation = source._declaredLocation;
-    registerDescription._sourceVariable._container = source._container;
+    registerDescription._sourceVariable.Initialize(source, bitWidth);
 
     // Allocate internal pointers based on register type
     registerDescription.AllocatePointer();
@@ -469,9 +486,9 @@ size_t AllocateDuplicateRegister(Program* const program, const size_t otherRegis
 {
     assert(otherRegisterIndex < program->_registerTable.size());
 
-    const RegisterDescription registerDescription = program->_registerTable[otherRegisterIndex];
+    RegisterDescription registerDescription = program->_registerTable[otherRegisterIndex];
 
-    return AllocateRegister(program, registerDescription);
+    return AllocateRegister(program, std::move(registerDescription));
 }
 
 // Inserts MovLatencyPlaceholder operations to match latency of externally-defined blocks (like dsps)
@@ -514,7 +531,7 @@ const AllocatedRegister* AddDelayStages(IRContext& context, const AllocatedRegis
     return result;
 }
 
-size_t AllocateRegister(Program* const program, const RegisterDescription& regDesc)
+size_t AllocateRegister(Program* const program, RegisterDescription regDesc)
 {
     // Assert that caller has allocated any required pointers
     regDesc.AssertPointers();
@@ -962,19 +979,17 @@ AllocatedRegister* ArrayType::AllocateRegisters(Program& program, const Register
         // Append the element index to the name
         const std::string elementName = GetArrayElementObjectName(name, i);
 
-        std::ostringstream elementSourceName;
-        elementSourceName << source._name << "[" << i << "]";
-
-        std::ostringstream elementScope;
-        elementScope << source._scope << "[" << i << "]";
+        const std::string elementSubscript = "[" + std::to_string(i) + "]";
+        const std::string elementSourceName = source._name + elementSubscript;
+        const std::string elementScope = source._scope + elementSubscript;
 
         const ObjectPath elementPath = AppendToPath(containerPath, "element_" + std::to_string(i));
 
-        SourceVariable elementSource(elementSourceName.str(), elementScope.str(), _elementType->GetName(),
+        SourceVariable elementSource(elementSourceName, elementScope, _elementType->GetName(),
                                                _elementType->GetBitWidth(), source._declaredLocation);
         elementSource._container = container;
         elementSource._container->_members.push_back(
-            {elementSourceName.str(), _elementType->GetName(), 0, _elementType->GetBitWidth()});
+            {elementSourceName, _elementType->GetName(), 0, _elementType->GetBitWidth()});
 
         elements.push_back(
             _elementType->AllocateRegisters(program, registerType, elementName, elementPath, elementSource));

@@ -702,7 +702,7 @@ void WriteResourceReport(const std::string& fileName, const Program& program)
             }
             else
             {
-                memoryPath = GetScopePath(regDesc._sourceVariable._container, globalObject);
+                memoryPath = GetScopePath(regDesc._sourceVariable->_container, globalObject);
             }
 
             const std::string memoryType = "memory";
@@ -752,7 +752,7 @@ void WriteResourceReport(const std::string& fileName, const Program& program)
                                                         .first
                                                   : 0;
 
-                const SourceLocation& location = regDesc._sourceVariable._declaredLocation;
+                const SourceLocation& location = regDesc._sourceVariable->_declaredLocation;
 
                 AddResourceUsageRecord(data, path, location._fileIndex, location._lineNumber,
                                        location._lineNumber, registerSize, lutRamBits, lutRamUsage, bRamBits, bRamUsage,
