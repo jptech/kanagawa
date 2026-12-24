@@ -5995,7 +5995,7 @@ class FifoCodeBuilder
 void CopyToFifo(Program& program, BasicBlock& basicBlock, Stage& stage, const size_t dstFifoIndex,
                 const FifoOffsetMap& destFifoOffsetMap, const LocalToPipelineRegisterMap& sourceRegisterIndexMap,
                 const RegisterIndexMap& originalToRenamedMap, FifoCodeBuilder& fcb,
-                const LocationSet& locations)
+                const std::set<FileAndLineNumber>& locations)
 {
     fcb.BeginEncode();
 
