@@ -749,8 +749,9 @@ void FunctionInstanceEnumerator::EvaluateCallbacks(const ParseTreeNode* const ro
             g_compiler->ObjectNameToPath(_moduleToCompile._placeholderObjectName), objectCallback,
             DefaultDefaultInitializeCallback, objectToFunctions);
 
-        // Export class instances should not be found as instances of globals in the traversal below
-        expectExportClassInstances = false;
+        // Globals are only registered during the default pass. That pass comes first, so the traversal below would only
+        // repeat a walk that has already succeeded.
+        return;
     }
 
     const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
@@ -777,11 +778,7 @@ void FunctionInstanceEnumerator::EvaluateCallbacks(const ParseTreeNode* const ro
                 kind_cast<const ReferenceType*>(declareNode->GetDeclaredType());
 
             // Static variables are handled while enumerating the containing function instance
-            // The _moduleToCompile._isDefaultPass term ensures that globals are only registered
-            // during the default pass.
-            // They should not be used in other passes.
-            if (declareNode->ContainsClassType() && !referenceType && !declareNode->IsStatic() &&
-                _moduleToCompile._isDefaultPass)
+            if (declareNode->ContainsClassType() && !referenceType && !declareNode->IsStatic())
             {
                 const AssignNode* const assignNode = declareNode->GetAssignNode();
 

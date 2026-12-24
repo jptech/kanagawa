@@ -1946,7 +1946,17 @@ struct _ParseTreeNode
         throw std::runtime_error("PrettyPrint not implemented");
     }
 
-    std::string GetExpressionString() const { return PrettyToIdentifier(PrettyPrint()); }
+    // The expression, in a form that can be used in a register name. Computed once: IR generation asks for it each time
+    // it evaluates the expression (in each loop iteration and inlined call), and by then the parse tree is final.
+    const std::string& GetExpressionString() const
+    {
+        if (!_expressionString)
+        {
+            _expressionString = std::make_unique<const std::string>(PrettyToIdentifier(PrettyPrint()));
+        }
+
+        return *_expressionString;
+    }
 
     // Returns true if the node is a leaf condition for condition coverage
     virtual bool IsConditionCoverageLeaf() const
@@ -1980,6 +1990,8 @@ struct _ParseTreeNode
     // Private to ensure that SetType is used
     // to allow the front-end type to override the type computed during type checking
     mutable const Type* _type;
+
+    mutable std::unique_ptr<const std::string> _expressionString;
 };
 
 class QualifiedNameNode : public ParseTreeNode
