@@ -4,7 +4,6 @@
 #include "pch.h"
 
 #include <iomanip>
-#include <sys/resource.h>
 
 volatile bool g_continueDebug = false;
 
@@ -26,11 +25,7 @@ struct TimingSnapshot
             return 1e-9 * static_cast<double>(kg::ProcessInstructions());
         }
 
-        rusage ru = {};
-        getrusage(RUSAGE_SELF, &ru);
-
-        return static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
-               1e-6 * static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+        return GetProcessCpuSeconds();
     }
 
     static TimingSnapshot Take(const Compiler& compiler)

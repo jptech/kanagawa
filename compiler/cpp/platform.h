@@ -16,6 +16,9 @@ enum class ConsoleColor
 
 void SetConsoleColor(const ConsoleColor color);
 
+// User and system CPU time of this process, in seconds
+double GetProcessCpuSeconds();
+
 class Window
 {
   public:

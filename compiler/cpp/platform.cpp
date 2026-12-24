@@ -5,6 +5,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sys/resource.h>
 #endif
 #include <assert.h>
 #include <map>
@@ -12,6 +13,17 @@
 #include <vector>
 
 #ifdef _WIN32
+double GetProcessCpuSeconds()
+{
+    FILETIME creation = {}, exit = {}, kernel = {}, user = {};
+    GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user);
+
+    const auto seconds = [](const FILETIME& t)
+    { return 1e-7 * static_cast<double>((static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime); };
+
+    return seconds(kernel) + seconds(user);
+}
+
 void SetConsoleColor(const ConsoleColor color)
 {
     uint16_t windowsColor = 0;
@@ -194,6 +206,15 @@ std::shared_ptr<Window> Window::Create(const size_t width, const size_t height)
 }
 
 #else
+double GetProcessCpuSeconds()
+{
+    rusage ru = {};
+    getrusage(RUSAGE_SELF, &ru);
+
+    return static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
+           1e-6 * static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+}
+
 void SetConsoleColor(const ConsoleColor color) {}
 
 class FakeWindow : public Window

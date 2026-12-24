@@ -3,6 +3,8 @@
 
 #include "pch.h"
 
+#include <llvm/ADT/bit.h>
+
 #include <cstring>
 #include <queue>
 
@@ -2907,7 +2909,7 @@ class BitConstantSolver
 
                     while (nonLocal != 0)
                     {
-                        const size_t local = (i * 64) + static_cast<size_t>(__builtin_ctzll(nonLocal));
+                        const size_t local = (i * 64) + static_cast<size_t>(llvm::countr_zero(nonLocal));
 
                         DataFlowAssertLocalRegister(_program, _numbering.RegisterIndex(local));
 
@@ -3990,7 +3992,7 @@ class BitConstantSolver
 
                 const uint64_t selected = entry._table & rows;
 
-                const size_t numRemainingSources = numSources - static_cast<size_t>(__builtin_popcount(knownMask));
+                const size_t numRemainingSources = numSources - static_cast<size_t>(llvm::popcount(knownMask));
 
                 if (selected == 0)
                 {

@@ -895,9 +895,9 @@ bool GroupedObjective::IsSearchable() const
 
     const auto add = [&](const size_t a, const size_t b)
     {
-        size_t result = 0;
+        const size_t result = a + b;
 
-        if (__builtin_add_overflow(a, b, &result))
+        if (result < a)
         {
             overflow = true;
         }
@@ -907,9 +907,9 @@ bool GroupedObjective::IsSearchable() const
 
     const auto multiply = [&](const size_t a, const size_t b)
     {
-        size_t result = 0;
+        const size_t result = a * b;
 
-        if (__builtin_mul_overflow(a, b, &result))
+        if ((b != 0) && (a > (std::numeric_limits<size_t>::max() / b)))
         {
             overflow = true;
         }

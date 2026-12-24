@@ -46,3 +46,14 @@ endif()
 
 # Add CIRCT to the build
 add_subdirectory(circt/llvm/llvm)
+
+# MSVC 14.52 (Visual Studio 2026) in its conforming mode rejects TokenBase in
+# circt/Support/PrettyPrinter.h: error C3539, "a template-argument cannot be a
+# type that contains 'auto'". These are the targets that include it; they give
+# up LLVM's shared precompiled header, which is compiled in that mode.
+if(MSVC AND MSVC_VERSION GREATER_EQUAL 1952)
+  foreach(_target obj.CIRCTSupport obj.CIRCTExportVerilog)
+    target_compile_options(${_target} PRIVATE /permissive)
+    set_target_properties(${_target} PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  endforeach()
+endif()
