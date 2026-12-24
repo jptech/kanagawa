@@ -3,11 +3,14 @@
 
 #include "export_modules.h"
 
+#include <algorithm>
+#include <atomic>
 #include <numeric>
 
 #include <circt/Conversion/ExportVerilog.h>
 #include <circt/Support/LoweringOptions.h>
 #include <llvm/Support/FormattedStream.h>
+#include <llvm/Support/ThreadPool.h>
 #include <mlir/IR/Threading.h>
 
 #include "Conversion/ExportVerilog/ExportVerilogInternals.h"
@@ -73,26 +76,46 @@ mlir::LogicalResult ExportModules(mlir::ModuleOp design, std::vector<std::string
 
     const std::vector<size_t> order = LargestFirst(context, ops);
 
-    mlir::parallelFor(context, 0, entries.size(),
-                      [&](const size_t i)
-                      {
-                          const size_t index = order[i];
+    // mlir::parallelFor, except that the errors come in the order of the design instead of the one that modules start in:
+    // the text of a print statement can cause some
+    mlir::ParallelDiagnosticHandler diagnostics(context);
+    std::atomic<size_t> next(0);
 
-                          if (mlir::Operation *const op = ops[index])
-                          {
-                              SharedEmitterState::EmissionList entry;
-                              entry.emplace_back(op);
+    const auto exportModules = [&]()
+    {
+        for (size_t i = next++; i < order.size(); i = next++)
+        {
+            const size_t index = order[i];
 
-                              llvm::raw_string_ostream stream(text[index]);
-                              llvm::formatted_raw_ostream formattedStream(stream);
+            if (mlir::Operation *const op = ops[index])
+            {
+                diagnostics.setOrderIDForThread(index);
 
-                              emitter.emitOps(entry, formattedStream, fileName, /*parallelize=*/false);
-                          }
-                          else
-                          {
-                              text[index] = entries[index].getStringData().str();
-                          }
-                      });
+                SharedEmitterState::EmissionList entry;
+                entry.emplace_back(op);
+
+                llvm::raw_string_ostream stream(text[index]);
+                llvm::formatted_raw_ostream formattedStream(stream);
+
+                emitter.emitOps(entry, formattedStream, fileName, /*parallelize=*/false);
+
+                diagnostics.eraseOrderIDForThread();
+            }
+            else
+            {
+                text[index] = entries[index].getStringData().str();
+            }
+        }
+    };
+
+    llvm::ThreadPoolTaskGroup tasks(context->getThreadPool());
+
+    for (size_t i = 0; i < std::min<size_t>(order.size(), context->getThreadPool().getMaxConcurrency()); i++)
+    {
+        tasks.async(exportModules);
+    }
+
+    tasks.wait();
 
     return mlir::failure(emitter.encounteredError);
 }
