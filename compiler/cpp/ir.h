@@ -2223,7 +2223,7 @@ struct Program
 
     void AddExportedType(const Type* const type, const ExportTypeBehavior behavior)
     {
-        if (const auto classType = dynamic_cast<const ClassType*>(type))
+        if (const auto classType = kind_cast<const ClassType*>(type))
         {
             // exported classes are handled separately
         }
@@ -3173,7 +3173,7 @@ class AllocatedStructRegister : public AllocatedRegister
     void Initialize(IRContext& context, const ParseTreeNode* const initialValueNode) const override
     {
         // Initializing a class instance with an initializer list is not yet supported
-        if (dynamic_cast<const ClassType*>(GetType()))
+        if (kind_cast<const ClassType*>(GetType()))
         {
             return;
         }

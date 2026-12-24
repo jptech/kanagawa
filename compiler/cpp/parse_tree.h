@@ -511,10 +511,63 @@ inline void DefaultDefaultInitializeCallback(const std::string&, const std::stri
 
 struct IRContext;
 
+// The classes that are asked for most often. A dynamic_cast searches the class hierarchy at run time
+enum class TypeKind
+{
+    Bool,
+    Float,
+    String,
+    StructUnion,
+    Array,
+    Memory,
+    Leaf,
+    Enum,
+    Class,
+    Reference,
+    Function,
+    Other
+};
+
+enum class NodeKind
+{
+    Identifier,
+    Type,
+    Function,
+    Assign,
+    Declare,
+    List,
+    BinaryOp,
+    Return,
+    Call,
+    VariableAccess,
+    ArrayAccess,
+    ScopedIdentifier,
+    Class,
+    Namespace,
+    Other
+};
+
+template <typename T, typename Kind> inline bool IsOfKind(const Kind kind)
+{
+    // GetKind() names the exact class
+    static_assert(std::is_final<T>::value, "kind_cast to a class with derived classes");
+
+    return kind == T::c_kind;
+}
+
+// The same as dynamic_cast, for classes that have a c_kind
+template <typename To, typename From> inline To kind_cast(From* const from)
+{
+    return (from && IsOfKind<std::remove_cv_t<std::remove_pointer_t<To>>>(from->GetKind())) ? static_cast<To>(from)
+                                                                                            : nullptr;
+}
+
 class Type
 {
   public:
     virtual ~Type(){};
+
+    virtual TypeKind GetKind() const { return TypeKind::Other; }
 
     virtual const Type* ResolveDeferredType(const Location&) const { return this; }
 
@@ -629,9 +682,13 @@ class VoidType : public Type
     VoidType& operator=(const VoidType& rhs);
 };
 
-class StringType : public Type
+class StringType final : public Type
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::String;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     size_t GetBitWidth() const override;
 
     std::string GetName() const override { return std::string("string"); }
@@ -655,9 +712,13 @@ class StringType : public Type
     StringType& operator=(const StringType& rhs);
 };
 
-class BoolType : public Type
+class BoolType final : public Type
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Bool;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     size_t GetBitWidth() const override { return 1; }
 
     std::string GetName() const override { return std::string("bool"); }
@@ -681,9 +742,13 @@ class BoolType : public Type
     BoolType& operator=(const BoolType& rhs);
 };
 
-class FloatType : public Type
+class FloatType final : public Type
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Float;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     FloatType(const size_t bitWidth) : _bitWidth(bitWidth) {}
 
     size_t GetBitWidth() const override { return _bitWidth; }
@@ -750,9 +815,13 @@ class ArrayTypeBase : public Type
     ArrayTypeBase& operator=(const ArrayTypeBase& rhs);
 };
 
-class ArrayType : public ArrayTypeBase
+class ArrayType final : public ArrayTypeBase
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Array;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     ArrayType(const Type* const elementType, const size_t arraySize, const Location& location);
 
     const Type* ResolveDeferredType(const Location& location) const override;
@@ -784,9 +853,13 @@ class ArrayType : public ArrayTypeBase
     ArrayType& operator=(const ArrayType& rhs);
 };
 
-class MemoryType : public ArrayTypeBase
+class MemoryType final : public ArrayTypeBase
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Memory;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     MemoryType(const Type* const elementType, const size_t arraySize, const ParseTreeMemoryType memoryType,
                const ScopedIdentifierNode* const eccFuncNameNode, const bool autoInitialize, const Location& location);
 
@@ -830,9 +903,13 @@ class MemoryType : public ArrayTypeBase
     const bool _autoInitialize;
 };
 
-class StructUnionType : public Type
+class StructUnionType final : public Type
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::StructUnion;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     typedef std::pair<std::string, const DeclareNode*> EntryType;
 
     StructUnionType(const std::string& name, ContainerType type, const std::vector<EntryType>& children);
@@ -884,6 +961,10 @@ class StructUnionType : public Type
 class LeafType : public Type
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Leaf;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     LeafType(const BaseType baseType, const size_t bitCount, const Location& location);
 
     size_t GetBitWidth() const override;
@@ -909,9 +990,13 @@ class LeafType : public Type
     size_t _width;
 };
 
-class EnumType : public LeafType
+class EnumType final : public LeafType
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Enum;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     typedef std::pair<std::string, mp_int> EntryType;
 
     EnumType(const std::string& name, const LeafType* baseType, const std::vector<EntryType>& constants,
@@ -941,6 +1026,11 @@ class EnumType : public LeafType
     const Location _location;
 };
 
+template <> inline bool IsOfKind<LeafType>(const TypeKind kind)
+{
+    return (kind == TypeKind::Leaf) || (kind == TypeKind::Enum);
+}
+
 class ExternClassTemplateType : public Type
 {
   public:
@@ -964,9 +1054,13 @@ class ExternClassTemplateType : public Type
     std::set<const ClassType*> _classes;
 };
 
-class ClassType : public Type
+class ClassType final : public Type
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Class;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     typedef std::pair<std::string, const DeclareNode*> EntryType;
 
     ClassType(const std::string& className, const std::vector<EntryType>& memberVariables,
@@ -1075,9 +1169,13 @@ class ClassType : public Type
     std::optional<std::string> _externName;
 };
 
-class ReferenceType : public Type
+class ReferenceType final : public Type
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Reference;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     ReferenceType(const Type* const referencedType) : _referencedType(referencedType) {}
 
     size_t GetBitWidth() const override;
@@ -1584,9 +1682,13 @@ struct FunctionDesc
     std::string GetParameterList() const;
 };
 
-class FunctionType : public Type
+class FunctionType final : public Type
 {
   public:
+    static constexpr TypeKind c_kind = TypeKind::Function;
+
+    TypeKind GetKind() const override { return c_kind; }
+
     FunctionType(const std::vector<const Type*>& paramTypes, const std::vector<std::string>& paramNames,
                  const Type* const returnType, const ParseTreeFunctionModifier modifiers,
                  const boost::optional<size_t> latency, const boost::optional<size_t> isLastParameterIndex)
@@ -1749,6 +1851,8 @@ struct _ParseTreeNode
 
     virtual ~_ParseTreeNode() {}
 
+    virtual NodeKind GetKind() const { return NodeKind::Other; }
+
     virtual void TypeCheck(TypeCheckContext& context) const = 0;
 
     virtual void TypeCheckForAssignment(TypeCheckContext& context) const { TypeCheck(context); }
@@ -1781,13 +1885,13 @@ struct _ParseTreeNode
     KnownValue TryGetKnownValue(KnownValueContext& context, const Type* const resultType) const
     {
         // First check the type of this node
-        const LeafType* const leafType = dynamic_cast<const LeafType*>(_type);
+        const LeafType* const leafType = kind_cast<const LeafType*>(_type);
 
-        const BoolType* const boolType = dynamic_cast<const BoolType*>(_type);
+        const BoolType* const boolType = kind_cast<const BoolType*>(_type);
 
-        const FloatType* const floatType = dynamic_cast<const FloatType*>(_type);
+        const FloatType* const floatType = kind_cast<const FloatType*>(_type);
 
-        const StringType* const stringType = dynamic_cast<const StringType*>(_type);
+        const StringType* const stringType = kind_cast<const StringType*>(_type);
 
         if (boolType || leafType || stringType || (floatType && (floatType->GetBitWidth() == 32)))
         {
@@ -1939,9 +2043,13 @@ class TemplateInstanceNode : public ParseTreeNode
     const ParseTreeNode* const _args;
 };
 
-class ScopedIdentifierNode : public ParseTreeNode
+class ScopedIdentifierNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::ScopedIdentifier;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     ScopedIdentifierNode(const ParseTreeNode* const identifier) : _identifierNode(identifier) {}
 
     void TypeCheck(TypeCheckContext& context) const override {}
@@ -2054,9 +2162,13 @@ class BoolNode : public ParseTreeNode
     const bool _value;
 };
 
-class IdentifierNode : public ParseTreeNode
+class IdentifierNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Identifier;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     IdentifierNode(const std::string& str) : _value(str) {}
 
     void TypeCheck(TypeCheckContext& context) const override;
@@ -2172,9 +2284,13 @@ class DeferredType : public Type
     std::string _name;
 };
 
-class TypeNode : public ParseTreeNode
+class TypeNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Type;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     TypeNode(const Type* const type);
     TypeNode(const Scope scope, const std::string& name, const Type* const type);
 
@@ -2203,9 +2319,13 @@ class CallNode;
 struct BasicBlock;
 struct Function;
 
-class FunctionNode : public ParseTreeNode
+class FunctionNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Function;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     FunctionNode(const ParseTreeNode* modifier, const ParseTreeNode* const returnType, const ParseTreeNode* const name,
                  const ParseTreeNode* const params, const ParseTreeNode* const statements,
                  const std::string& unmangledName);
@@ -2407,9 +2527,13 @@ class FunctionNode : public ParseTreeNode
     mutable ParseTreeMemberProtectionModifier _protectionModifier;
 };
 
-class AssignNode : public ParseTreeNode
+class AssignNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Assign;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     AssignNode(const ParseTreeNode* const lhs, const ParseTreeNode* const rhs, const bool isGlobalInit,
                const bool isInitialAssignment)
         : _lhs(lhs), _rhs(rhs), _isGlobalInit(isGlobalInit), _isInitialAssignment(isInitialAssignment)
@@ -2451,9 +2575,13 @@ class AssignNode : public ParseTreeNode
     const bool _isInitialAssignment;
 };
 
-class DeclareNode : public ParseTreeNode
+class DeclareNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Declare;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     // Defines the scope that a declaration appears in
     enum class DeclarationScope
     {
@@ -2613,7 +2741,7 @@ class FunctionTypeParamNode : public ParseTreeNode
 
     bool HasName() const { return _name != nullptr; }
 
-    const std::string& GetName() const { return dynamic_cast<const IdentifierNode*>(_name)->GetValue(); }
+    const std::string& GetName() const { return kind_cast<const IdentifierNode*>(_name)->GetValue(); }
 
     bool HasLastAttribute() const;
 
@@ -2622,9 +2750,13 @@ class FunctionTypeParamNode : public ParseTreeNode
     const ParseTreeNode* const _attr;
 };
 
-class NodeList : public ParseTreeNode
+class NodeList final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::List;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     NodeList() {}
 
     void TypeCheck(TypeCheckContext& context) const override;
@@ -2732,7 +2864,7 @@ class RangeForLoopNode : public LoopNode
   public:
     RangeForLoopNode(const ParseTreeNode* const modifiers, const ParseTreeNode* const declareNode,
                      const ParseTreeNode* const bound, const ParseTreeNode* const body)
-        : LoopNode(modifiers, body), _declareNode(dynamic_cast<const DeclareNode*>(declareNode)), _bound(bound),
+        : LoopNode(modifiers, body), _declareNode(kind_cast<const DeclareNode*>(declareNode)), _bound(bound),
           _boundMinusOneRegister(nullptr)
     {
     }
@@ -2811,9 +2943,13 @@ class MuxOpNode : public ParseTreeNode
     const ParseTreeNode* const _expressionList;
 };
 
-class BinaryOpNode : public ParseTreeNode
+class BinaryOpNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::BinaryOp;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     BinaryOpNode(const ParseTreeBinaryOpType type, const ParseTreeNode* const lhs, const ParseTreeNode* const rhs)
         : _opType(type), _lhs(lhs), _rhs(rhs)
     {
@@ -2909,9 +3045,13 @@ class SizeOfNode : public ParseTreeNode
     mutable size_t _result;
 };
 
-class ReturnNode : public ParseTreeNode
+class ReturnNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Return;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     ReturnNode(const ParseTreeNode* const value) : _value(value), _returnType(nullptr) {}
 
     void TypeCheck(TypeCheckContext& context) const override;
@@ -3132,12 +3272,16 @@ struct ExternalClassInstanceName
     std::string _objectName;
 };
 
-class CallNode : public ParseTreeNode
+class CallNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Call;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     CallNode(const ParseTreeNode* const object, const ParseTreeNode* const name, const ParseTreeNode* const arguments,
              const ParseTreeNode* const modifiers)
-        : _object(object), _scopedName(dynamic_cast<const ScopedIdentifierNode*>(name)), _args(arguments),
+        : _object(object), _scopedName(kind_cast<const ScopedIdentifierNode*>(name)), _args(arguments),
           _modifiers(modifiers), _containingFunction(nullptr), _calledClassType(nullptr), _callSiteClassType(nullptr)
     {
     }
@@ -3225,7 +3369,7 @@ class CallNode : public ParseTreeNode
 
     std::string PrettyPrint() const override
     {
-        return GetName() + "(" + dynamic_cast<const NodeList*>(_args)->PrettyPrint() + ")";
+        return GetName() + "(" + kind_cast<const NodeList*>(_args)->PrettyPrint() + ")";
     }
 
     void SetClassTypes(const ClassType* const calledClassType, const ClassType* const callSiteClassType)
@@ -3315,7 +3459,7 @@ class EnumConstantNode : public ParseTreeNode
 {
   public:
     EnumConstantNode(const ParseTreeNode* const identifier, const ParseTreeNode* const value, const Scope& scope)
-        : _identifier(dynamic_cast<const IdentifierNode*>(identifier)), _value(value), _scope(scope)
+        : _identifier(kind_cast<const IdentifierNode*>(identifier)), _value(value), _scope(scope)
     {
         assert(_identifier);
     }
@@ -3426,9 +3570,13 @@ class LValNode
                               const AllocatedRegister* const src, const Location& location);
 };
 
-class VariableAccessNode : public ParseTreeNode, public LValNode, public CallbackRValNode
+class VariableAccessNode final : public ParseTreeNode, public LValNode, public CallbackRValNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::VariableAccess;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     VariableAccessNode(ScopedIdentifierNode* const scopedName, const bool isKnownConst)
         : _scopedIdentifierNode(scopedName), _isKnownConstInitialSet(isKnownConst)
     {
@@ -3484,9 +3632,13 @@ class VariableAccessNode : public ParseTreeNode, public LValNode, public Callbac
     const bool _isKnownConstInitialSet;
 };
 
-class ArrayAccessNode : public ParseTreeNode, public LValNode
+class ArrayAccessNode final : public ParseTreeNode, public LValNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::ArrayAccess;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     ArrayAccessNode(const ParseTreeNode* const ary, const ParseTreeNode* const indexNode)
         : _array(ary), _indexNode(indexNode)
     {
@@ -3693,9 +3845,13 @@ class MemberModifierNode : public ParseTreeNode
     const ParseTreeMemberProtectionModifier _modifier;
 };
 
-class ClassNode : public ParseTreeNode
+class ClassNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Class;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     ClassNode(const ParseTreeNode* const name, const ParseTreeNode* const members,
               const ParseTreeNode* const templateInstance, const Scope& namespaceScope,
               const std::string& unmangledName);
@@ -3983,7 +4139,7 @@ class InlineExternalModuleNode : public ParseTreeNode
 
     void Visit(const VisitFunction& visitFunction, VisitContext& context) const override;
 
-    const std::string& GetName() const { return dynamic_cast<const IdentifierNode*>(_nameNode)->GetValue(); }
+    const std::string& GetName() const { return kind_cast<const IdentifierNode*>(_nameNode)->GetValue(); }
 
   private:
     InlineExternalModuleNode& operator=(const InlineExternalModuleNode&);
@@ -4079,9 +4235,13 @@ class ExternNode : public ParseTreeNode
     const ParseTreeNode* const _attributes;
 };
 
-class NamespaceNode : public ParseTreeNode
+class NamespaceNode final : public ParseTreeNode
 {
   public:
+    static constexpr NodeKind c_kind = NodeKind::Namespace;
+
+    NodeKind GetKind() const override { return c_kind; }
+
     NamespaceNode(const ParseTreeNode* const identifier, const ParseTreeNode* const body)
         : _identifierNode(identifier), _bodyNode(body)
     {

@@ -199,9 +199,9 @@ FunctionInstanceEnumerator::TraverseParseTree(const ParseTreeNode* root)
 
     const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
     {
-        const FunctionNode* const functionNode = dynamic_cast<const FunctionNode*>(node);
-        const NamespaceNode* const namespaceNode = dynamic_cast<const NamespaceNode*>(node);
-        const ClassNode* const classNode = dynamic_cast<const ClassNode*>(node);
+        const FunctionNode* const functionNode = kind_cast<const FunctionNode*>(node);
+        const NamespaceNode* const namespaceNode = kind_cast<const NamespaceNode*>(node);
+        const ClassNode* const classNode = kind_cast<const ClassNode*>(node);
 
         if (functionNode)
         {
@@ -220,7 +220,7 @@ FunctionInstanceEnumerator::TraverseParseTree(const ParseTreeNode* root)
         }
         else if (classNode)
         {
-            const ClassType* const classType = dynamic_cast<const ClassType*>(classNode->GetType());
+            const ClassType* const classType = kind_cast<const ClassType*>(classNode->GetType());
 
             context._classTypeStack.push(classType);
 
@@ -354,16 +354,16 @@ ResolvedCall ResolveFunctionCall(const UnresolvedCall& unresolvedCall, const Loc
         const Type* const calledObjectType = explictObject->GetType();
 
         // explictObject can either be an instance of a class or it can be an external module
-        calledClassType = dynamic_cast<const ClassType*>(calledObjectType);
+        calledClassType = kind_cast<const ClassType*>(calledObjectType);
 
-        const ReferenceType* const calledReferenceType = dynamic_cast<const ReferenceType*>(calledObjectType);
+        const ReferenceType* const calledReferenceType = kind_cast<const ReferenceType*>(calledObjectType);
 
-        const FunctionType* const calledFunctionType = dynamic_cast<const FunctionType*>(calledObjectType);
+        const FunctionType* const calledFunctionType = kind_cast<const FunctionType*>(calledObjectType);
 
         if (calledReferenceType)
         {
             assert(!calledClassType);
-            calledClassType = dynamic_cast<const ClassType*>(calledReferenceType->_referencedType);
+            calledClassType = kind_cast<const ClassType*>(calledReferenceType->_referencedType);
             assert(calledClassType);
 
             result._callByReference = true;
@@ -755,9 +755,9 @@ void FunctionInstanceEnumerator::EvaluateCallbacks(const ParseTreeNode* const ro
 
     const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
     {
-        const ClassNode* const classNode = dynamic_cast<const ClassNode*>(node);
-        const NamespaceNode* const namespaceNode = dynamic_cast<const NamespaceNode*>(node);
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+        const ClassNode* const classNode = kind_cast<const ClassNode*>(node);
+        const NamespaceNode* const namespaceNode = kind_cast<const NamespaceNode*>(node);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
         if (classNode)
         {
@@ -774,7 +774,7 @@ void FunctionInstanceEnumerator::EvaluateCallbacks(const ParseTreeNode* const ro
         else if (declareNode)
         {
             const ReferenceType* const referenceType =
-                dynamic_cast<const ReferenceType*>(declareNode->GetDeclaredType());
+                kind_cast<const ReferenceType*>(declareNode->GetDeclaredType());
 
             // Static variables are handled while enumerating the containing function instance
             // The _moduleToCompile._isDefaultPass term ensures that globals are only registered
@@ -967,12 +967,12 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
 
         const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
         {
-            const CallNode* const callNode = dynamic_cast<const CallNode*>(node);
-            const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
-            const BinaryOpNode* const binaryOpNode = dynamic_cast<const BinaryOpNode*>(node);
-            const AssignNode* const assignNode = dynamic_cast<const AssignNode*>(node);
-            const VariableAccessNode* const variableAccessNode = dynamic_cast<const VariableAccessNode*>(node);
-            const ArrayAccessNode* const arrayAccessNode = dynamic_cast<const ArrayAccessNode*>(node);
+            const CallNode* const callNode = kind_cast<const CallNode*>(node);
+            const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
+            const BinaryOpNode* const binaryOpNode = kind_cast<const BinaryOpNode*>(node);
+            const AssignNode* const assignNode = kind_cast<const AssignNode*>(node);
+            const VariableAccessNode* const variableAccessNode = kind_cast<const VariableAccessNode*>(node);
+            const ArrayAccessNode* const arrayAccessNode = kind_cast<const ArrayAccessNode*>(node);
 
             const auto addToWorkList = [&](const FunctionInstance& fi)
             {
@@ -1130,7 +1130,7 @@ void FunctionInstanceEnumerator::Enumerate(const ParseTreeNode* const root)
                     // Validate that static local objects do not have exported methods
                     const auto validateCallback = [&](const Type* const type)
                     {
-                        const ClassType* const classType = dynamic_cast<const ClassType*>(type);
+                        const ClassType* const classType = kind_cast<const ClassType*>(type);
 
                         if (classType)
                         {
@@ -1277,7 +1277,7 @@ void FunctionInstanceEnumerator::RegisterExportClassInstance(
             continue;
         }
 
-        if (dynamic_cast<const FunctionType*>(member.second->GetDeclaredType()))
+        if (kind_cast<const FunctionType*>(member.second->GetDeclaredType()))
         {
             // Generate a FunctionNode for an export function
             // When the exported class calls the callback

@@ -41,7 +41,7 @@ ErrStream GetCompilerErrorStream(const Location& location, const CompileError er
 
 void TypeCheckArrayIndex(const ParseTreeNode* const indexNode, const Location& location)
 {
-    const LeafType* const indexType = dynamic_cast<const LeafType*>(indexNode->GetType());
+    const LeafType* const indexType = kind_cast<const LeafType*>(indexNode->GetType());
 
     if (!indexType)
     {
@@ -52,7 +52,7 @@ void TypeCheckArrayIndex(const ParseTreeNode* const indexNode, const Location& l
 // Validates that the same attribute is not specified more than once
 void CheckForMultipleAttributes(const ParseTreeNode* const modifiers, const Location& location)
 {
-    const std::vector<const ParseTreeNode*>& modifierList = dynamic_cast<const NodeList*>(modifiers)->Children();
+    const std::vector<const ParseTreeNode*>& modifierList = kind_cast<const NodeList*>(modifiers)->Children();
 
     std::set<unsigned> attributes;
 
@@ -94,7 +94,7 @@ Scope ScopeFromNodeList(const ParseTreeNode* const scopeNode)
 {
     Scope result;
 
-    const NodeList* const nodeList = dynamic_cast<const NodeList*>(scopeNode);
+    const NodeList* const nodeList = kind_cast<const NodeList*>(scopeNode);
 
     const std::vector<const ParseTreeNode*>& nodes = nodeList->Children();
 
@@ -102,7 +102,7 @@ Scope ScopeFromNodeList(const ParseTreeNode* const scopeNode)
 
     for (auto it = nodes.rbegin(); it != nodes.rend(); ++it)
     {
-        result.push_back(dynamic_cast<const IdentifierNode*>(*it)->GetValue());
+        result.push_back(kind_cast<const IdentifierNode*>(*it)->GetValue());
     }
 
     return result;
@@ -111,13 +111,13 @@ Scope ScopeFromNodeList(const ParseTreeNode* const scopeNode)
 void GetMembers(const ParseTreeNode* const members, const ParseTreeMemberProtectionModifier initialProtectionModifier,
                 Compiler::MemberVariableList& memberVariables, Compiler::MemberFunctionList& memberFunctions)
 {
-    const std::vector<const ParseTreeNode*>& memberNodes = dynamic_cast<const NodeList*>(members)->Children();
+    const std::vector<const ParseTreeNode*>& memberNodes = kind_cast<const NodeList*>(members)->Children();
 
     ParseTreeMemberProtectionModifier memberProtectionModifier = initialProtectionModifier;
 
     for (const ParseTreeNode* memberNode : memberNodes)
     {
-        auto declareNode = dynamic_cast<const DeclareNode*>(memberNode);
+        auto declareNode = kind_cast<const DeclareNode*>(memberNode);
 
         auto memberModifierNode = dynamic_cast<const MemberModifierNode*>(memberNode);
 
@@ -142,9 +142,9 @@ void GetMembers(const ParseTreeNode* const members, const ParseTreeMemberProtect
         {
             const ParseTreeNode* const body = nestedScopeNode->GetBody();
 
-            const FunctionNode* const functionNode = dynamic_cast<const FunctionNode*>(body);
+            const FunctionNode* const functionNode = kind_cast<const FunctionNode*>(body);
 
-            const ClassNode* const classNode = dynamic_cast<const ClassNode*>(body);
+            const ClassNode* const classNode = kind_cast<const ClassNode*>(body);
 
             const InlineExternalModuleNode* const fixedLatencyFunction =
                 dynamic_cast<const InlineExternalModuleNode*>(body);
@@ -636,7 +636,7 @@ std::vector<StructUnionType::EntryType> StructUnionType::GetFlattenedMembers() c
     {
         const Type* const memberType = member.second->GetDeclaredType();
 
-        const StructUnionType* const memberStructType = dynamic_cast<const StructUnionType*>(memberType);
+        const StructUnionType* const memberStructType = kind_cast<const StructUnionType*>(memberType);
 
         if (memberStructType && (memberStructType->_type == ContainerType::Struct))
         {
@@ -779,7 +779,7 @@ const Type* ClassType::TryGetMemberType(const Scope& scope, const std::string& n
 // Returns nullptr if the provided name does not match any callback
 const FunctionType* ClassType::GetCallbackType(const Scope& scope, const std::string& name) const
 {
-    return dynamic_cast<const FunctionType*>(TryGetMemberType(scope, name));
+    return kind_cast<const FunctionType*>(TryGetMemberType(scope, name));
 }
 
 bool ClassType::ContainsMethod(const std::string& name) const
@@ -852,7 +852,7 @@ void ClassType::RegisterObjects(const RegisterObjectsMode mode, const std::strin
     // Class callbacks
     for (const EntryType& entry : _memberVariables)
     {
-        const FunctionType* const functionType = dynamic_cast<const FunctionType*>(entry.second->GetDeclaredType());
+        const FunctionType* const functionType = kind_cast<const FunctionType*>(entry.second->GetDeclaredType());
 
         if (functionType)
         {
@@ -1026,8 +1026,8 @@ void StringType::ExportVerilog(SourceWriter& writer, const std::string& name) co
 // to ensure the output type is clear
 std::string ArrayType::GetNameWithDimensions(std::vector<size_t>& dims) const
 {
-    const ArrayType* const elementArrayType = dynamic_cast<const ArrayType*>(_elementType);
-    const MemoryType* const elementMemoryType = dynamic_cast<const MemoryType*>(_elementType);
+    const ArrayType* const elementArrayType = kind_cast<const ArrayType*>(_elementType);
+    const MemoryType* const elementMemoryType = kind_cast<const MemoryType*>(_elementType);
 
     std::string result;
 
@@ -1095,7 +1095,7 @@ std::string ArrayType::GetCppMemberModifier(const size_t srcOffset, const size_t
 // For symbols
 std::string MemoryType::GetName() const
 {
-    const ArrayType* const elementArrayType = dynamic_cast<const ArrayType*>(_elementType);
+    const ArrayType* const elementArrayType = kind_cast<const ArrayType*>(_elementType);
 
     std::string result = "[[memory]] ";
 
@@ -1231,7 +1231,7 @@ void _ParseTreeNode::ResolveDeferredTypes() const
     Visit(
         [](const ParseTreeNode* const node, const VisitChildrenFunction& visitChildren)
         {
-            if (auto t = dynamic_cast<const TypeNode* const>(node))
+            if (auto t = kind_cast<const TypeNode* const>(node))
             {
                 t->ResolveDeferredTypes();
             }
@@ -1251,12 +1251,12 @@ void _ParseTreeNode::SetType(const Type* const type, const SetTypeBehavior behav
     // This is not done for enums, because the front-end passes an integer type
     // rather than the enum type.
     if (_frontEndType && (_frontEndType != type) && (behavior == SetTypeBehavior::Default) &&
-        (dynamic_cast<const EnumType*>(type) == nullptr))
+        (kind_cast<const EnumType*>(type) == nullptr))
     {
         // Front-end only provides integer types
-        assert(dynamic_cast<const LeafType*>(_frontEndType));
+        assert(kind_cast<const LeafType*>(_frontEndType));
 
-        assert(!type || dynamic_cast<const LeafType*>(type));
+        assert(!type || kind_cast<const LeafType*>(type));
 
         _type = _frontEndType;
     }
@@ -1342,7 +1342,7 @@ std::optional<std::string> TypeNode::GetTypedefName() const
 
 void TypeNode::TypeCheck(TypeCheckContext& context) const
 {
-    if (auto mem = dynamic_cast<const MemoryType*>(GetType()))
+    if (auto mem = kind_cast<const MemoryType*>(GetType()))
     {
         if (!mem->_elementType->IsPod())
         {
@@ -1372,7 +1372,7 @@ KnownValue TryGetVisitKnownValue(VisitContext& context, const ParseTreeNode* con
 
 bool IsUnsignedOrNonNegative(TypeCheckContext& context, const ParseTreeNode* const node, const Location& location)
 {
-    const LeafType* const leafType = dynamic_cast<const LeafType*>(node->GetType());
+    const LeafType* const leafType = kind_cast<const LeafType*>(node->GetType());
 
     if (!leafType)
     {
@@ -1429,7 +1429,7 @@ ParseTreeFunctionModifier GetFunctionModifiers(const ParseTreeNode* const modifi
 {
     uint32_t result = ParseTreeFunctionModifierNone;
 
-    const std::vector<const ParseTreeNode*>& modifiers = dynamic_cast<const NodeList*>(modifierList)->Children();
+    const std::vector<const ParseTreeNode*>& modifiers = kind_cast<const NodeList*>(modifierList)->Children();
 
     for (const ParseTreeNode* modifierParseTreeNode : modifiers)
     {
@@ -1458,7 +1458,7 @@ boost::optional<size_t> GetFunctionLatency(const ParseTreeNode* const modifierLi
 {
     boost::optional<size_t> latency;
 
-    if (const auto list = dynamic_cast<const NodeList*>(modifierList))
+    if (const auto list = kind_cast<const NodeList*>(modifierList))
     {
         for (const auto node : list->Children())
         {
@@ -1484,7 +1484,7 @@ size_t GetFunctionMaxThreadCount(const ParseTreeNode* const modifierList, const 
 
     size_t maxThreadCountNodeCount = 0;
 
-    const std::vector<const ParseTreeNode*>& modifiers = dynamic_cast<const NodeList*>(modifierList)->Children();
+    const std::vector<const ParseTreeNode*>& modifiers = kind_cast<const NodeList*>(modifierList)->Children();
 
     for (const ParseTreeNode* modifierParseTreeNode : modifiers)
     {
@@ -1564,7 +1564,7 @@ size_t GetFunctionThreadRate(const ParseTreeNode* const modifierList, const Loca
 
     size_t threadRateNodeCount = 0;
 
-    const std::vector<const ParseTreeNode*>& modifiers = dynamic_cast<const NodeList*>(modifierList)->Children();
+    const std::vector<const ParseTreeNode*>& modifiers = kind_cast<const NodeList*>(modifierList)->Children();
 
     for (const ParseTreeNode* modifierParseTreeNode : modifiers)
     {
@@ -1603,7 +1603,7 @@ boost::optional<size_t> GetFunctionFixedLatency(const ParseTreeNode* const modif
 {
     boost::optional<size_t> result;
 
-    const std::vector<const ParseTreeNode*>& modifiers = dynamic_cast<const NodeList*>(modifierList)->Children();
+    const std::vector<const ParseTreeNode*>& modifiers = kind_cast<const NodeList*>(modifierList)->Children();
 
     for (const ParseTreeNode* modifierParseTreeNode : modifiers)
     {
@@ -1657,7 +1657,7 @@ size_t FunctionNode::GetLatency() const
 
 size_t FunctionNode::GetParameterCount() const
 {
-    const NodeList* const parametersNode = dynamic_cast<const NodeList*>(_params);
+    const NodeList* const parametersNode = kind_cast<const NodeList*>(_params);
 
     const std::vector<const ParseTreeNode*>& parameters = parametersNode->Children();
 
@@ -1666,13 +1666,13 @@ size_t FunctionNode::GetParameterCount() const
 
 const DeclareNode* FunctionNode::GetParameterDeclareNode(const size_t index) const
 {
-    const NodeList* const parametersNode = dynamic_cast<const NodeList*>(_params);
+    const NodeList* const parametersNode = kind_cast<const NodeList*>(_params);
 
     const std::vector<const ParseTreeNode*>& parameters = parametersNode->Children();
 
     assert(index < parameters.size());
 
-    const DeclareNode* const paramDeclaration = dynamic_cast<const DeclareNode*>(parameters[index]);
+    const DeclareNode* const paramDeclaration = kind_cast<const DeclareNode*>(parameters[index]);
 
     return paramDeclaration;
 }
@@ -1740,10 +1740,10 @@ ParseTreeMemberProtectionModifier FunctionNode::GetProtectionModifier() const { 
 // Determines if a type can be used as a return/parameter type for an export function (framework mode only)
 bool IsLegalWrapperType(const Type* const inputType)
 {
-    const LeafType* const leafType = dynamic_cast<const LeafType*>(inputType);
-    const FloatType* const floatType = dynamic_cast<const FloatType*>(inputType);
-    const ArrayType* const arrayType = dynamic_cast<const ArrayType*>(inputType);
-    const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(inputType);
+    const LeafType* const leafType = kind_cast<const LeafType*>(inputType);
+    const FloatType* const floatType = kind_cast<const FloatType*>(inputType);
+    const ArrayType* const arrayType = kind_cast<const ArrayType*>(inputType);
+    const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(inputType);
 
     bool result = false;
 
@@ -1792,7 +1792,7 @@ void FunctionNode::TypeCheck(TypeCheckContext& context) const
     _classType = context._global._classStack.top();
 
     // Register function types with global map
-    const IdentifierNode* const nameIdentifierNode = dynamic_cast<const IdentifierNode*>(_name);
+    const IdentifierNode* const nameIdentifierNode = kind_cast<const IdentifierNode*>(_name);
 
     // The name to pass to RegisterFunction()
     std::string registrationName = nameIdentifierNode->GetValue();
@@ -1814,7 +1814,7 @@ void FunctionNode::TypeCheck(TypeCheckContext& context) const
         _containingScope = functionScope;
     }
 
-    const NodeList* const parametersNode = dynamic_cast<const NodeList*>(_params);
+    const NodeList* const parametersNode = kind_cast<const NodeList*>(_params);
 
     const std::vector<const ParseTreeNode*>& parameters = parametersNode->Children();
 
@@ -1874,7 +1874,7 @@ void FunctionNode::TypeCheck(TypeCheckContext& context) const
     {
         const ParseTreeNode* const param = parameters[parameterIndex];
 
-        const DeclareNode* const paramDeclaration = dynamic_cast<const DeclareNode*>(param);
+        const DeclareNode* const paramDeclaration = kind_cast<const DeclareNode*>(param);
 
         functionDesc._parameterNames.push_back(paramDeclaration->GetDeclaredName());
 
@@ -1884,7 +1884,7 @@ void FunctionNode::TypeCheck(TypeCheckContext& context) const
         {
             numEndTransactionParameters++;
 
-            const BoolType* const paramTypeBoolean = dynamic_cast<const BoolType*>(paramDeclaration->GetDeclaredType());
+            const BoolType* const paramTypeBoolean = kind_cast<const BoolType*>(paramDeclaration->GetDeclaredType());
 
             if (!paramTypeBoolean)
             {
@@ -1965,11 +1965,11 @@ void FunctionNode::TypeCheck(TypeCheckContext& context) const
         if (1 == context._global._returnCount)
         {
             const std::vector<const ParseTreeNode*>& statements =
-                dynamic_cast<const NodeList*>(_statements)->Children();
+                kind_cast<const NodeList*>(_statements)->Children();
 
             const ParseTreeNode* const lastStatement = statements.back();
 
-            const ReturnNode* const returnNode = dynamic_cast<const ReturnNode*>(lastStatement);
+            const ReturnNode* const returnNode = kind_cast<const ReturnNode*>(lastStatement);
 
             if (!returnNode)
             {
@@ -2011,7 +2011,7 @@ void FunctionNode::TypeCheck(TypeCheckContext& context) const
 
     if (GetModifiers() & ParseTreeFunctionModifierPipelined)
     {
-        const std::vector<const ParseTreeNode*>& params = dynamic_cast<const NodeList*>(_params)->Children();
+        const std::vector<const ParseTreeNode*>& params = kind_cast<const NodeList*>(_params)->Children();
 
         if (params.empty())
         {
@@ -2021,7 +2021,7 @@ void FunctionNode::TypeCheck(TypeCheckContext& context) const
         else
         {
             const LeafType* const param0Type =
-                dynamic_cast<const LeafType*>(dynamic_cast<const DeclareNode*>(params[0])->GetDeclaredType());
+                kind_cast<const LeafType*>(kind_cast<const DeclareNode*>(params[0])->GetDeclaredType());
 
             if (!param0Type || (param0Type->_baseType != BaseType::Uint))
             {
@@ -2084,7 +2084,7 @@ void FunctionNode::Visit(const VisitFunction& visitFunction, VisitContext& conte
     visitFunction(this, callback);
 }
 
-const std::string& FunctionNode::GetName() const { return dynamic_cast<const IdentifierNode*>(_name)->GetValue(); }
+const std::string& FunctionNode::GetName() const { return kind_cast<const IdentifierNode*>(_name)->GetValue(); }
 
 const std::string& FunctionNode::GetUnmangledName() const { return _unmangledName; }
 
@@ -2094,7 +2094,7 @@ const Scope FunctionNode::GetContainingScope() const { return _containingScope; 
 
 ParseTreeFunctionModifier FunctionNode::GetModifiers() const { return _modifiers; }
 
-const Type* FunctionNode::GetReturnType() const { return dynamic_cast<const TypeNode*>(_returnType)->GetType(); }
+const Type* FunctionNode::GetReturnType() const { return kind_cast<const TypeNode*>(_returnType)->GetType(); }
 
 bool FunctionNode::IsInline() const { return (_modifiers & ParseTreeFunctionModifierInline); }
 
@@ -2266,14 +2266,14 @@ void DeclareNode::TypeCheck(TypeCheckContext& context) const
     // This is saved as a member for AllocateRegisters()
     _classType = context._global._classStack.top();
 
-    const IdentifierNode* const identifierNode = dynamic_cast<const IdentifierNode*>(_name);
+    const IdentifierNode* const identifierNode = kind_cast<const IdentifierNode*>(_name);
 
     const Type* type = GetDeclaredType();
 
-    const bool isFunction = (nullptr != dynamic_cast<const FunctionType*>(type));
+    const bool isFunction = (nullptr != kind_cast<const FunctionType*>(type));
 
     const bool isMemberObject =
-        (nullptr != dynamic_cast<const ClassType*>(type)) && (_classType != g_compiler->GetGlobalClassType());
+        (nullptr != kind_cast<const ClassType*>(type)) && (_classType != g_compiler->GetGlobalClassType());
 
     // Check for export class instances
     // SkipReferences is used to avoid marking an exported class as instantiated
@@ -2281,7 +2281,7 @@ void DeclareNode::TypeCheck(TypeCheckContext& context) const
     type->VisitTypes(
         [&](const Type* t)
         {
-            ClassType* ct = dynamic_cast<ClassType*>((Type*)(t));
+            ClassType* ct = kind_cast<ClassType*>((Type*)(t));
 
             if ((ct != nullptr) && (ct->IsExport()))
             {
@@ -2363,7 +2363,7 @@ void DeclareNode::TypeCheck(TypeCheckContext& context) const
     _scope = (_declarationScope == DeclarationScope::Global) ? context.GetNamespaceScope() : Scope();
 
     // Export classes must be contained within other classes (either as members or static locals)
-    const ClassType* const classType = dynamic_cast<const ClassType*>(GetDeclaredType());
+    const ClassType* const classType = kind_cast<const ClassType*>(GetDeclaredType());
 
     if (classType && classType->IsExportIgnoreTarget() && (_declarationScope == DeclarationScope::Global))
     {
@@ -2372,7 +2372,7 @@ void DeclareNode::TypeCheck(TypeCheckContext& context) const
     }
     _scope = (_declarationScope == DeclarationScope::Global) ? context.GetNamespaceScope() : Scope();
 
-    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(GetDeclaredType());
+    const MemoryType* const memoryType = kind_cast<const MemoryType*>(GetDeclaredType());
 
     if (memoryType && (ParseTreeMemoryTypeEcc == memoryType->GetMemoryType()) && _assignNode)
     {
@@ -2413,11 +2413,11 @@ bool DeclareNode::IsStatic() const
 
 DeclareNode::DeclarationScope DeclareNode::GetDeclarationScope() const { return _declarationScope; }
 
-const Type* DeclareNode::GetDeclaredType() const { return dynamic_cast<const TypeNode*>(_typeNode)->GetType(); }
+const Type* DeclareNode::GetDeclaredType() const { return kind_cast<const TypeNode*>(_typeNode)->GetType(); }
 
 const std::string& DeclareNode::GetDeclaredName() const
 {
-    return dynamic_cast<const IdentifierNode*>(_name)->GetValue();
+    return kind_cast<const IdentifierNode*>(_name)->GetValue();
 }
 
 // Appends namespace name to object name
@@ -2465,7 +2465,7 @@ void DeclareNode::ResolveFunctionsAndRegisterObjects(const RegisterObjectsMode m
                                        objectToFunctions);
 }
 
-void DeclareNode::Rename(const std::string& newName) { dynamic_cast<IdentifierNode*>(_name)->Rename(newName); }
+void DeclareNode::Rename(const std::string& newName) { kind_cast<IdentifierNode*>(_name)->Rename(newName); }
 
 void DeclareNode::MarkModifiedParameter()
 {
@@ -2548,7 +2548,7 @@ std::string NodeList::PrettyPrint() const
 
 static size_t GetFifoDepthParam(IRContext& context, const ParseTreeNode* modifiersNode, const Location& location)
 {
-    const std::vector<const ParseTreeNode*>& modifiers = dynamic_cast<const NodeList*>(modifiersNode)->Children();
+    const std::vector<const ParseTreeNode*>& modifiers = kind_cast<const NodeList*>(modifiersNode)->Children();
     bool fifoDepthSpecified = false;
     size_t minFifoDepth = 0;
 
@@ -2593,7 +2593,7 @@ ParseTreeLoopMode LoopNode::GetMode(const ParseTreeNode* const modifiers)
 {
     std::list<ParseTreeLoopMode> modes;
 
-    if (const auto list = dynamic_cast<const NodeList*>(modifiers))
+    if (const auto list = kind_cast<const NodeList*>(modifiers))
     {
         for (const auto node : list->Children())
         {
@@ -2635,7 +2635,7 @@ void DoWhileLoopNode::TypeCheck(TypeCheckContext& context) const
 {
     _conditionStatement->TypeCheck(context);
 
-    const BoolType* const boolConditionType = dynamic_cast<const BoolType*>(_conditionStatement->GetType());
+    const BoolType* const boolConditionType = kind_cast<const BoolType*>(_conditionStatement->GetType());
 
     if (!boolConditionType)
     {
@@ -2664,7 +2664,7 @@ void RangeForLoopNode::TypeCheck(TypeCheckContext& context) const
 
     _bound->TypeCheck(context);
 
-    const LeafType* const declarationLeafType = dynamic_cast<const LeafType*>(_declareNode->GetDeclaredType());
+    const LeafType* const declarationLeafType = kind_cast<const LeafType*>(_declareNode->GetDeclaredType());
 
     if (!declarationLeafType || (declarationLeafType->_baseType != BaseType::Uint))
     {
@@ -2705,9 +2705,9 @@ void UnrolledForLoopNode::TypeCheck(TypeCheckContext& context) const
 {
     _bound->TypeCheck(context);
 
-    const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(_declareNode);
+    const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(_declareNode);
 
-    const LeafType* const boundLeafType = dynamic_cast<const LeafType*>(_bound->GetType());
+    const LeafType* const boundLeafType = kind_cast<const LeafType*>(_bound->GetType());
 
     if (!boundLeafType)
     {
@@ -2733,7 +2733,7 @@ void UnrolledForLoopNode::TypeCheck(TypeCheckContext& context) const
     // std::max(1) to allocate 1 bit for loop with 1 iteration
     const size_t requiredBitCount = std::max<size_t>(1, MpToSizeT(Log2RoundUp(clampedBound)));
 
-    const LeafType* const inductionVariableType = dynamic_cast<const LeafType*>(declareNode->GetDeclaredType());
+    const LeafType* const inductionVariableType = kind_cast<const LeafType*>(declareNode->GetDeclaredType());
 
     if (BaseType::Uint != inductionVariableType->_baseType)
     {
@@ -2774,7 +2774,7 @@ void UnrolledForLoopNode::Visit(const VisitFunction& visitFunction, VisitContext
         _bound->Visit(visitFunction, context);
 
         // Visit the body N times
-        const std::string& inductionVariableName = dynamic_cast<const DeclareNode*>(_declareNode)->GetDeclaredName();
+        const std::string& inductionVariableName = kind_cast<const DeclareNode*>(_declareNode)->GetDeclaredName();
 
         for (size_t loopIteration = 0; loopIteration < numLoopIterations; ++loopIteration)
         {
@@ -2897,9 +2897,9 @@ void MuxOpNode::TypeCheck(TypeCheckContext& context) const
 
     const Type* const predicateType = _predicate->GetType();
 
-    const BoolType* predicateBoolType = dynamic_cast<const BoolType*>(predicateType);
+    const BoolType* predicateBoolType = kind_cast<const BoolType*>(predicateType);
 
-    const LeafType* predicateLeafType = dynamic_cast<const LeafType*>(predicateType);
+    const LeafType* predicateLeafType = kind_cast<const LeafType*>(predicateType);
 
     if (predicateBoolType || (predicateLeafType && (predicateLeafType->_baseType == BaseType::Uint)))
     {
@@ -2913,7 +2913,7 @@ void MuxOpNode::TypeCheck(TypeCheckContext& context) const
     const size_t expectedCount = 1ull << predicateType->GetBitWidth();
 
     const std::vector<const ParseTreeNode*>& expressionList =
-        dynamic_cast<const NodeList*>(_expressionList)->Children();
+        kind_cast<const NodeList*>(_expressionList)->Children();
 
     if (expressionList.size() != expectedCount)
     {
@@ -2947,7 +2947,7 @@ void MuxOpNode::TypeCheck(TypeCheckContext& context) const
             Type::TypeCheckConversion(firstType, expressionList[i]->GetType(), _location);
         }
 
-        const LeafType* const firstLeafType = dynamic_cast<const LeafType*>(firstType);
+        const LeafType* const firstLeafType = kind_cast<const LeafType*>(firstType);
 
         if (firstLeafType)
         {
@@ -2958,7 +2958,7 @@ void MuxOpNode::TypeCheck(TypeCheckContext& context) const
             {
                 const Type* const expressionType = node->GetType();
 
-                const LeafType* leafType = dynamic_cast<const LeafType*>(expressionType);
+                const LeafType* leafType = kind_cast<const LeafType*>(expressionType);
 
                 if (leafType)
                 {
@@ -3007,17 +3007,17 @@ void BinaryOpNode::TypeCheck(TypeCheckContext& context) const
 
     _rhs->TypeCheck(context);
 
-    const LeafType* const lhsLeafType = dynamic_cast<const LeafType*>(_lhs->GetType());
+    const LeafType* const lhsLeafType = kind_cast<const LeafType*>(_lhs->GetType());
 
-    const LeafType* const rhsLeafType = dynamic_cast<const LeafType*>(_rhs->GetType());
+    const LeafType* const rhsLeafType = kind_cast<const LeafType*>(_rhs->GetType());
 
-    const BoolType* const lhsBoolType = dynamic_cast<const BoolType*>(_lhs->GetType());
+    const BoolType* const lhsBoolType = kind_cast<const BoolType*>(_lhs->GetType());
 
-    const BoolType* const rhsBoolType = dynamic_cast<const BoolType*>(_rhs->GetType());
+    const BoolType* const rhsBoolType = kind_cast<const BoolType*>(_rhs->GetType());
 
-    const FloatType* const lhsFloatType = dynamic_cast<const FloatType*>(_lhs->GetType());
+    const FloatType* const lhsFloatType = kind_cast<const FloatType*>(_lhs->GetType());
 
-    const FloatType* const rhsFloatType = dynamic_cast<const FloatType*>(_rhs->GetType());
+    const FloatType* const rhsFloatType = kind_cast<const FloatType*>(_rhs->GetType());
 
     const Type* type = nullptr;
 
@@ -3316,11 +3316,11 @@ void UnaryOpNode::TypeCheck(TypeCheckContext& context) const
 {
     _expression->TypeCheck(context);
 
-    const LeafType* const leafType = dynamic_cast<const LeafType*>(_expression->GetType());
+    const LeafType* const leafType = kind_cast<const LeafType*>(_expression->GetType());
 
-    const BoolType* const boolType = dynamic_cast<const BoolType*>(_expression->GetType());
+    const BoolType* const boolType = kind_cast<const BoolType*>(_expression->GetType());
 
-    const FloatType* const floatType = dynamic_cast<const FloatType*>(_expression->GetType());
+    const FloatType* const floatType = kind_cast<const FloatType*>(_expression->GetType());
 
     switch (_opType)
     {
@@ -3546,7 +3546,7 @@ void IfNode::TypeCheck(TypeCheckContext& context) const
         _rhs->TypeCheck(context);
     }
 
-    const BoolType* const boolConditionType = dynamic_cast<const BoolType*>(_condition->GetType());
+    const BoolType* const boolConditionType = kind_cast<const BoolType*>(_condition->GetType());
 
     if (!boolConditionType)
     {
@@ -3696,7 +3696,7 @@ void AtomicNode::TypeCheck(TypeCheckContext& context) const
             {
                 const AtomicNode* const atomicNode = dynamic_cast<const AtomicNode*>(node);
                 const NestedScopeNode* const nestedScopeNode = dynamic_cast<const NestedScopeNode*>(node);
-                const NodeList* const nodeList = dynamic_cast<const NodeList*>(node);
+                const NodeList* const nodeList = kind_cast<const NodeList*>(node);
 
                 if (!atomicNode && !nestedScopeNode && !nodeList)
                 {
@@ -3893,7 +3893,7 @@ void CallNode::TypeCheck(TypeCheckContext& context) const
     }
 
     // CallNode modifiers
-    const std::vector<const ParseTreeNode*>& modifiers = dynamic_cast<const NodeList*>(_modifiers)->Children();
+    const std::vector<const ParseTreeNode*>& modifiers = kind_cast<const NodeList*>(_modifiers)->Children();
     bool hasTransactionSize = false;
     for (const ParseTreeNode* const modifier : modifiers)
     {
@@ -4020,7 +4020,7 @@ void CallNode::TypeCheck(TypeCheckContext& context) const
         {
             // Check to see if the thread count is too large to be represented by the 1st parameter
             // Note that in the unknown thread count case, this is OK.  Upper bits are ignored
-            const LeafType* const threadCountType = dynamic_cast<const LeafType*>(functionDesc._parameterTypes[0]);
+            const LeafType* const threadCountType = kind_cast<const LeafType*>(functionDesc._parameterTypes[0]);
             assert(threadCountType->_baseType == BaseType::Uint);
 
             const size_t maxThreadCount = 1ull << threadCountType->_width;
@@ -4054,7 +4054,7 @@ void CallNode::TypeCheck(TypeCheckContext& context) const
     {
         if ("__debug_view" == GetName())
         {
-            const std::vector<const ParseTreeNode*>& args = dynamic_cast<const NodeList*>(_args)->Children();
+            const std::vector<const ParseTreeNode*>& args = kind_cast<const NodeList*>(_args)->Children();
 
             if (args.empty())
             {
@@ -4119,7 +4119,7 @@ void CallNode::TypeCheck(TypeCheckContext& context) const
                 // Infer the result type from the context
                 const Type* const expectedType = context._global._expectedTypeStack.top();
 
-                const ArrayType* const expectedArrayType = dynamic_cast<const ArrayType*>(expectedType);
+                const ArrayType* const expectedArrayType = kind_cast<const ArrayType*>(expectedType);
 
                 if (expectedArrayType)
                 {
@@ -4142,7 +4142,7 @@ void CallNode::TypeCheck(TypeCheckContext& context) const
 
 const std::vector<const ParseTreeNode*>& CallNode::GetArguments() const
 {
-    return dynamic_cast<const NodeList*>(_args)->Children();
+    return kind_cast<const NodeList*>(_args)->Children();
 }
 
 void CallNode::Visit(const VisitFunction& visitFunction, VisitContext& context) const
@@ -4276,8 +4276,8 @@ std::map<std::string, std::string> CallNode::GetReferences(const ResolveReferenc
 
         const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
         {
-            const AssignNode* const assignNode = dynamic_cast<const AssignNode*>(node);
-            const ReturnNode* const returnNode = dynamic_cast<const ReturnNode*>(node);
+            const AssignNode* const assignNode = kind_cast<const AssignNode*>(node);
+            const ReturnNode* const returnNode = kind_cast<const ReturnNode*>(node);
 
             if (assignNode)
             {
@@ -4311,7 +4311,7 @@ bool CallNode::HasAttribute(const ParseTreeAttribute attribute) const
 {
     bool result = false;
 
-    const std::vector<const ParseTreeNode*>& modifiers = dynamic_cast<const NodeList*>(_modifiers)->Children();
+    const std::vector<const ParseTreeNode*>& modifiers = kind_cast<const NodeList*>(_modifiers)->Children();
 
     for (const ParseTreeNode* const modifier : modifiers)
     {
@@ -4330,10 +4330,10 @@ EnumNode::EnumNode(const ParseTreeNode* const name, const ParseTreeNode* const b
                    const ParseTreeNode* const constants, const Scope& namespaceScope)
     : _name(name), _baseType(baseType), _constants(constants)
 {
-    const auto list = dynamic_cast<const NodeList*>(constants);
+    const auto list = kind_cast<const NodeList*>(constants);
     assert(list);
 
-    auto leafType = dynamic_cast<const LeafType*>(baseType->GetType());
+    auto leafType = kind_cast<const LeafType*>(baseType->GetType());
     assert(leafType != nullptr);
 
     std::vector<EnumType::EntryType> constantValues;
@@ -4350,7 +4350,7 @@ EnumNode::EnumNode(const ParseTreeNode* const name, const ParseTreeNode* const b
         constantValues.emplace_back(constantNode->GetIdentifier(), knownValue._intVal);
     }
 
-    const IdentifierNode* const nameIdentifierNode = dynamic_cast<const IdentifierNode*>(name);
+    const IdentifierNode* const nameIdentifierNode = kind_cast<const IdentifierNode*>(name);
 
     SetType(
         g_compiler->RegisterEnum(namespaceScope, nameIdentifierNode->GetValue(), leafType, constantValues, _location));
@@ -4361,7 +4361,7 @@ StructUnionNode::StructUnionNode(const ContainerType type, const ParseTreeNode* 
     : _containerType(type), _name(name), _members(members)
 {
     // Members of strutures are public
-    const IdentifierNode* const nameIdentifierNode = dynamic_cast<const IdentifierNode*>(name);
+    const IdentifierNode* const nameIdentifierNode = kind_cast<const IdentifierNode*>(name);
 
     Compiler::MemberVariableList memberVariables;
     Compiler::MemberFunctionList memberFunctions;
@@ -4377,14 +4377,14 @@ StructUnionNode::StructUnionNode(const ContainerType type, const ParseTreeNode* 
 
 void StructUnionNode::TypeCheck(TypeCheckContext& context) const
 {
-    const NodeList* const members = dynamic_cast<const NodeList*>(_members);
+    const NodeList* const members = kind_cast<const NodeList*>(_members);
 
     const std::vector<const ParseTreeNode*>& children = members->Children();
 
     // Structures cannot contain classes
     for (const auto& p : children)
     {
-        if (auto declareNode = dynamic_cast<const DeclareNode*>(p))
+        if (auto declareNode = kind_cast<const DeclareNode*>(p))
         {
             const Type* const declaredType = declareNode->GetDeclaredType();
 
@@ -4401,7 +4401,7 @@ void StructUnionNode::TypeCheck(TypeCheckContext& context) const
                 g_compiler->ErrorStream(_location, CompileError::InvalidString) << "Unions cannot contain strings";
             }
 
-            if (const auto referenceType = dynamic_cast<const ReferenceType*>(declaredType))
+            if (const auto referenceType = kind_cast<const ReferenceType*>(declaredType))
             {
                 continue;
             }
@@ -4542,13 +4542,13 @@ void ArrayAccessNode::TypeCheck(TypeCheckContext& context) const
 
     TypeCheckArrayIndex(_indexNode, _location);
 
-    const LeafType* const indexType = dynamic_cast<const LeafType*>(_indexNode->GetType());
+    const LeafType* const indexType = kind_cast<const LeafType*>(_indexNode->GetType());
 
     const ArrayTypeBase* const arrayType = dynamic_cast<const ArrayTypeBase*>(_array->GetType());
 
     if (arrayType)
     {
-        const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(arrayType);
+        const MemoryType* const memoryType = kind_cast<const MemoryType*>(arrayType);
 
         if (memoryType && (ParseTreeMemoryTypeEcc == memoryType->GetMemoryType()))
         {
@@ -4639,7 +4639,7 @@ Scope ArrayAccessNode::GetObjectScope() const { return dynamic_cast<const LValNo
 
 bool ArrayAccessNode::IsEccMemory() const
 {
-    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(_array->GetType());
+    const MemoryType* const memoryType = kind_cast<const MemoryType*>(_array->GetType());
 
     return memoryType && (ParseTreeMemoryTypeEcc == memoryType->GetMemoryType());
 }
@@ -4648,13 +4648,13 @@ const ScopedIdentifierNode* ArrayAccessNode::GetEccFuncNameNode() const
 {
     assert(IsEccMemory());
 
-    const MemoryType* const memoryType = dynamic_cast<const MemoryType*>(_array->GetType());
+    const MemoryType* const memoryType = kind_cast<const MemoryType*>(_array->GetType());
 
     return memoryType->GetEccFuncNameNode();
 }
 
 MemberAccessNode::MemberAccessNode(const ParseTreeNode* const container, const ParseTreeNode* const contained)
-    : _container(container), _containedName(dynamic_cast<const IdentifierNode*>(contained)->GetValue())
+    : _container(container), _containedName(kind_cast<const IdentifierNode*>(contained)->GetValue())
 {
 }
 
@@ -4662,9 +4662,9 @@ void MemberAccessNode::TypeCheck(TypeCheckContext& context) const
 {
     _container->TypeCheck(context);
 
-    const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(_container->GetType());
-    const ClassType* classType = dynamic_cast<const ClassType*>(_container->GetType());
-    const ReferenceType* referenceType = dynamic_cast<const ReferenceType*>(_container->GetType());
+    const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(_container->GetType());
+    const ClassType* classType = kind_cast<const ClassType*>(_container->GetType());
+    const ReferenceType* referenceType = kind_cast<const ReferenceType*>(_container->GetType());
 
     if (referenceType)
     {
@@ -4672,7 +4672,7 @@ void MemberAccessNode::TypeCheck(TypeCheckContext& context) const
         assert(!structUnionType);
         assert(!classType);
 
-        classType = dynamic_cast<const ClassType*>(referenceType->_referencedType);
+        classType = kind_cast<const ClassType*>(referenceType->_referencedType);
         assert(classType);
     }
 
@@ -4732,8 +4732,8 @@ MemberAccessNode::GetReferences(const ResolveReferenceFunction& resolveReference
 {
     std::map<std::string, std::string> result;
 
-    const StructUnionType* const thisStructType = dynamic_cast<const StructUnionType*>(GetType());
-    const ReferenceType* const thisReferenceType = dynamic_cast<const ReferenceType*>(GetType());
+    const StructUnionType* const thisStructType = kind_cast<const StructUnionType*>(GetType());
+    const ReferenceType* const thisReferenceType = kind_cast<const ReferenceType*>(GetType());
 
     const std::map<std::string, std::string> containerReferences =
         _container->GetReferences(resolveReferenceCallback, "", thisObjectName, thisClassType);
@@ -4777,7 +4777,7 @@ MemberAccessNode::GetReferences(const ResolveReferenceFunction& resolveReference
 // the only tricky part about this is the public/private modifiers
 const ParseTreeNode* ReorderMembers(const ParseTreeNode* const membersIn)
 {
-    const std::vector<const ParseTreeNode*>& memberNodesIn = dynamic_cast<const NodeList*>(membersIn)->Children();
+    const std::vector<const ParseTreeNode*>& memberNodesIn = kind_cast<const NodeList*>(membersIn)->Children();
 
     std::vector<const ParseTreeNode*> declarationLists[2];
     std::vector<const ParseTreeNode*> otherList;
@@ -4804,7 +4804,7 @@ const ParseTreeNode* ReorderMembers(const ParseTreeNode* const membersIn)
     {
         const MemberModifierNode* const modifierNode = dynamic_cast<const MemberModifierNode*>(node);
 
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
         if (modifierNode)
         {
@@ -4814,7 +4814,7 @@ const ParseTreeNode* ReorderMembers(const ParseTreeNode* const membersIn)
         if (declareNode)
         {
             const size_t declarationListIndex =
-                (nullptr == dynamic_cast<const FunctionType*>(declareNode->GetDeclaredType())) ? 0 : 1;
+                (nullptr == kind_cast<const FunctionType*>(declareNode->GetDeclaredType())) ? 0 : 1;
 
             auto& declarationList = declarationLists[declarationListIndex];
 
@@ -4872,7 +4872,7 @@ ClassNode::ClassNode(const ParseTreeNode* const name, const ParseTreeNode* const
 {
     _originalMembers = _members;
 
-    const IdentifierNode* const nameIdentifierNode = dynamic_cast<const IdentifierNode*>(name);
+    const IdentifierNode* const nameIdentifierNode = kind_cast<const IdentifierNode*>(name);
 
     Compiler::MemberVariableList memberVariables;
     Compiler::MemberFunctionList memberFunctions;
@@ -4894,7 +4894,7 @@ ClassNode::ClassNode(const ParseTreeNode* const name, const ParseTreeNode* const
             ->AddClassType(const_cast<ClassType*>(safe_cast<const ClassType*>(GetType())));
     }
 
-    const std::vector<const ParseTreeNode*>& memberNodes = dynamic_cast<const NodeList*>(_members)->Children();
+    const std::vector<const ParseTreeNode*>& memberNodes = kind_cast<const NodeList*>(_members)->Children();
 
     for (const ParseTreeNode* const member : memberNodes)
     {
@@ -4923,9 +4923,9 @@ void ClassNode::TypeCheck(TypeCheckContext& context) const
     context._global._memberProtectionModifier = ParseTreeMemberProtectionModifierPrivate;
 
     // Record that type checking has entered this class
-    PushPopClassStack pushPopClassStack(context, dynamic_cast<const ClassType*>(GetType()));
+    PushPopClassStack pushPopClassStack(context, kind_cast<const ClassType*>(GetType()));
 
-    const std::vector<const ParseTreeNode*>& memberNodes = dynamic_cast<const NodeList*>(_members)->Children();
+    const std::vector<const ParseTreeNode*>& memberNodes = kind_cast<const NodeList*>(_members)->Children();
 
     for (const ParseTreeNode* const member : memberNodes)
     {
@@ -4946,12 +4946,12 @@ void ClassNode::TypeCheck(TypeCheckContext& context) const
     {
         const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& visitChildren)
         {
-            const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
-            const ClassNode* const classNode = dynamic_cast<const ClassNode*>(node);
+            const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
+            const ClassNode* const classNode = kind_cast<const ClassNode*>(node);
             const DefaultInitializerNode* const defaultInitializerNode =
                 dynamic_cast<const DefaultInitializerNode*>(node);
 
-            if (declareNode && (dynamic_cast<const ClassType*>(declareNode->GetDeclaredType())) &&
+            if (declareNode && (kind_cast<const ClassType*>(declareNode->GetDeclaredType())) &&
                 declareNode->GetAssignNode())
             {
                 declareNode->GetAssignNode()->TypeCheckImpl(context);
@@ -4998,8 +4998,8 @@ void ClassNode::TypeCheck(TypeCheckContext& context) const
 
         const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& visitChildren)
         {
-            const FunctionNode* const functionNode = dynamic_cast<const FunctionNode*>(node);
-            const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+            const FunctionNode* const functionNode = kind_cast<const FunctionNode*>(node);
+            const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
             if (functionNode && (ParseTreeMemberProtectionModifierPublic == functionNode->GetProtectionModifier()))
             {
@@ -5021,7 +5021,7 @@ void ClassNode::TypeCheck(TypeCheckContext& context) const
             else if (declareNode)
             {
                 const FunctionType* const functionType =
-                    dynamic_cast<const FunctionType*>(declareNode->GetDeclaredType());
+                    kind_cast<const FunctionType*>(declareNode->GetDeclaredType());
 
                 if (functionType)
                 {
@@ -5092,7 +5092,7 @@ void ClassNode::Visit(const VisitFunction& visitFunction, VisitContext& context)
     visitFunction(this, callback);
 }
 
-const std::string& ClassNode::GetName() const { return dynamic_cast<const IdentifierNode*>(_name)->GetValue(); }
+const std::string& ClassNode::GetName() const { return kind_cast<const IdentifierNode*>(_name)->GetValue(); }
 
 const std::string& ClassNode::GetUnmangledName() const { return _unmangledName; }
 
@@ -5161,19 +5161,19 @@ void ClassNode::PruneForExportOrExternalClassUse()
     // Reset() will restore the original member list
     assert(_members == _originalMembers);
 
-    const std::vector<const ParseTreeNode*>& memberNodes = dynamic_cast<const NodeList*>(_members)->Children();
+    const std::vector<const ParseTreeNode*>& memberNodes = kind_cast<const NodeList*>(_members)->Children();
 
     NodeList* const prunedMembers = g_compiler->Create<NodeList>();
 
     for (const ParseTreeNode* const member : memberNodes)
     {
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(member);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(member);
 
-        const AssignNode* const assignNode = dynamic_cast<const AssignNode*>(member);
+        const AssignNode* const assignNode = kind_cast<const AssignNode*>(member);
 
         if (declareNode)
         {
-            if (dynamic_cast<const FunctionType*>(declareNode->GetDeclaredType()))
+            if (kind_cast<const FunctionType*>(declareNode->GetDeclaredType()))
             {
                 prunedMembers->Append(member);
             }
@@ -5196,7 +5196,7 @@ void ClassNode::PruneForExportOrExternalClassUse()
 void ClassNode::EnumerateMethods(const std::function<void(const FunctionNode*)>& functionCallback,
                                  const std::optional<ParseTreeMemberProtectionModifier> modifierFilter) const
 {
-    const std::vector<const ParseTreeNode*>& memberNodes = dynamic_cast<const NodeList*>(_members)->Children();
+    const std::vector<const ParseTreeNode*>& memberNodes = kind_cast<const NodeList*>(_members)->Children();
 
     ParseTreeMemberProtectionModifier currModifier = ParseTreeMemberProtectionModifierPrivate;
 
@@ -5216,7 +5216,7 @@ void ClassNode::EnumerateMethods(const std::function<void(const FunctionNode*)>&
 
             const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
             {
-                const FunctionNode* const functionNode = dynamic_cast<const FunctionNode*>(node);
+                const FunctionNode* const functionNode = kind_cast<const FunctionNode*>(node);
 
                 if (functionNode)
                 {
@@ -5248,9 +5248,9 @@ void ClassNode::EnumerateCallbacks(
 {
     const auto callback = [&](const ParseTreeNode* const node, const VisitChildrenFunction& recurseCallback)
     {
-        const DeclareNode* const declareNode = dynamic_cast<const DeclareNode*>(node);
+        const DeclareNode* const declareNode = kind_cast<const DeclareNode*>(node);
 
-        if (declareNode && dynamic_cast<const FunctionType*>(declareNode->GetDeclaredType()))
+        if (declareNode && kind_cast<const FunctionType*>(declareNode->GetDeclaredType()))
         {
             outerCallback(declareNode->GetDeclaredName(),
                           safe_cast<const FunctionType*>(declareNode->GetDeclaredType()));
@@ -5312,7 +5312,7 @@ void SwitchNode::TypeCheck(TypeCheckContext& context) const
 
     const Type* const expressionType = _testExpression->GetType();
 
-    const LeafType* const leafType = dynamic_cast<const LeafType*>(expressionType);
+    const LeafType* const leafType = kind_cast<const LeafType*>(expressionType);
 
     if (!leafType || (leafType->_baseType != BaseType::Uint))
     {
@@ -5320,7 +5320,7 @@ void SwitchNode::TypeCheck(TypeCheckContext& context) const
             << "Switch statement value must be an unsigned integer";
     }
 
-    const std::vector<const ParseTreeNode*>& switchBlocks = dynamic_cast<const NodeList*>(_blockList)->Children();
+    const std::vector<const ParseTreeNode*>& switchBlocks = kind_cast<const NodeList*>(_blockList)->Children();
 
     size_t defaultBlockCount = 0;
 
@@ -5460,7 +5460,7 @@ void FanOutNode::Visit(const VisitFunction& visitFunction, VisitContext& context
 
 void ConcatNode::TypeCheck(TypeCheckContext& context) const
 {
-    const std::vector<const ParseTreeNode*>& elements = dynamic_cast<const NodeList*>(_elements)->Children();
+    const std::vector<const ParseTreeNode*>& elements = kind_cast<const NodeList*>(_elements)->Children();
 
     size_t totalWidth = 0;
 
@@ -5526,7 +5526,7 @@ ParseTreeNodePtr ParseFunctionParam(ParseTreeNodePtr attributes, ParseTreeNodePt
 {
     uint32_t flags = DECLARE_FLAG_PARAMETER;
 
-    for (auto node : dynamic_cast<const NodeList*>(attributes)->Children())
+    for (auto node : kind_cast<const NodeList*>(attributes)->Children())
     {
         flags |= dynamic_cast<const FlagAttributeNode*>(node)->_attribute;
     }
@@ -5612,7 +5612,7 @@ ParseTreeNodePtr ParseAnnotatedStatement(ParseTreeNodePtr attr, ParseTreeNodePtr
 {
     size_t maxThreads = 1;
 
-    if (const auto list = dynamic_cast<const NodeList*>(attr))
+    if (const auto list = kind_cast<const NodeList*>(attr))
     {
         for (const auto node : list->Children())
         {
@@ -5684,9 +5684,9 @@ ParseTreeNodePtr ParseBaseList(ParseTreeNodePtr listBase)
 
 ParseTreeNodePtr ParseAppendList(ParseTreeNodePtr list, ParseTreeNodePtr newNode)
 {
-    NodeList* const nodeList = dynamic_cast<NodeList*>(list);
+    NodeList* const nodeList = kind_cast<NodeList*>(list);
 
-    NodeList* const newList = dynamic_cast<NodeList*>(newNode);
+    NodeList* const newList = kind_cast<NodeList*>(newNode);
 
     if (newList)
     {
@@ -5711,9 +5711,9 @@ ParseTreeNodePtr ParseArrayType(ParseTreeNodePtr attributes, ParseTreeNodePtr ba
 {
     // Multi-dimensional arrays are built in a nested fashion
     // This isn't done in the grammar, because it is tricky to get multi-dimensional arrays correct
-    const std::vector<const ParseTreeNode*>& sizeElements = dynamic_cast<const NodeList*>(sizeList)->Children();
+    const std::vector<const ParseTreeNode*>& sizeElements = kind_cast<const NodeList*>(sizeList)->Children();
 
-    const TypeNode* const elementTypeNode = dynamic_cast<const TypeNode*>(baseType);
+    const TypeNode* const elementTypeNode = kind_cast<const TypeNode*>(baseType);
 
     const TypeNode* mostRecentTypeNode = elementTypeNode;
 
@@ -5725,7 +5725,7 @@ ParseTreeNodePtr ParseArrayType(ParseTreeNodePtr attributes, ParseTreeNodePtr ba
 
     bool autoInitialize = false;
 
-    for (auto node : dynamic_cast<const NodeList*>(attributes)->Children())
+    for (auto node : kind_cast<const NodeList*>(attributes)->Children())
     {
         auto flag = dynamic_cast<const FlagAttributeNode*>(node);
 
@@ -5761,7 +5761,7 @@ ParseTreeNodePtr ParseArrayType(ParseTreeNodePtr attributes, ParseTreeNodePtr ba
             memoryType = ParseTreeMemoryTypeEcc;
 
             // Get the name of the function to call on reads from the ecc memory
-            eccFuncName = dynamic_cast<const ScopedIdentifierNode*>(attr->_value);
+            eccFuncName = kind_cast<const ScopedIdentifierNode*>(attr->_value);
             assert(eccFuncName);
         }
     }
@@ -5857,11 +5857,11 @@ ParseTreeNodePtr ParseFunction(ParseTreeNodePtr modifierList, ParseTreeNodePtr m
                                ParseTreeNodePtr returnTypeNode, ParseTreeNodePtr name, ParseTreeNodePtr params,
                                ParseTreeNodePtr statements, const char* unmangledName)
 {
-    const Type* const returnType = dynamic_cast<const TypeNode*>(returnTypeNode)->GetType();
+    const Type* const returnType = kind_cast<const TypeNode*>(returnTypeNode)->GetType();
 
     if (modifier != nullptr)
     {
-        if (auto list = dynamic_cast<NodeList*>(modifierList))
+        if (auto list = kind_cast<NodeList*>(modifierList))
         {
             list->Append(modifier);
         }
@@ -5876,13 +5876,13 @@ ParseTreeNodePtr ParseFunction(ParseTreeNodePtr modifierList, ParseTreeNodePtr m
     if (returnType == g_compiler->GetVoidType())
     {
         const std::vector<const ParseTreeNode*>& statementVector =
-            dynamic_cast<const NodeList*>(statements)->Children();
+            kind_cast<const NodeList*>(statements)->Children();
 
         bool hasReturn = false;
 
         for (const ParseTreeNode* const node : statementVector)
         {
-            const ReturnNode* const returnNode = dynamic_cast<const ReturnNode*>(node);
+            const ReturnNode* const returnNode = kind_cast<const ReturnNode*>(node);
 
             if (returnNode)
             {
@@ -6012,14 +6012,14 @@ ParseTreeNodePtr ParseNamedType(ParseTreeNodePtr nameNode, ParseNamespaceScopePt
 
 ParseTreeNodePtr ParseNamedVariable(ParseTreeNodePtr nameNode)
 {
-    ScopedIdentifierNode* const scopedIdentifierNode = dynamic_cast<ScopedIdentifierNode*>(nameNode);
+    ScopedIdentifierNode* const scopedIdentifierNode = kind_cast<ScopedIdentifierNode*>(nameNode);
 
     return g_compiler->Create<VariableAccessNode>(scopedIdentifierNode, false /* _isKnownConstInitialSet */);
 }
 
 ParseTreeNodePtr ParseKnownConstNamedVariable(ParseTreeNodePtr nameNode)
 {
-    ScopedIdentifierNode* const scopedIdentifierNode = dynamic_cast<ScopedIdentifierNode*>(nameNode);
+    ScopedIdentifierNode* const scopedIdentifierNode = kind_cast<ScopedIdentifierNode*>(nameNode);
 
     return g_compiler->Create<VariableAccessNode>(scopedIdentifierNode, true /* _isKnownConstInitialSet */);
 }
@@ -6043,7 +6043,7 @@ ParseTreeNodePtr ParseAccessMember(ParseTreeNodePtr container, ParseTreeNodePtr 
 ParseTreeNodePtr ParseEnum(ParseTreeNodePtr name, ParseTreeNodePtr baseType, ParseTreeNodePtr constants,
                            ParseNamespaceScopePtr scope)
 {
-    const auto list = dynamic_cast<const NodeList*>(constants);
+    const auto list = kind_cast<const NodeList*>(constants);
 
     assert(list);
     for (const auto node : list->Children())
@@ -6057,7 +6057,7 @@ ParseTreeNodePtr ParseEnum(ParseTreeNodePtr name, ParseTreeNodePtr baseType, Par
 
 ParseTreeNodePtr ParseEnumConstant(ParseTreeNodePtr name, ParseTreeNodePtr value, ParseNamespaceScopePtr scope)
 {
-    assert(dynamic_cast<const IdentifierNode*>(name));
+    assert(kind_cast<const IdentifierNode*>(name));
     // IntegerNode doesn't support negative numbers so they are passed as Negate unary expression
     assert(dynamic_cast<const IntegerNode*>(value) || dynamic_cast<const UnaryOpNode*>(value));
 
@@ -6066,7 +6066,7 @@ ParseTreeNodePtr ParseEnumConstant(ParseTreeNodePtr name, ParseTreeNodePtr value
 
 ParseTreeNodePtr ParseEnumValue(ParseTreeNodePtr identifier, ParseTreeNodePtr value)
 {
-    assert(dynamic_cast<const ScopedIdentifierNode*>(identifier));
+    assert(kind_cast<const ScopedIdentifierNode*>(identifier));
 
     // TODO: handle enum values as values of enum type; for now treat as underlying integer
     return value;
@@ -6123,7 +6123,7 @@ ParseTreeNodePtr ParseSwitchBlock(ParseTreeNodePtr caseValue, ParseTreeNodePtr s
 ParseTreeNodePtr ParseExternalFunction(ParseTreeNodePtr modifierListIn, ParseTreeNodePtr returnTypeNode,
                                        ParseTreeNodePtr nameNode, ParseTreeNodePtr parameters)
 {
-    if (const auto list = dynamic_cast<const NodeList*>(modifierListIn))
+    if (const auto list = kind_cast<const NodeList*>(modifierListIn))
     {
         for (const auto node : list->Children())
         {
@@ -6174,7 +6174,7 @@ ParseTreeNodePtr ParseTypedef(ParseTreeNodePtr typeNode, ParseTreeNodePtr aliasN
     const Type* const type = typeNode->GetType();
     assert(type);
 
-    const std::string& alias = dynamic_cast<const IdentifierNode*>(aliasNode)->GetValue();
+    const std::string& alias = kind_cast<const IdentifierNode*>(aliasNode)->GetValue();
     const auto implicitScope = ToScope(namespaceScope);
     const std::string flattendAlias = FlattenScopeAndAppendName(implicitScope, alias);
 
@@ -6193,7 +6193,7 @@ ParseTreeNodePtr ParseExportType(ParseTreeNodePtr attr, ParseTreeNodePtr type)
 
 ParseTreeNodePtr ParseExtern(ParseTreeNodePtr attr, ParseTreeNodePtr identifier)
 {
-    assert(dynamic_cast<const TypeNode*>(identifier));
+    assert(kind_cast<const TypeNode*>(identifier));
 
     return g_compiler->Create<ExternNode>(identifier, attr);
 }
@@ -6364,7 +6364,7 @@ mp_int TypeConvert(const mp_int& srcIn, const Type* const srcType, const Type* c
 
     if (srcType->GetBitWidth() < dstType->GetBitWidth())
     {
-        const LeafType* const srcLeafType = dynamic_cast<const LeafType*>(srcType);
+        const LeafType* const srcLeafType = kind_cast<const LeafType*>(srcType);
 
         // Can be null during type checking if the source code has a type error
         if (srcLeafType)
@@ -6748,7 +6748,7 @@ void InlineExternalModuleNode::TypeCheck(TypeCheckContext& context) const
     // This pass registers function names
     if (TypeCheckPass::Functions == context._global._pass)
     {
-        const std::vector<const ParseTreeNode*>& params = dynamic_cast<const NodeList*>(_paramsNode)->Children();
+        const std::vector<const ParseTreeNode*>& params = kind_cast<const NodeList*>(_paramsNode)->Children();
 
         FunctionDesc functionDesc = {};
 
@@ -6756,7 +6756,7 @@ void InlineExternalModuleNode::TypeCheck(TypeCheckContext& context) const
 
         for (const ParseTreeNode* const param : params)
         {
-            const DeclareNode* const paramDeclareNode = dynamic_cast<const DeclareNode*>(param);
+            const DeclareNode* const paramDeclareNode = kind_cast<const DeclareNode*>(param);
 
             functionDesc._parameterTypes.push_back(paramDeclareNode->GetDeclaredType());
 
@@ -6797,7 +6797,7 @@ ParseTreeFunctionModifier InlineExternalModuleNode::GetModifiers() const
     ParseTreeFunctionModifier modifiers =
         ParseTreeFunctionModifierExternalFixedLatency | ParseTreeFunctionModifierExternalExternallyInstantiated;
 
-    if (const auto list = dynamic_cast<const NodeList*>(_modifierList))
+    if (const auto list = kind_cast<const NodeList*>(_modifierList))
     {
         for (const auto node : list->Children())
         {
@@ -6821,7 +6821,7 @@ void StaticAssertNode::TypeCheck(TypeCheckContext& context) const
 
     _expr->TypeCheck(context);
 
-    const BoolType* const exprType = dynamic_cast<const BoolType*>(_expr->GetType());
+    const BoolType* const exprType = kind_cast<const BoolType*>(_expr->GetType());
 
     if (exprType == nullptr)
     {
@@ -6841,7 +6841,7 @@ std::optional<std::string> ExportTypeNode::GetNameOverride() const
 {
     std::optional<std::string> result;
 
-    for (auto listEntry : dynamic_cast<const NodeList*>(_attributeList)->Children())
+    for (auto listEntry : kind_cast<const NodeList*>(_attributeList)->Children())
     {
         if (auto attributeNode = dynamic_cast<const AttributeNode*>(listEntry))
         {
@@ -6858,7 +6858,7 @@ std::optional<std::string> ExportTypeNode::GetNameOverride() const
 
 void ExportTypeNode::TypeCheck(TypeCheckContext& context) const
 {
-    if (const auto classType = dynamic_cast<const ClassType*>(_typeNode->GetType()))
+    if (const auto classType = kind_cast<const ClassType*>(_typeNode->GetType()))
     {
         classType->SetExported(GetNameOverride());
     }
@@ -6878,7 +6878,7 @@ void ExternNode::TypeCheck(TypeCheckContext& context) const
     // Check to see if a name attribute is attached
     std::optional<std::string> nameAttribute;
 
-    for (auto listEntry : dynamic_cast<const NodeList*>(_attributes)->Children())
+    for (auto listEntry : kind_cast<const NodeList*>(_attributes)->Children())
     {
         if (auto attributeNode = dynamic_cast<const AttributeNode*>(listEntry))
         {
@@ -6890,9 +6890,9 @@ void ExternNode::TypeCheck(TypeCheckContext& context) const
         }
     }
 
-    if (const auto typeNode = dynamic_cast<const TypeNode*>(_identifier))
+    if (const auto typeNode = kind_cast<const TypeNode*>(_identifier))
     {
-        if (const auto classType = dynamic_cast<const ClassType*>(typeNode->GetType()))
+        if (const auto classType = kind_cast<const ClassType*>(typeNode->GetType()))
         {
             const_cast<ClassType*>(classType)->SetExternal(nameAttribute);
         }
@@ -6942,7 +6942,7 @@ void NamespaceNode::Visit(const VisitFunction& visitFunction, VisitContext& cont
 
 const std::string& NamespaceNode::GetName() const
 {
-    return dynamic_cast<const IdentifierNode*>(_identifierNode)->GetValue();
+    return kind_cast<const IdentifierNode*>(_identifierNode)->GetValue();
 }
 
 void TryResolveInitializerListFunctions(const std::string& initializedObjectName,
@@ -6976,7 +6976,7 @@ void InitializerListNode::TypeCheck(TypeCheckContext& context) const
         // Initializer lists can be used for arrays, memories, structs, and unions
         const ArrayTypeBase* const arrayType = dynamic_cast<const ArrayTypeBase*>(expectedType);
 
-        const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(expectedType);
+        const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(expectedType);
 
         if (arrayType)
         {
@@ -7062,7 +7062,7 @@ InitializerListNode::GetReferences(const ResolveReferenceFunction& resolveRefere
                                    const ClassType* const thisClassType) const
 {
     // Currently, structures are the only container that can hold references
-    const StructUnionType* const structType = dynamic_cast<const StructUnionType*>(GetType());
+    const StructUnionType* const structType = kind_cast<const StructUnionType*>(GetType());
 
     assert(structType);
     assert(structType->_type == ContainerType::Struct);
@@ -7134,9 +7134,9 @@ void DesignatedInitializerListNode::TypeCheck(TypeCheckContext& context) const
         const Type* const expectedType = context._global._expectedTypeStack.top();
 
         // Initializer lists can be used for structs, unions and classes
-        const StructUnionType* const structUnionType = dynamic_cast<const StructUnionType*>(expectedType);
+        const StructUnionType* const structUnionType = kind_cast<const StructUnionType*>(expectedType);
 
-        const ClassType* const classType = dynamic_cast<const ClassType*>(expectedType);
+        const ClassType* const classType = kind_cast<const ClassType*>(expectedType);
 
         if (structUnionType)
         {
@@ -7279,7 +7279,7 @@ void DesignatedInitializerListNode::ResolveFunctions(const std::string& initiali
         const std::string& fieldName = p.first;
         const ParseTreeNode* const fieldValue = p.second->GetValue();
 
-        if (dynamic_cast<const FunctionType*>(fieldValue->GetType()))
+        if (kind_cast<const FunctionType*>(fieldValue->GetType()))
         {
             // Lookup the ClassCallableFunctionMap for the object being initialized
             ClassCallableFunctionMap& initializedCcfm = objectToCallableFunctions[initializedObjectName];
@@ -7300,7 +7300,8 @@ void DesignatedInitializerListNode::ResolveFunctions(const std::string& initiali
                 SafeInsert(initializedCcfm, fieldName, ccf);
             }
         }
-        else if (dynamic_cast<const ClassType*>(fieldValue->GetType()) || dynamic_cast<const ArrayType*>(fieldValue->GetType()))
+        else if (kind_cast<const ClassType*>(fieldValue->GetType()) ||
+                 kind_cast<const ArrayType*>(fieldValue->GetType()))
         {
             // Field is a member object
             const std::string memberName = CombineObjectAndMemberName(Scope(), initializedObjectName, fieldName);
@@ -7361,14 +7362,14 @@ void ScopedIdentifierNode::Visit(const VisitFunction& visitFunction, VisitContex
 // The same as ScopeFromNodeList(_identifierNode).front()
 const std::string& ScopedIdentifierNode::GetName() const
 {
-    return dynamic_cast<const IdentifierNode*>(dynamic_cast<const NodeList*>(_identifierNode)->Children().back())
+    return kind_cast<const IdentifierNode*>(kind_cast<const NodeList*>(_identifierNode)->Children().back())
         ->GetValue();
 }
 
 Scope ScopedIdentifierNode::GetScope() const
 {
     // Most names have no scope
-    if (dynamic_cast<const NodeList*>(_identifierNode)->Children().size() == 1)
+    if (kind_cast<const NodeList*>(_identifierNode)->Children().size() == 1)
     {
         return Scope();
     }
@@ -7383,14 +7384,14 @@ std::string ScopedIdentifierNode::GetFlatenedName() const { return FlattenScopeA
 
 void ScopedIdentifierNode::Rename(const std::string& newName)
 {
-    const NodeList* const nodeList = dynamic_cast<const NodeList*>(_identifierNode);
+    const NodeList* const nodeList = kind_cast<const NodeList*>(_identifierNode);
     assert(nodeList);
 
     // Renaming never applies to fully-qualified references
     const std::vector<const ParseTreeNode*>& children = nodeList->Children();
     assert(children.size() == 1);
 
-    const_cast<IdentifierNode*>(dynamic_cast<const IdentifierNode*>(children[0]))->Rename(newName);
+    const_cast<IdentifierNode*>(kind_cast<const IdentifierNode*>(children[0]))->Rename(newName);
 }
 
 void ThisNode::TypeCheck(TypeCheckContext& context) const
@@ -7895,7 +7896,7 @@ std::list<Scope> GetScopeSearchList(const Scope& implicitScope, const Scope& exp
 // this is true if the type is signed integer, and the sign bit is set
 bool IsNegative(const mp_int& value, const Type* const type)
 {
-    const LeafType* const indexLeafType = dynamic_cast<const LeafType*>(type);
+    const LeafType* const indexLeafType = kind_cast<const LeafType*>(type);
 
     return ((indexLeafType->_baseType == BaseType::Int) && bit_test(value, indexLeafType->_width - 1));
 }
@@ -7925,7 +7926,7 @@ bool ContainsReference(const Type* const type)
 
     const auto visitCallback = [&](const Type* const type)
     {
-        const ReferenceType* const referenceType = dynamic_cast<const ReferenceType*>(type);
+        const ReferenceType* const referenceType = kind_cast<const ReferenceType*>(type);
 
         if (referenceType)
         {
