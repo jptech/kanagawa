@@ -1183,6 +1183,11 @@ void OptimizeLutOpt(Operation& op)
     }
 }
 
+// The rows of a lookup table, as a mask, where source i is 1
+static const uint64_t c_sourceIsOne[c_maxLutSources] = {0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull,
+                                                        0xF0F0F0F0F0F0F0F0ull, 0xFF00FF00FF00FF00ull,
+                                                        0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
+
 // Helper for PackLuts
 // Attempts to combine the lut operation in prevOp with op
 bool CombineLuts(const Program& program, Operation& opInOut, const Operation& prevOpIn, const size_t selectedSrcOpIdx,
@@ -1249,10 +1254,30 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
 
     Lut lut = allocateScratchLut(dstWidth);
 
-    // Maps a register index into the index of a source operand in the new operation
-    std::map<size_t, size_t> regIndexToSrcOpIndexMap;
+    // The source operands of the new operation, which are registers
+    std::vector<size_t> newSrcRegs;
 
-    // Add all src ops from op (except selectedSrcOpIdx) to regIndexToSrcOpIndexMap
+    // Maps a register index into the index in newSrcRegs, + 1. 0 if it is not there
+    // Kept between calls, because it has the size of the register table
+    static thread_local RegisterMap<uint32_t> regIndexToSrcOpIndexMap;
+
+    regIndexToSrcOpIndexMap.Begin(program._registerTable.size());
+
+    const auto getOrAddSrcReg = [&](const size_t srcReg) -> size_t
+    {
+        uint32_t& index = regIndexToSrcOpIndexMap.Get(srcReg);
+
+        if (0 == index)
+        {
+            newSrcRegs.push_back(srcReg);
+
+            index = static_cast<uint32_t>(newSrcRegs.size());
+        }
+
+        return index - 1;
+    };
+
+    // Add all src ops from op (except selectedSrcOpIdx) to newSrcRegs
     for (size_t srcOpIdx = 0; srcOpIdx < op._src.size(); ++srcOpIdx)
     {
         // skip selectedSrcOpIdx because it is being optimized out
@@ -1262,29 +1287,66 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
 
             if (SourceOperandType::Register == srcOp.Type())
             {
-                const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
-
-                if (regIndexToSrcOpIndexMap.end() == regIndexToSrcOpIndexMap.find(srcReg))
-                {
-                    const size_t index = regIndexToSrcOpIndexMap.size();
-
-                    regIndexToSrcOpIndexMap[srcReg] = index;
-                }
+                getOrAddSrcReg(srcOp.GetAccessedRegister()._registerIndex);
             }
         }
     }
+
+    // Looks up all rows at once: bit r of the result is the output if source i of the LUT is bit r of columns[i]
+    const auto evaluateRows = [](const LutEntry& lutEntry, const std::array<uint64_t, c_maxLutSources>& columns)
+    {
+        std::array<uint64_t, 1ull << c_maxLutSources> results;
+
+        size_t numResults = 1ull << lutEntry._numSources;
+
+        for (size_t i = 0; i < numResults; i++)
+        {
+            results[i] = 0 - ((lutEntry._table >> i) & 1);
+        }
+
+        // Each source selects between 2 results
+        for (size_t source = 0; source < lutEntry._numSources; source++)
+        {
+            numResults /= 2;
+
+            for (size_t i = 0; i < numResults; i++)
+            {
+                results[i] = (results[2 * i] & ~columns[source]) | (results[2 * i + 1] & columns[source]);
+            }
+        }
+
+        return results[0];
+    };
+
+    typedef std::pair<size_t, size_t> SourceIndexAndBitIndex;
+
+    // Defines the sources that make up the LUT of a destination bit
+    std::vector<SourceIndexAndBitIndex> newSources;
+
+    // Returns the index in newSources, which has no duplicates
+    const auto getOrAddSource = [&newSources](const SourceIndexAndBitIndex& source) -> size_t
+    {
+        const auto it = std::find(newSources.begin(), newSources.end(), source);
+
+        const size_t index = it - newSources.begin();
+
+        if (it == newSources.end())
+        {
+            newSources.push_back(source);
+        }
+
+        return index;
+    };
 
     for (size_t dstIdx = 0; dstIdx < dstWidth; ++dstIdx)
     {
         const LutEntry& originalEntry = op._flags._lut._lutEntries[dstIdx];
 
-        typedef std::pair<size_t, size_t> SourceIndexAndBitIndex;
+        newSources.clear();
 
-        // Defines the sources that make up the new LUT
-        std::vector<SourceIndexAndBitIndex> newSources;
-
-        // Used to ensure that duplicate entries are not added to newSourceBits
-        std::set<SourceIndexAndBitIndex> sourceSet;
+        // Maps a source of originalEntry to the index in newSources. If it is replaced by the LUT encoded in prevOp,
+        // then that is one index for each source of prevOp's LUT
+        std::array<std::array<size_t, c_maxLutSources>, c_maxLutSources> newSourceIndices;
 
         // For each source bit in op
         for (size_t i = 0; i < originalEntry._numSources; i++)
@@ -1295,7 +1357,7 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
                 const size_t bitInPrevOp = originalEntry._sourceBit[i];
                 assert(bitInPrevOp < prevOp._flags._lut._numDestinationBits);
 
-                LutEntry& prevEntry = prevOp._flags._lut._lutEntries[bitInPrevOp];
+                const LutEntry& prevEntry = prevOp._flags._lut._lutEntries[bitInPrevOp];
 
                 // All sources from the prev table must be added to the new table
                 for (size_t j = 0; j < prevEntry._numSources; j++)
@@ -1303,24 +1365,8 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
                     const SourceOperand& srcOp = prevOp._src[prevEntry._sourceIndices[j]];
                     assert(SourceOperandType::Register == srcOp.Type());
 
-                    const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
-
-                    if (regIndexToSrcOpIndexMap.end() == regIndexToSrcOpIndexMap.find(srcReg))
-                    {
-                        const size_t index = regIndexToSrcOpIndexMap.size();
-
-                        regIndexToSrcOpIndexMap[srcReg] = index;
-                    }
-
-                    const SourceIndexAndBitIndex sourceIndexAndBitIndex(regIndexToSrcOpIndexMap[srcReg],
-                                                                        prevEntry._sourceBit[j]);
-
-                    if (sourceSet.end() == sourceSet.find(sourceIndexAndBitIndex))
-                    {
-                        newSources.push_back(sourceIndexAndBitIndex);
-
-                        sourceSet.insert(sourceIndexAndBitIndex);
-                    }
+                    newSourceIndices[i][j] = getOrAddSource(SourceIndexAndBitIndex(
+                        getOrAddSrcReg(srcOp.GetAccessedRegister()._registerIndex), prevEntry._sourceBit[j]));
                 }
             }
             else
@@ -1328,19 +1374,9 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
                 const SourceOperand& srcOp = op._src[originalEntry._sourceIndices[i]];
                 assert(SourceOperandType::Register == srcOp.Type());
 
-                const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
-
                 // This source operand remains unchanged
-                const size_t sourceIndex = LookupAndAssert<size_t>(regIndexToSrcOpIndexMap, srcReg);
-
-                const SourceIndexAndBitIndex sourceIndexAndBitIndex(sourceIndex, originalEntry._sourceBit[i]);
-
-                if (sourceSet.end() == sourceSet.find(sourceIndexAndBitIndex))
-                {
-                    newSources.push_back(sourceIndexAndBitIndex);
-
-                    sourceSet.insert(sourceIndexAndBitIndex);
-                }
+                newSourceIndices[i][0] = getOrAddSource(SourceIndexAndBitIndex(
+                    getOrAddSrcReg(srcOp.GetAccessedRegister()._registerIndex), originalEntry._sourceBit[i]));
             }
         }
 
@@ -1350,29 +1386,6 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
         if (newNumSources > c_maxLutSources)
         {
             return false;
-        }
-
-        // Compute the inverse of regIndexToSrcOpIndexMap
-        // Maps register index to src op index in the new table
-        std::map<size_t, size_t> srcOpIndexToRegIndexMap;
-
-        for (const auto& p : regIndexToSrcOpIndexMap)
-        {
-            srcOpIndexToRegIndexMap[p.second] = p.first;
-        }
-
-        // build a mapping { source reg, source bit } -> index in new table
-        std::map<SourceIndexAndBitIndex, size_t> sourceToOutputIndexMap;
-
-        for (size_t i = 0; i < newSources.size(); i++)
-        {
-            const SourceIndexAndBitIndex& sourceIndexAndBitIndex = newSources[i];
-
-            const size_t srcReg = LookupAndAssert<size_t>(srcOpIndexToRegIndexMap, sourceIndexAndBitIndex.first);
-
-            const SourceIndexAndBitIndex srcRegAndBitIndex(srcReg, sourceIndexAndBitIndex.second);
-
-            sourceToOutputIndexMap[srcRegAndBitIndex] = i;
         }
 
         // Fill out new LutEntry
@@ -1389,90 +1402,35 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
         }
 
         // Compute the new table
-        uint64_t newTable = 0;
+        // First the value of each source of the original table, for all entries in the new LUT
+        std::array<uint64_t, c_maxLutSources> originalColumns;
 
-        const size_t newTableSize = 1ull << newNumSources;
-
-        // For all entries in the new LUT
-        for (uint64_t newTableSlot = 0; newTableSlot < newTableSize; newTableSlot++)
+        for (size_t i = 0; i < originalEntry._numSources; i++)
         {
-            // Generate the index in the table associated with "op" that coressponds to the index in newOp
-            // "newTableSlot"
-            uint64_t slotInOriginalTable = 0;
-
-            // For each bit in the addresses of the original table
-            for (size_t bitIndexInOriginalTable = 0; bitIndexInOriginalTable < originalEntry._numSources;
-                 bitIndexInOriginalTable++)
+            if (selectedSrcOpIdx == originalEntry._sourceIndices[i])
             {
-                const size_t srcOpIdxInOriginalTable = originalEntry._sourceIndices[bitIndexInOriginalTable];
+                // The value that the previous operation would produce
+                const LutEntry& prevEntry = prevOp._flags._lut._lutEntries[originalEntry._sourceBit[i]];
 
-                uint64_t val = 0;
+                std::array<uint64_t, c_maxLutSources> prevColumns;
 
-                if (srcOpIdxInOriginalTable == selectedSrcOpIdx)
+                for (size_t j = 0; j < prevEntry._numSources; j++)
                 {
-                    // this bit in the original table corresponds to N bits in the previous operation
-                    const size_t bitInPrevOp = originalEntry._sourceBit[bitIndexInOriginalTable];
-                    assert(bitInPrevOp < prevOp._flags._lut._numDestinationBits);
-
-                    LutEntry& prevEntry = prevOp._flags._lut._lutEntries[bitInPrevOp];
-
-                    // Use the previous operation to lookup the value that the previous operation would produce given
-                    // the values in newTableSlot
-                    if (prevEntry._numSources > 0)
-                    {
-                        uint64_t slotInPrevTable = 0;
-
-                        for (size_t bitIndexInPrevTable = 0; bitIndexInPrevTable < prevEntry._numSources;
-                             bitIndexInPrevTable++)
-                        {
-                            // Lookup which entry in the new table corresponds to this operand in the prev table
-                            const SourceIndexAndBitIndex srcRegAndBitIndex(
-                                prevOp._src[prevEntry._sourceIndices[bitIndexInPrevTable]]
-                                    .GetAccessedRegister()
-                                    ._registerIndex,
-                                prevEntry._sourceBit[bitIndexInPrevTable]);
-
-                            const size_t bitIndexInNewTable =
-                                LookupAndAssert<size_t>(sourceToOutputIndexMap, srcRegAndBitIndex);
-
-                            uint64_t valInNewTable = (newTableSlot >> bitIndexInNewTable) & 0x1;
-
-                            slotInPrevTable |= (valInNewTable << bitIndexInPrevTable);
-                        }
-
-                        val = (prevEntry._table >> slotInPrevTable) & 1;
-                    }
-                    else
-                    {
-                        val = prevEntry._table;
-                    }
-                }
-                else
-                {
-                    // this bit in the original table corresponds to 1 bit in the new table
-
-                    // Lookup which entry in the new table corresponds to this operand in the original table
-                    const SourceIndexAndBitIndex srcRegAndBitIndex(
-                        op._src[srcOpIdxInOriginalTable].GetAccessedRegister()._registerIndex,
-                        originalEntry._sourceBit[bitIndexInOriginalTable]);
-
-                    const size_t bitIndexInNewTable =
-                        LookupAndAssert<size_t>(sourceToOutputIndexMap, srcRegAndBitIndex);
-
-                    val = (newTableSlot >> bitIndexInNewTable) & 0x1;
+                    prevColumns[j] = c_sourceIsOne[newSourceIndices[i][j]];
                 }
 
-                slotInOriginalTable |= (val << bitIndexInOriginalTable);
+                // The low bit is the value of a table without sources
+                assert((prevEntry._numSources > 0) || (prevEntry._table < 2));
+
+                originalColumns[i] = evaluateRows(prevEntry, prevColumns);
             }
-
-            // Lookup the value in the original table
-            const uint64_t valInOriginalTable = (originalEntry._table >> slotInOriginalTable) & 1;
-
-            // Store the value in the new table
-            newTable |= (valInOriginalTable << newTableSlot);
+            else
+            {
+                originalColumns[i] = c_sourceIsOne[newSourceIndices[i][0]];
+            }
         }
 
-        newEntry._table = newTable;
+        newEntry._table = evaluateRows(originalEntry, originalColumns) & newEntry.TableMask();
     }
 
     // On success, opInOut is converted to a LUT operation
@@ -1489,18 +1447,13 @@ bool CombineLuts(const Program& program, Operation& opInOut, const Operation& pr
     newOp._flags._lut = lut;
     newOp._signExtendSourceMask = 0;
 
-    const size_t numSrc = regIndexToSrcOpIndexMap.size();
+    newOp._src.reserve(newSrcRegs.size());
 
-    newOp._src.resize(numSrc);
-
-    for (const auto& p : regIndexToSrcOpIndexMap)
+    for (const size_t srcReg : newSrcRegs)
     {
-        const size_t regIndex = p.first;
-        const size_t srcOpIndex = p.second;
+        const AccessedRegister ar = {srcReg};
 
-        const AccessedRegister ar = {regIndex};
-
-        newOp._src[srcOpIndex] = SourceOperand(ar);
+        newOp._src.push_back(SourceOperand(ar));
     }
 
     newOp._dst.push_back(op._dst[0]);
@@ -1820,10 +1773,6 @@ bool RemoveUnusedLutSourceRegisters(Operation& op)
                 // The 2 tables below are the rows where the candidate is 0 and the rows where it is 1,
                 // each in row order: they are equal exactly when every row equals
                 // the row that differs from it in the candidate only
-                static const uint64_t c_sourceIsOne[c_maxLutSources] = {
-                    0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull, 0xF0F0F0F0F0F0F0F0ull,
-                    0xFF00FF00FF00FF00ull, 0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
-
                 const size_t tableSize = 1ull << lutEntry._numSources;
 
                 const uint64_t rowMask = (tableSize == 64) ? std::numeric_limits<uint64_t>::max()
@@ -2254,31 +2203,16 @@ bool FixupLutOps(BasicBlock& basicBlock)
     return didChangeIR;
 }
 
-bool FixupLutOps(Program& program, Function& function)
-{
-    bool didChangeIR = false;
-
-    for (BasicBlock& basicBlock : function._basicBlocks)
-    {
-        if (FixupLutOps(basicBlock))
-        {
-            didChangeIR = true;
-        }
-    }
-
-    return didChangeIR;
-}
-
 // Bit-level constant propagation for lut operations: upstream's implementation, unchanged but for
-// its last two parameters. It is what BitConstantSolver (below) must agree with, it runs
+// its last three parameters. It is what BitConstantSolver (below) must agree with, it runs
 // when a function has a shape the solver does not cover, and KG_BACKEND_BCP selects it or
 // checks the solver against it.
 // applyResults: false to stop once the analysis has converged, leaving the IR alone.
 // afterAnalysis: called with the converged analysis.
 template <typename AfterAnalysis>
 bool BitConstantPropagationReference(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                                     ConstantBitMap* const constantBitMap, const bool applyResults,
-                                     const AfterAnalysis& afterAnalysis)
+                                     ConstantBitMap* const constantBitMap, ChangedBlocks* const changedBlocks,
+                                     const bool applyResults, const AfterAnalysis& afterAnalysis)
 {
     // Maps bit index to known value
     using BitToValue = std::map<size_t, bool>;
@@ -2667,8 +2601,18 @@ bool BitConstantPropagationReference(Program& program, ControlFlowGraph& control
         // This will be modified
         dfa_t::RegToT regToBitToValue = dfa.GetRegisterMap(&bb);
 
+        const bool didChangePreviousBlocks = didChangeIR;
+        didChangeIR = false;
+
         ForEachOperationForward(
             bb, [&](Operation& op) { operationCb(op, regToBitToValue, true, insertLuts); }, enumerationMode);
+
+        if (didChangeIR && changedBlocks)
+        {
+            changedBlocks->Add(bb);
+        }
+
+        didChangeIR = didChangeIR || didChangePreviousBlocks;
     }
 
     return didChangeIR;
@@ -2724,87 +2668,47 @@ class LocalRegisterNumbering
   public:
     static const uint32_t c_none = std::numeric_limits<uint32_t>::max();
 
-    LocalRegisterNumbering() : _slots(64, Slot{0, c_none}), _mask(63) {}
+    explicit LocalRegisterNumbering(const Program& program) : _locals(GetLocals())
+    {
+        _locals.Begin(program._registerTable.size());
+    }
 
     size_t Size() const { return _registers.size(); }
 
     size_t RegisterIndex(const size_t local) const { return _registers[local]; }
 
-    uint32_t Find(const size_t registerIndex) const
-    {
-        for (size_t i = Hash(registerIndex) & _mask;; i = (i + 1) & _mask)
-        {
-            const Slot& slot = _slots[i];
-
-            if (slot._local == c_none)
-            {
-                return c_none;
-            }
-
-            if (slot._registerIndex == registerIndex)
-            {
-                return slot._local;
-            }
-        }
-    }
+    uint32_t Find(const size_t registerIndex) const { return _locals.Get(registerIndex)._local; }
 
     uint32_t Add(const size_t registerIndex)
     {
-        const uint32_t existing = Find(registerIndex);
+        uint32_t& local = _locals.Get(registerIndex)._local;
 
-        if (existing != c_none)
+        if (local == c_none)
         {
-            return existing;
+            local = static_cast<uint32_t>(_registers.size());
+
+            _registers.push_back(registerIndex);
         }
-
-        if ((_registers.size() + 1) * 2 > _slots.size())
-        {
-            Grow();
-        }
-
-        const uint32_t local = static_cast<uint32_t>(_registers.size());
-
-        _registers.push_back(registerIndex);
-
-        Insert(registerIndex, local);
 
         return local;
     }
 
   private:
-    struct Slot
+    struct Local
     {
-        size_t _registerIndex;
-        uint32_t _local;
+        uint32_t _local = c_none;
     };
 
-    static size_t Hash(const size_t registerIndex) { return (registerIndex * 0x9E3779B97F4A7C15ull) >> 20; }
-
-    void Insert(const size_t registerIndex, const uint32_t local)
+    // It has the size of the whole program's register table, so the numberings of a thread, of which one exists at a
+    // time, share it
+    static RegisterMap<Local>& GetLocals()
     {
-        size_t i = Hash(registerIndex) & _mask;
+        static thread_local RegisterMap<Local> locals;
 
-        while (_slots[i]._local != c_none)
-        {
-            i = (i + 1) & _mask;
-        }
-
-        _slots[i] = Slot{registerIndex, local};
+        return locals;
     }
 
-    void Grow()
-    {
-        _slots.assign(_slots.size() * 2, Slot{0, c_none});
-        _mask = _slots.size() - 1;
-
-        for (size_t local = 0; local < _registers.size(); local++)
-        {
-            Insert(_registers[local], static_cast<uint32_t>(local));
-        }
-    }
-
-    std::vector<Slot> _slots;
-    size_t _mask;
+    RegisterMap<Local>& _locals;
     std::vector<size_t> _registers;
 };
 
@@ -2813,8 +2717,9 @@ class BitConstantSolver
   public:
     BitConstantSolver(Program& program, ControlFlowGraph& cfg, Function& function, ConstantBitMap* const constantBitMap)
         : _program(program), _cfg(cfg), _function(function), _constantBitMap(constantBitMap),
-          _enumerationMode(cfg.GetEnumerationMode()), _supported(true), _didChangeIR(false), _keyWords(0),
-          _anyNonLocal(false), _stampCounter(0), _currentPlans(nullptr), _planCursor(0), _lutScratchUsed(0),
+          _enumerationMode(cfg.GetEnumerationMode()), _supported(true), _didChangeIR(false), _numbering(program),
+          _keyWords(0),
+          _anyNonLocal(false), _stampCounter(0), _lutScratchUsed(0),
           _allocateScratchLut([this](const size_t numDstBits) { return AllocateScratchLut(numDstBits); })
     {
         Prepare();
@@ -2894,11 +2799,12 @@ class BitConstantSolver
                 }
             }
 
-            _currentPlans = &block._plans;
-            _planCursor = 0;
+            BuildPlans(block);
 
-            ForEachOperationForward(
-                *block._bb, [&](Operation& op) { ProcessOperation(op, false, false); }, _enumerationMode);
+            for (const OpPlan& plan : block._plans)
+            {
+                ProcessOperation(plan, false, false);
+            }
 
             // Only local registers should be in the register maps
             if (_anyNonLocal)
@@ -2940,10 +2846,14 @@ class BitConstantSolver
     }
 
     // The reference's sweep once the analysis has converged
-    bool Apply()
+    bool Apply(ChangedBlocks* const changedBlocks)
     {
+        bool didChangeAnyBlock = false;
+
         for (Block& block : _blocks)
         {
+            _didChangeIR = false;
+
             // Only insert new lut operations when
             // when the optimization level is > 1
             // and the device supports LUTs
@@ -2958,16 +2868,35 @@ class BitConstantSolver
             // which is the map at the end of the block, as it does in the reference
             LoadFacts(block, nullptr, true);
 
-            _currentPlans = &block._plans;
-            _planCursor = 0;
+            BuildPlans(block);
 
-            ForEachOperationForward(
-                *block._bb, [&](Operation& op) { ProcessOperation(op, true, insertLuts); }, _enumerationMode);
+            for (const OpPlan& plan : block._plans)
+            {
+                ProcessOperation(plan, true, insertLuts);
+            }
 
             ClearFacts();
+
+            if (_didChangeIR)
+            {
+                didChangeAnyBlock = true;
+
+                if (changedBlocks)
+                {
+                    changedBlocks->Add(*block._bb);
+                }
+            }
         }
 
-        return _didChangeIR;
+        return didChangeAnyBlock;
+    }
+
+    // False if no known bits are stored for the register, because no other block needs them
+    bool IsFollowed(const size_t registerIndex) const
+    {
+        const uint32_t local = _numbering.Find(registerIndex);
+
+        return (local == c_none) || TestBit(_followed.data(), local);
     }
 
     // The map stored for a block, in the reference's form (for the check against it)
@@ -3032,9 +2961,6 @@ class BitConstantSolver
 
     enum class PlanKind : uint8_t
     {
-        // Not seen yet
-        Unbuilt,
-
         // Nothing beyond forgetting its destinations
         Skip,
 
@@ -3052,14 +2978,23 @@ class BitConstantSolver
     };
 
     // What does not change about an operation while the analysis runs:
-    // found at the operation's first evaluation, used at the later ones
+    // found before the operation's first evaluation, used at all of them
     struct OpPlan
     {
-        PlanKind _kind = PlanKind::Unbuilt;
+        Operation* _operation = nullptr;
+
+        PlanKind _kind = PlanKind::Skip;
 
         // The operation is a lut already: the final sweep reads its table again,
         // which an earlier operation of the sweep may have rewritten (operations can share one)
         bool _isLutOpcode = false;
+
+        // For PlanKind::Lut: the destination has a constant bit even if nothing is known about the sources
+        bool _hasConstantBits = false;
+
+        // Unless PlanKind::Skip
+        uint32_t _dstLocal = c_none;
+        size_t _dstWidth = 0;
 
         // Local destination registers, in _planDstLocals
         uint32_t _numDst = 0;
@@ -3068,6 +3003,10 @@ class BitConstantSolver
         // For PlanKind::Lut, in _planEntries
         size_t _numEntries = 0;
         size_t _firstEntry = 0;
+
+        // For PlanKind::Lut, the registers it reads, in _planSrcLocals
+        size_t _numSrc = 0;
+        size_t _firstSrc = 0;
     };
 
     struct Edge
@@ -3104,10 +3043,13 @@ class BitConstantSolver
         // Traversed at least once
         bool _processed = false;
 
+        bool _hasPlans = false;
+
         // The map stored for the block: the registers with an entry (empty: none) ...
         std::vector<BitWord> _keys;
 
         // ... and those with at least one known bit, each with its known mask then its value mask in _factWords
+        // (registers in _followed only)
         std::vector<uint32_t> _factRegs;
         std::vector<BitWord> _factWords;
 
@@ -3131,6 +3073,12 @@ class BitConstantSolver
             return;
         }
 
+        // For each numbered register, the last block that writes it
+        std::vector<const Block*> writers;
+
+        // Registers which a block reads before it writes them (or never does)
+        std::vector<size_t> readFromOtherBlocks;
+
         // Every local register that is written can have an entry
         for (Block& block : _blocks)
         {
@@ -3138,6 +3086,21 @@ class BitConstantSolver
                 *block._bb,
                 [&](Operation& op)
                 {
+                    for (const SourceOperand& srcOp : op._src)
+                    {
+                        if (SourceOperandType::Register == srcOp.Type())
+                        {
+                            const size_t registerIndex = srcOp.GetAccessedRegister()._registerIndex;
+
+                            const uint32_t local = _numbering.Find(registerIndex);
+
+                            if ((local == c_none) || (writers[local] != &block))
+                            {
+                                readFromOtherBlocks.push_back(registerIndex);
+                            }
+                        }
+                    }
+
                     for (const DestinationOperand& dstOp : op._dst)
                     {
                         if (DestinationOperandType::Register == dstOp.Type())
@@ -3146,7 +3109,11 @@ class BitConstantSolver
 
                             if (IsLocalRegisterType(_program._registerTable[registerIndex]._type))
                             {
-                                _numbering.Add(registerIndex);
+                                const uint32_t local = _numbering.Add(registerIndex);
+
+                                writers.resize(_numbering.Size(), nullptr);
+
+                                writers[local] = &block;
                             }
                         }
                     }
@@ -3220,6 +3187,42 @@ class BitConstantSolver
         }
 
         _keyWords = (numRegisters + 63) / 64;
+
+        // What is known about a register at the end of a block matters if another block reads the register,
+        // or one that it is renamed to
+        _followed.assign(_keyWords, 0);
+
+        for (const size_t registerIndex : readFromOtherBlocks)
+        {
+            const uint32_t local = _numbering.Find(registerIndex);
+
+            if (local != c_none)
+            {
+                SetBit(_followed.data(), local);
+            }
+        }
+
+        do
+        {
+            grew = false;
+
+            for (auto rawEdge = rawEdges.rbegin(); rawEdge != rawEdges.rend(); ++rawEdge)
+            {
+                for (const std::pair<size_t, size_t>& p : rawEdge->_renaming._renamed)
+                {
+                    const uint32_t from = _numbering.Find(p.first);
+                    const uint32_t to = _numbering.Find(p.second);
+
+                    if ((from != c_none) && (to != c_none) && TestBit(_followed.data(), to) &&
+                        !TestBit(_followed.data(), from))
+                    {
+                        SetBit(_followed.data(), from);
+
+                        grew = true;
+                    }
+                }
+            }
+        } while (grew);
 
         _regWidth.resize(numRegisters);
         _regWords.resize(numRegisters);
@@ -3569,7 +3572,7 @@ class BitConstantSolver
 
         for (const uint32_t local : _active)
         {
-            if (AnyBit(&_known[_regWordOffset[local]], _regWords[local]))
+            if (TestBit(_followed.data(), local) && AnyBit(&_known[_regWordOffset[local]], _regWords[local]))
             {
                 numFacts++;
                 numFactWords += 2 * _regWords[local];
@@ -3622,7 +3625,7 @@ class BitConstantSolver
                 const BitWord* const known = &_known[_regWordOffset[local]];
                 const BitWord* const value = &_value[_regWordOffset[local]];
 
-                if (AnyBit(known, numWords))
+                if (TestBit(_followed.data(), local) && AnyBit(known, numWords))
                 {
                     block._factRegs.push_back(local);
 
@@ -3853,8 +3856,28 @@ class BitConstantSolver
         return false;
     }
 
-    void BuildPlan(const Operation& inputOp, OpPlan& plan)
+    void BuildPlans(Block& block)
     {
+        if (!block._hasPlans)
+        {
+            block._hasPlans = true;
+
+            ForEachOperationForward(
+                *block._bb,
+                [&](Operation& op)
+                {
+                    block._plans.emplace_back();
+
+                    BuildPlan(op, block._plans.back());
+                },
+                _enumerationMode);
+        }
+    }
+
+    void BuildPlan(Operation& inputOp, OpPlan& plan)
+    {
+        plan._operation = &inputOp;
+
         // The destinations to forget
         bool hasFifoDst = false;
 
@@ -3880,8 +3903,6 @@ class BitConstantSolver
                 hasFifoDst = true;
             }
         }
-
-        plan._kind = PlanKind::Skip;
 
         // Only consider operations that act on local registers
         if (!OperationUsesOnlyLocalReg(_program, inputOp))
@@ -3918,6 +3939,17 @@ class BitConstantSolver
                 plan._numEntries = numEntries;
 
                 AppendPlanEntries(_tempOp, _planEntries);
+
+                plan._hasConstantBits =
+                    std::any_of(_planEntries.begin() + plan._firstEntry, _planEntries.end(), [](const PlanEntry& entry)
+                                { return IsConstantZero(entry) || IsConstantOne(entry); });
+
+                plan._firstSrc = _planSrcLocals.size();
+
+                std::copy_if(_srcLocal.begin(), _srcLocal.end(), std::back_inserter(_planSrcLocals),
+                             [](const uint32_t local) { return local != c_none; });
+
+                plan._numSrc = _planSrcLocals.size() - plan._firstSrc;
             }
             else
             {
@@ -3928,17 +3960,26 @@ class BitConstantSolver
         {
             plan._kind = isAdd ? PlanKind::Add : PlanKind::None;
         }
+
+        // LowerToLut has checked it
+        assert(1 == inputOp._dst.size());
+
+        plan._dstLocal = _numbering.Find(inputOp._dst[0].GetAccessedRegister()._registerIndex);
+        plan._dstWidth = inputOp._dst[0].Width(_program);
+    }
+
+    // LutEntry::IsConstantZero and LutEntry::IsConstantOne
+    static bool IsConstantZero(const PlanEntry& entry) { return entry._table == 0; }
+
+    static bool IsConstantOne(const PlanEntry& entry)
+    {
+        return ((0 == entry._numSources) && (entry._table == 1)) || ((1 == entry._numSources) && (entry._table == 3));
     }
 
     // The reference's evaluateLut, from the lut on: which destination bits are constant
     // given the known bits of the sources, and (if asked) which known bits say so
     void EvaluateEntries(const PlanEntry* const entries, const size_t numEntries, const bool recordOptimizations)
     {
-        // Bit r of c_sourceIsOne[i]: source i is 1 in row r of a lut's table
-        static const uint64_t c_sourceIsOne[c_maxLutSources] = {0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull,
-                                                                0xF0F0F0F0F0F0F0F0ull, 0xFF00FF00FF00FF00ull,
-                                                                0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
-
         for (size_t dstBitIndex = 0; dstBitIndex < numEntries; dstBitIndex++)
         {
             const PlanEntry& entry = entries[dstBitIndex];
@@ -4007,12 +4048,11 @@ class BitConstantSolver
             }
             else
             {
-                // LutEntry::IsConstantZero and LutEntry::IsConstantOne
-                if (entry._table == 0)
+                if (IsConstantZero(entry))
                 {
                     SetConstantBit(dstBitIndex, false);
                 }
-                else if (((0 == numSources) && (entry._table == 1)) || ((1 == numSources) && (entry._table == 3)))
+                else if (IsConstantOne(entry))
                 {
                     SetConstantBit(dstBitIndex, true);
                 }
@@ -4021,22 +4061,8 @@ class BitConstantSolver
     }
 
     // The reference's operationCb
-    void ProcessOperation(const Operation& inputOp, const bool isFinalPass, const bool allowNewLuts)
+    void ProcessOperation(const OpPlan& plan, const bool isFinalPass, const bool allowNewLuts)
     {
-        if (_planCursor == _currentPlans->size())
-        {
-            _currentPlans->emplace_back();
-        }
-
-        OpPlan& plan = (*_currentPlans)[_planCursor];
-
-        _planCursor++;
-
-        if (PlanKind::Unbuilt == plan._kind)
-        {
-            BuildPlan(inputOp, plan);
-        }
-
         // Record that nothing is known about all destination registers
         for (size_t i = 0; i < plan._numDst; i++)
         {
@@ -4052,13 +4078,28 @@ class BitConstantSolver
             return;
         }
 
+        // Most operations read nothing that is known, and then have no constant bit: there is nothing more to do,
+        // but to look at a table that may have been rewritten, or to store the result
+        if ((PlanKind::Lut == plan._kind) && !plan._hasConstantBits &&
+            !(isFinalPass && (plan._isLutOpcode || _constantBitMap)))
+        {
+            const auto firstSrc = _planSrcLocals.begin() + plan._firstSrc;
+
+            if (std::none_of(firstSrc, firstSrc + plan._numSrc,
+                             [&](const uint32_t local) { return _inActive[local] != 0; }))
+            {
+                return;
+            }
+        }
+
+        // The operation is read in the final pass, and by the kinds of plans that do not hold all of it
+        Operation& inputOp = *plan._operation;
+
         // Determine which destination bits are constant.
         // They are collected apart from the working map, because the destination can be a source.
-        // (Sized for the destination when there is exactly one, which is asserted
-        // only after the evaluation, as in the reference.)
         _optimizations.clear();
 
-        const size_t dstWidth = (1 == inputOp._dst.size()) ? inputOp._dst[0].Width(_program) : 0;
+        const size_t dstWidth = plan._dstWidth;
 
         const size_t numDstWords = (dstWidth + 63) / 64;
 
@@ -4109,11 +4150,7 @@ class BitConstantSolver
         }
 
         // Update the working map
-        assert(1 == inputOp._dst.size());
-
-        const size_t dstRegisterIndex = inputOp._dst[0].GetAccessedRegister()._registerIndex;
-
-        const uint32_t dstLocal = _numbering.Find(dstRegisterIndex);
+        const uint32_t dstLocal = plan._dstLocal;
 
         if (AnyBit(_constantKnown.data(), numDstWords))
         {
@@ -4136,7 +4173,7 @@ class BitConstantSolver
                 }
             }
 
-            SafeInsert(*_constantBitMap, dstRegisterIndex, constantBits);
+            SafeInsert(*_constantBitMap, _numbering.RegisterIndex(dstLocal), constantBits);
         }
 
         // If some sources are known to be constant
@@ -4145,16 +4182,14 @@ class BitConstantSolver
         if (isFinalPass && allowNewLuts && !_optimizations.empty())
         {
             // IR modifications only occur after data flow analysis has converged
-            Operation& nonConstInputOp = const_cast<Operation&>(inputOp);
-
             // Convert to LUT (permanently)
-            const bool lowerResult = LowerToLut(_program, nonConstInputOp, AllocateLut);
+            const bool lowerResult = LowerToLut(_program, inputOp, AllocateLut);
             assert(lowerResult);
 
             for (const Optimization& optimization : _optimizations)
             {
-                assert(optimization._dstBitIndex < nonConstInputOp._flags._lut._numDestinationBits);
-                LutEntry& le = nonConstInputOp._flags._lut._lutEntries[optimization._dstBitIndex];
+                assert(optimization._dstBitIndex < inputOp._flags._lut._numDestinationBits);
+                LutEntry& le = inputOp._flags._lut._lutEntries[optimization._dstBitIndex];
 
                 LutLiteralValueTable lutLiteralValueTable;
 
@@ -4167,7 +4202,7 @@ class BitConstantSolver
                     }
                 }
 
-                SetConstantLutSources(nonConstInputOp, le, lutLiteralValueTable);
+                SetConstantLutSources(inputOp, le, lutLiteralValueTable);
             }
 
             _didChangeIR = true;
@@ -4217,9 +4252,8 @@ class BitConstantSolver
     std::vector<uint32_t> _stamp;
     uint32_t _stampCounter;
 
-    // The plans of the block being traversed, and the next operation's place in them
-    std::vector<OpPlan>* _currentPlans;
-    size_t _planCursor;
+    // The registers whose known bits are stored for a block. For the others only the blocks that write them need them
+    std::vector<BitWord> _followed;
 
     // Kept small enough that a function of any size costs a bounded amount of memory here;
     // operations past it are lowered at each evaluation, as all were before
@@ -4227,6 +4261,7 @@ class BitConstantSolver
 
     std::vector<PlanEntry> _planEntries;
     std::vector<uint32_t> _planDstLocals;
+    std::vector<uint32_t> _planSrcLocals;
 
     // Per operation
     Operation _tempOp;
@@ -4292,7 +4327,7 @@ BitConstantPropagationMode GetBitConstantPropagationMode()
 
 // Bit-level constant propagation for lut operations
 bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph, Function& function,
-                            ConstantBitMap* const constantBitMap)
+                            ConstantBitMap* const constantBitMap, ChangedBlocks* const changedBlocks)
 {
     const BitConstantPropagationMode mode = GetBitConstantPropagationMode();
 
@@ -4307,12 +4342,22 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
             if (BitConstantPropagationMode::Default != mode)
             {
                 BitConstantPropagationReference(
-                    program, controlFlowGraph, function, nullptr, false,
+                    program, controlFlowGraph, function, nullptr, nullptr, false,
                     [&](DataFlowAnalysis<std::map<size_t, bool>>& dfa)
                     {
                         for (BasicBlock& bb : function._basicBlocks)
                         {
-                            if (dfa.GetRegisterMap(&bb) != solver.GetRegisterMap(&bb))
+                            std::map<size_t, std::map<size_t, bool>> expected = dfa.GetRegisterMap(&bb);
+
+                            for (auto& p : expected)
+                            {
+                                if (!solver.IsFollowed(p.first))
+                                {
+                                    p.second.clear();
+                                }
+                            }
+
+                            if (expected != solver.GetRegisterMap(&bb))
                             {
                                 throw std::runtime_error("KG_BACKEND_BCP=check: BitConstantPropagation's analysis "
                                                          "differs from the reference's in function " +
@@ -4322,7 +4367,7 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
                     });
             }
 
-            return solver.Apply();
+            return solver.Apply(changedBlocks);
         }
 
         if (BitConstantPropagationMode::Coverage == mode)
@@ -4332,7 +4377,7 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
         }
     }
 
-    return BitConstantPropagationReference(program, controlFlowGraph, function, constantBitMap, true,
+    return BitConstantPropagationReference(program, controlFlowGraph, function, constantBitMap, changedBlocks, true,
                                            [](DataFlowAnalysis<std::map<size_t, bool>>&) {});
 }
 
@@ -4343,7 +4388,7 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
 // output:
 // x = lut(y, z)
 // w = lut(y, z)
-bool PackLuts(Program& program, Function& function, const size_t phaseIndex)
+bool PackLuts(Program& program, BasicBlock& basicBlock, const size_t phaseIndex)
 {
     // During the initial optimization phase, no luts are added to the IR
     // this enables one set of optimizations to converge without luts
@@ -4377,80 +4422,95 @@ bool PackLuts(Program& program, Function& function, const size_t phaseIndex)
     // This algorithm relies on the fact that the LUT opcode is marked that it can be lower to a LUT
     assert(CanOpcodeBeLoweredToLut(Opcode::Lut));
 
-    for (BasicBlock& basicBlock : function._basicBlocks)
+    // Maps register index to operation that wrote to that register (the operation must be one that can be lowered
+    // to a LUT) and a token that identifies WAW hazards
+    LocalDefUseTracker lutWriteMap(program);
+
+    // Maps register index to the number of uses of that register, before this pass changes the basic block.
+    // Kept between calls, because it has the size of the register table
+    static thread_local RegisterMap<uint32_t> useCounts;
+
+    useCounts.Begin(program._registerTable.size());
+
+    for (const Operation& op : basicBlock._operations)
     {
-        // Maps register index to operation that wrote to that register (the operation must be one that can be lowered
-        // to a LUT) and a token that identifies WAW hazards
-        LocalDefUseTracker lutWriteMap(program, basicBlock);
-
-        for (Operation& op : basicBlock._operations)
+        for (const SourceOperand& srcOp : op._src)
         {
-            // Update def-use tracker
-            lutWriteMap.HandleOperation(op, CanOpcodeBeLoweredToLut(op._opcode));
-
-            if (CanOpcodeBeLoweredToLut(op._opcode))
+            if (SourceOperandType::Register == srcOp.Type())
             {
-                // The do/while loop runs multiple times
-                // in case multiple sources can be merged in
-                bool makingProgress = false;
+                useCounts.Get(srcOp.GetAccessedRegister()._registerIndex)++;
+            }
+        }
+    }
 
-                std::set<const Operation*> prevOperationSet;
+    for (Operation& op : basicBlock._operations)
+    {
+        // Update def-use tracker
+        lutWriteMap.HandleOperation(op, CanOpcodeBeLoweredToLut(op._opcode));
 
-                do
+        if (CanOpcodeBeLoweredToLut(op._opcode))
+        {
+            // The do/while loop runs multiple times
+            // in case multiple sources can be merged in
+            bool makingProgress = false;
+
+            std::vector<const Operation*> prevOperations;
+
+            do
+            {
+                makingProgress = false;
+
+                // See if any sources were written by lut operations
+                for (size_t srcOpIdx = 0; srcOpIdx < op._src.size(); ++srcOpIdx)
                 {
-                    makingProgress = false;
+                    const SourceOperand& srcOp = op._src[srcOpIdx];
 
-                    // See if any sources were written by lut operations
-                    for (size_t srcOpIdx = 0; srcOpIdx < op._src.size(); ++srcOpIdx)
+                    if (SourceOperandType::Register == srcOp.Type())
                     {
-                        const SourceOperand& srcOp = op._src[srcOpIdx];
+                        const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
 
-                        if (SourceOperandType::Register == srcOp.Type())
+                        const Operation* const prevOperation = lutWriteMap.GetDef(srcReg);
+
+                        // Count the number of reads of the sources
+                        // This affects merging (to avoid duplicating logic in multiple consumers)
+                        const size_t numReads = useCounts.Get(srcReg);
+                        assert(numReads > 0);
+
+                        // There are multiple consumers of the output of the previous operation then don't merge
+                        // Merging with multiple consumers would cause the producer logic to be duplicated at each
+                        // consumer
+                        if ((prevOperation != nullptr) && (numReads == 1))
                         {
-                            const size_t srcReg = srcOp.GetAccessedRegister()._registerIndex;
+                            // This optimization should only apply to locals, not globals
+                            assert(IsLocalRegisterType(program._registerTable[srcReg]._type));
 
-                            const Operation* const prevOperation = lutWriteMap.GetDef(srcReg);
+                            // Operations should only be placed in the def-use tracker
+                            // if they can be lowered to a LUT operation
+                            assert(CanOpcodeBeLoweredToLut(prevOperation->_opcode));
 
-                            // Count the number of reads of the sources
-                            // This affects merging (to avoid duplicating logic in multiple consumers)
-                            const size_t numReads = lutWriteMap.GetUseCount(srcReg);
-                            assert(numReads > 0);
+                            // Renaming ensures that none of the sources of prevOperation have been overwritten
+                            assert(OperationUsesOnlyLocalSrcReg(program, *prevOperation));
 
-                            // There are multiple consumers of the output of the previous operation then don't merge
-                            // Merging with multiple consumers would cause the producer logic to be duplicated at each
-                            // consumer
-                            if ((prevOperation != nullptr) && (numReads == 1))
+                            // Only process each unique previous operation once - to avoid processing the same
+                            // prev/curr pair over and over
+                            if ((prevOperations.end() ==
+                                 std::find(prevOperations.begin(), prevOperations.end(), prevOperation)) &&
+                                CombineLuts(program, op, *prevOperation, srcOpIdx, maxLutSources))
                             {
-                                // This optimization should only apply to locals, not globals
-                                assert(IsLocalRegisterType(program._registerTable[srcReg]._type));
+                                // If CombineLuts succeeded, then op._src was changed
+                                // so the for loop is now invalid
+                                makingProgress = true;
 
-                                // Operations should only be placed in the def-use tracker
-                                // if they can be lowered to a LUT operation
-                                assert(CanOpcodeBeLoweredToLut(prevOperation->_opcode));
+                                didChangeIR = true;
 
-                                // Renaming ensures that none of the sources of prevOperation have been overwritten
-                                assert(OperationUsesOnlyLocalSrcReg(program, *prevOperation));
+                                prevOperations.push_back(prevOperation);
 
-                                // Only process each unique previous operation once - to avoid processing the same
-                                // prev/curr pair over and over
-                                if ((prevOperationSet.end() == prevOperationSet.find(prevOperation)) &&
-                                    CombineLuts(program, op, *prevOperation, srcOpIdx, maxLutSources))
-                                {
-                                    // If CombineLuts succeeded, then op._src was changed
-                                    // so the for loop is now invalid
-                                    makingProgress = true;
-
-                                    didChangeIR = true;
-
-                                    prevOperationSet.insert(prevOperation);
-
-                                    break;
-                                }
+                                break;
                             }
                         }
                     }
-                } while (makingProgress);
-            }
+                }
+            } while (makingProgress);
         }
     }
 

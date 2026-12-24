@@ -2816,7 +2816,7 @@ void EmitPipelineStage(BasicBlock& basicBlock, const std::list<const Operation*>
     std::list<const Operation*> operations = operationsIn;
 
     // Get the set of line numbers associated with this pipeline stage
-    std::set<FileAndLineNumber> fileAndLineNumbers;
+    LocationSet fileAndLineNumbers;
 
     bool globalsAfterStartCondition = false;
 
@@ -3336,7 +3336,7 @@ void CollectPerStageLineNumberInfo(const Program& program, BasicBlock& basicBloc
     for (auto& stage : basicBlock._stages)
     {
         // Get the set of line numbers associated with this pipeline stage
-        std::set<FileAndLineNumber> fileAndLineNumbers;
+        LocationSet fileAndLineNumbers;
 
         for (const Operation op : stage._operations)
         {

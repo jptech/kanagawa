@@ -370,7 +370,7 @@ GetStagesInPipeline(const BasicBlock& basicBlock, const size_t atomicSequence,
                     const BasicBlockToEmptyStagesMap& allBlocksEmptyStagesMap);
 
 // Returns source locations that this pipeline stage stems from
-const std::set<FileAndLineNumber>
+const LocationSet
 GetLocationsPerPipelineStage(const BasicBlock& basicBlock, const size_t atomicSequence,
                              const BasicBlockToEmptyStagesMap& allBlocksEmptyStagesMap);
 
@@ -562,16 +562,6 @@ class FifoNamer
     std::map<size_t, size_t> _indexMap;
     const Program& _program;
 };
-
-// Looks up an element in a map, asserts that the element exists
-template <typename ResultType, typename MapType, typename IndexType>
-const ResultType& LookupAndAssert(const MapType& map, const IndexType& index)
-{
-    const auto it = map.find(index);
-    assert(it != map.end());
-
-    return it->second;
-}
 
 size_t BitsToBytes(const size_t bits);
 

@@ -360,6 +360,11 @@ struct FileAndLineNumber
     }
 };
 
+// Source locations of an operation or stage, in ascending order
+// Every operation has one, most often with 1 entry, which is stored in place
+using LocationSet = boost::container::flat_set<FileAndLineNumber, std::less<FileAndLineNumber>,
+                                               boost::container::small_vector<FileAndLineNumber, 1>>;
+
 enum class RegisterType
 {
     Global,

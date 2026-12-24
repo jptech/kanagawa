@@ -45,8 +45,9 @@ static const size_t c_defaultMemoryReadLatency = 2;
 // Maps local register index to offset into input FIFO
 typedef std::map<size_t, size_t> FifoOffsetMap;
 
-// Maps 1 register index to another
-typedef std::map<size_t, size_t> RegisterIndexMap;
+// Maps 1 register index to another, in ascending order
+// Every operation has 2 of these, nearly always empty: a flat map allocates nothing until it has an entry
+typedef boost::container::flat_map<size_t, size_t> RegisterIndexMap;
 
 using RegisterSet = std::set<size_t>;
 
@@ -804,94 +805,86 @@ struct SourceOperand
 {
     SourceOperand() {}
 
-    SourceOperand(const size_t val, const size_t width = 64) : _type(SourceOperandType::Literal)
-    {
-        _literal._value = mp_int(val);
-        _literal._width = width;
-    }
+    SourceOperand(const size_t val, const size_t width = 64) : _value(Literal{mp_int(val), width}) {}
 
-    SourceOperand(const mp_int& val) : _type(SourceOperandType::Literal)
-    {
-        _literal._value = val;
-        _literal._width = GetMpWidth(val);
-    }
+    SourceOperand(const mp_int& val) : _value(Literal{val, GetMpWidth(val)}) {}
 
-    SourceOperand(const Literal& val) : _type(SourceOperandType::Literal), _literal(val) {}
+    SourceOperand(const Literal& val) : _value(val) {}
 
-    SourceOperand(const AccessedRegister& reg) : _type(SourceOperandType::Register), _reg(reg) {}
+    SourceOperand(const AccessedRegister& reg) : _value(reg) {}
 
-    SourceOperand(const FifoSubset& fifo) : _type(SourceOperandType::Fifo), _fifo(fifo) {}
+    SourceOperand(const FifoSubset& fifo) : _value(fifo) {}
 
-    SourceOperand(const std::string& str) : _type(SourceOperandType::StringLiteral), _stringLiteral(str) {}
+    SourceOperand(const std::string& str) : _value(str) {}
 
     const AccessedRegister& GetAccessedRegister() const
     {
-        assert(_type == SourceOperandType::Register);
+        assert(Type() == SourceOperandType::Register);
 
-        return _reg;
+        return *std::get_if<AccessedRegister>(&_value);
     }
 
     AccessedRegister& GetAccessedRegister()
     {
-        assert(_type == SourceOperandType::Register);
+        assert(Type() == SourceOperandType::Register);
 
-        return _reg;
+        return *std::get_if<AccessedRegister>(&_value);
     }
 
     FifoSubset& GetFifoSubset()
     {
-        assert(_type == SourceOperandType::Fifo);
-        return _fifo;
+        assert(Type() == SourceOperandType::Fifo);
+        return *std::get_if<FifoSubset>(&_value);
     }
 
     const FifoSubset& GetFifoSubset() const
     {
-        assert(_type == SourceOperandType::Fifo);
-        return _fifo;
+        assert(Type() == SourceOperandType::Fifo);
+        return *std::get_if<FifoSubset>(&_value);
     }
 
     Literal& GetLiteral()
     {
-        assert(_type == SourceOperandType::Literal);
-        return _literal;
+        assert(Type() == SourceOperandType::Literal);
+        return *std::get_if<Literal>(&_value);
     }
 
     const Literal& GetLiteral() const
     {
-        assert(_type == SourceOperandType::Literal);
-        return _literal;
+        assert(Type() == SourceOperandType::Literal);
+        return *std::get_if<Literal>(&_value);
     }
 
     const std::string GetStringLiteral() const
     {
-        assert(_type == SourceOperandType::StringLiteral);
-        return *_stringLiteral;
+        assert(Type() == SourceOperandType::StringLiteral);
+        return *std::get_if<std::string>(&_value);
     }
 
     size_t Width(const Program& program) const;
 
-    SourceOperandType Type() const { return _type; }
+    SourceOperandType Type() const { return static_cast<SourceOperandType>(_value.index()); }
 
     bool operator!=(const SourceOperand& rhs) const
     {
-        if (_type != rhs._type)
+        if (Type() != rhs.Type())
         {
             return true;
         }
         else
         {
-            if (_type == SourceOperandType::Literal)
+            if (Type() == SourceOperandType::Literal)
             {
-                return _literal != rhs._literal;
+                return GetLiteral() != rhs.GetLiteral();
             }
-            else if (_type == SourceOperandType::Register)
+            else if (Type() == SourceOperandType::Register)
             {
-                return _reg != rhs._reg;
+                return GetAccessedRegister() != rhs.GetAccessedRegister();
             }
             else
             {
-                assert(_type == SourceOperandType::Fifo);
-                return _fifo != rhs._fifo;
+                assert(Type() == SourceOperandType::Fifo);
+                return GetFifoSubset() != rhs.GetFifoSubset();
             }
         }
     }
@@ -900,17 +893,17 @@ struct SourceOperand
 
     bool operator<(const SourceOperand& rhs) const
     {
-        if (_type < rhs._type)
+        if (Type() < rhs.Type())
         {
             return true;
         }
-        else if (_type > rhs._type)
+        else if (Type() > rhs.Type())
         {
             return false;
         }
         else
         {
-            switch (_type)
+            switch (Type())
             {
             case SourceOperandType::Register:
                 return GetAccessedRegister()._registerIndex < rhs.GetAccessedRegister()._registerIndex;
@@ -932,12 +925,8 @@ struct SourceOperand
     }
 
   private:
-    SourceOperandType _type;
-
-    AccessedRegister _reg;
-    Literal _literal;
-    FifoSubset _fifo;
-    std::optional<std::string> _stringLiteral;
+    // The alternatives are in the order of SourceOperandType
+    std::variant<Literal, AccessedRegister, FifoSubset, std::string> _value;
 };
 
 enum class DestinationOperandType
@@ -1293,7 +1282,7 @@ struct Operation
 
     uint64_t _signExtendSourceMask;
 
-    std::set<FileAndLineNumber> _locations;
+    LocationSet _locations;
 
     std::vector<SourceOperand> _src;
     std::vector<DestinationOperand> _dst;
@@ -1357,7 +1346,7 @@ struct Stage
     size_t _atomicSequence;
 
     // The set of source code lines this stage stems from
-    std::set<FileAndLineNumber> _fileAndLineNumbers;
+    LocationSet _fileAndLineNumbers;
 
     // The set of operations to perfom in this pipeline stage
     // In the non-atomic case, there is no ordering - all operations run in parallel.
@@ -2576,7 +2565,7 @@ class SetOperationLocation
   public:
     SetOperationLocation(IRContext& context, const Location& location);
     SetOperationLocation(OperationList& ops, const Location& location);
-    SetOperationLocation(OperationList& ops, const std::set<FileAndLineNumber>& locations);
+    SetOperationLocation(OperationList& ops, const LocationSet& locations);
     SetOperationLocation(OperationList& ops, const Location& location, const size_t callStackIndex);
     SetOperationLocation(OperationList& ops, const Operation& srcOp);
     ~SetOperationLocation();
@@ -2586,7 +2575,7 @@ class SetOperationLocation
     BasicBlock* _startBlock;
     OperationList& _ops;
     size_t _beginSize;
-    std::set<FileAndLineNumber> _locations;
+    LocationSet _locations;
 };
 
 // RAII class for IRContext::_writtenRegisters
@@ -3405,6 +3394,8 @@ class OperationLocationRecord
     size_t _recordIndex;
 };
 
+bool IsAsyncCallEntryPoint(const BasicBlock& basicBlock);
+
 void GetLiveInToSuccessor(const Operation& op, const BasicBlock& basicBlock, RegisterSetMap& liveInMap,
                           const std::unordered_set<const BasicBlock*>& returnSites, RegisterSet& liveInToSuccessor);
 
@@ -3426,8 +3417,6 @@ enum class LowerToLutBehavior
 
 bool LowerToLut(const Program& program, Operation& op, const AllocateLutFn& allocateLutFn,
                 const LowerToLutBehavior behavior = LowerToLutBehavior::Default);
-
-bool DecomposeWideOps(Program& program, Function& function);
 
 size_t GetMuxPathLength(const size_t numChoices);
 

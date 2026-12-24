@@ -175,12 +175,12 @@ void AddSuccessorInformation(const Program& program, DebugSymbols& symbols,
             // information
             size_t currentAtomicSequence = 0;
             size_t nextAtomicSequence = 1;
-            std::set<FileAndLineNumber> curLocations =
+            LocationSet curLocations =
                 GetLocationsPerPipelineStage(basicBlock, currentAtomicSequence, allBlocksEmptyStagesMap);
 
             while (nextAtomicSequence <= basicBlock._stages.back()._atomicSequence)
             {
-                std::set<FileAndLineNumber> nextLocations =
+                LocationSet nextLocations =
                     GetLocationsPerPipelineStage(basicBlock, nextAtomicSequence, allBlocksEmptyStagesMap);
                 while (nextLocations.size() == 0 && nextAtomicSequence < basicBlock._stages.back()._atomicSequence)
                 {
@@ -320,7 +320,7 @@ uint64_t CreateDebugSymbols(const std::string& fileName, const Program& program,
             {
                 // Only add source locations to the symbols for non-empty stage functions. Empty stage
                 // functions are not run by the emulator backends.
-                const std::set<FileAndLineNumber> locations = GetLocationsPerPipelineStage(
+                const LocationSet locations = GetLocationsPerPipelineStage(
                     basicBlock, currentAtomicSequence, allBlocksData._allBlocksEmptyStagesMap);
 
                 // Verify uniqueness of source locations, for the debugger.
