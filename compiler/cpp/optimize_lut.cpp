@@ -2668,87 +2668,47 @@ class LocalRegisterNumbering
   public:
     static const uint32_t c_none = std::numeric_limits<uint32_t>::max();
 
-    LocalRegisterNumbering() : _slots(64, Slot{0, c_none}), _mask(63) {}
+    explicit LocalRegisterNumbering(const Program& program) : _locals(GetLocals())
+    {
+        _locals.Begin(program._registerTable.size());
+    }
 
     size_t Size() const { return _registers.size(); }
 
     size_t RegisterIndex(const size_t local) const { return _registers[local]; }
 
-    uint32_t Find(const size_t registerIndex) const
-    {
-        for (size_t i = Hash(registerIndex) & _mask;; i = (i + 1) & _mask)
-        {
-            const Slot& slot = _slots[i];
-
-            if (slot._local == c_none)
-            {
-                return c_none;
-            }
-
-            if (slot._registerIndex == registerIndex)
-            {
-                return slot._local;
-            }
-        }
-    }
+    uint32_t Find(const size_t registerIndex) const { return _locals.Get(registerIndex)._local; }
 
     uint32_t Add(const size_t registerIndex)
     {
-        const uint32_t existing = Find(registerIndex);
+        uint32_t& local = _locals.Get(registerIndex)._local;
 
-        if (existing != c_none)
+        if (local == c_none)
         {
-            return existing;
+            local = static_cast<uint32_t>(_registers.size());
+
+            _registers.push_back(registerIndex);
         }
-
-        if ((_registers.size() + 1) * 2 > _slots.size())
-        {
-            Grow();
-        }
-
-        const uint32_t local = static_cast<uint32_t>(_registers.size());
-
-        _registers.push_back(registerIndex);
-
-        Insert(registerIndex, local);
 
         return local;
     }
 
   private:
-    struct Slot
+    struct Local
     {
-        size_t _registerIndex;
-        uint32_t _local;
+        uint32_t _local = c_none;
     };
 
-    static size_t Hash(const size_t registerIndex) { return (registerIndex * 0x9E3779B97F4A7C15ull) >> 20; }
-
-    void Insert(const size_t registerIndex, const uint32_t local)
+    // It has the size of the whole program's register table, so the numberings of a thread, of which one exists at a
+    // time, share it
+    static RegisterMap<Local>& GetLocals()
     {
-        size_t i = Hash(registerIndex) & _mask;
+        static thread_local RegisterMap<Local> locals;
 
-        while (_slots[i]._local != c_none)
-        {
-            i = (i + 1) & _mask;
-        }
-
-        _slots[i] = Slot{registerIndex, local};
+        return locals;
     }
 
-    void Grow()
-    {
-        _slots.assign(_slots.size() * 2, Slot{0, c_none});
-        _mask = _slots.size() - 1;
-
-        for (size_t local = 0; local < _registers.size(); local++)
-        {
-            Insert(_registers[local], static_cast<uint32_t>(local));
-        }
-    }
-
-    std::vector<Slot> _slots;
-    size_t _mask;
+    RegisterMap<Local>& _locals;
     std::vector<size_t> _registers;
 };
 
@@ -2757,8 +2717,9 @@ class BitConstantSolver
   public:
     BitConstantSolver(Program& program, ControlFlowGraph& cfg, Function& function, ConstantBitMap* const constantBitMap)
         : _program(program), _cfg(cfg), _function(function), _constantBitMap(constantBitMap),
-          _enumerationMode(cfg.GetEnumerationMode()), _supported(true), _didChangeIR(false), _keyWords(0),
-          _anyNonLocal(false), _stampCounter(0), _currentPlans(nullptr), _planCursor(0), _lutScratchUsed(0),
+          _enumerationMode(cfg.GetEnumerationMode()), _supported(true), _didChangeIR(false), _numbering(program),
+          _keyWords(0),
+          _anyNonLocal(false), _stampCounter(0), _lutScratchUsed(0),
           _allocateScratchLut([this](const size_t numDstBits) { return AllocateScratchLut(numDstBits); })
     {
         Prepare();
@@ -2838,11 +2799,12 @@ class BitConstantSolver
                 }
             }
 
-            _currentPlans = &block._plans;
-            _planCursor = 0;
+            BuildPlans(block);
 
-            ForEachOperationForward(
-                *block._bb, [&](Operation& op) { ProcessOperation(op, false, false); }, _enumerationMode);
+            for (const OpPlan& plan : block._plans)
+            {
+                ProcessOperation(plan, false, false);
+            }
 
             // Only local registers should be in the register maps
             if (_anyNonLocal)
@@ -2906,11 +2868,12 @@ class BitConstantSolver
             // which is the map at the end of the block, as it does in the reference
             LoadFacts(block, nullptr, true);
 
-            _currentPlans = &block._plans;
-            _planCursor = 0;
+            BuildPlans(block);
 
-            ForEachOperationForward(
-                *block._bb, [&](Operation& op) { ProcessOperation(op, true, insertLuts); }, _enumerationMode);
+            for (const OpPlan& plan : block._plans)
+            {
+                ProcessOperation(plan, true, insertLuts);
+            }
 
             ClearFacts();
 
@@ -2926,6 +2889,14 @@ class BitConstantSolver
         }
 
         return didChangeAnyBlock;
+    }
+
+    // False if no known bits are stored for the register, because no other block needs them
+    bool IsFollowed(const size_t registerIndex) const
+    {
+        const uint32_t local = _numbering.Find(registerIndex);
+
+        return (local == c_none) || TestBit(_followed.data(), local);
     }
 
     // The map stored for a block, in the reference's form (for the check against it)
@@ -2990,9 +2961,6 @@ class BitConstantSolver
 
     enum class PlanKind : uint8_t
     {
-        // Not seen yet
-        Unbuilt,
-
         // Nothing beyond forgetting its destinations
         Skip,
 
@@ -3010,14 +2978,23 @@ class BitConstantSolver
     };
 
     // What does not change about an operation while the analysis runs:
-    // found at the operation's first evaluation, used at the later ones
+    // found before the operation's first evaluation, used at all of them
     struct OpPlan
     {
-        PlanKind _kind = PlanKind::Unbuilt;
+        Operation* _operation = nullptr;
+
+        PlanKind _kind = PlanKind::Skip;
 
         // The operation is a lut already: the final sweep reads its table again,
         // which an earlier operation of the sweep may have rewritten (operations can share one)
         bool _isLutOpcode = false;
+
+        // For PlanKind::Lut: the destination has a constant bit even if nothing is known about the sources
+        bool _hasConstantBits = false;
+
+        // Unless PlanKind::Skip
+        uint32_t _dstLocal = c_none;
+        size_t _dstWidth = 0;
 
         // Local destination registers, in _planDstLocals
         uint32_t _numDst = 0;
@@ -3026,6 +3003,10 @@ class BitConstantSolver
         // For PlanKind::Lut, in _planEntries
         size_t _numEntries = 0;
         size_t _firstEntry = 0;
+
+        // For PlanKind::Lut, the registers it reads, in _planSrcLocals
+        size_t _numSrc = 0;
+        size_t _firstSrc = 0;
     };
 
     struct Edge
@@ -3062,10 +3043,13 @@ class BitConstantSolver
         // Traversed at least once
         bool _processed = false;
 
+        bool _hasPlans = false;
+
         // The map stored for the block: the registers with an entry (empty: none) ...
         std::vector<BitWord> _keys;
 
         // ... and those with at least one known bit, each with its known mask then its value mask in _factWords
+        // (registers in _followed only)
         std::vector<uint32_t> _factRegs;
         std::vector<BitWord> _factWords;
 
@@ -3089,6 +3073,12 @@ class BitConstantSolver
             return;
         }
 
+        // For each numbered register, the last block that writes it
+        std::vector<const Block*> writers;
+
+        // Registers which a block reads before it writes them (or never does)
+        std::vector<size_t> readFromOtherBlocks;
+
         // Every local register that is written can have an entry
         for (Block& block : _blocks)
         {
@@ -3096,6 +3086,21 @@ class BitConstantSolver
                 *block._bb,
                 [&](Operation& op)
                 {
+                    for (const SourceOperand& srcOp : op._src)
+                    {
+                        if (SourceOperandType::Register == srcOp.Type())
+                        {
+                            const size_t registerIndex = srcOp.GetAccessedRegister()._registerIndex;
+
+                            const uint32_t local = _numbering.Find(registerIndex);
+
+                            if ((local == c_none) || (writers[local] != &block))
+                            {
+                                readFromOtherBlocks.push_back(registerIndex);
+                            }
+                        }
+                    }
+
                     for (const DestinationOperand& dstOp : op._dst)
                     {
                         if (DestinationOperandType::Register == dstOp.Type())
@@ -3104,7 +3109,11 @@ class BitConstantSolver
 
                             if (IsLocalRegisterType(_program._registerTable[registerIndex]._type))
                             {
-                                _numbering.Add(registerIndex);
+                                const uint32_t local = _numbering.Add(registerIndex);
+
+                                writers.resize(_numbering.Size(), nullptr);
+
+                                writers[local] = &block;
                             }
                         }
                     }
@@ -3178,6 +3187,42 @@ class BitConstantSolver
         }
 
         _keyWords = (numRegisters + 63) / 64;
+
+        // What is known about a register at the end of a block matters if another block reads the register,
+        // or one that it is renamed to
+        _followed.assign(_keyWords, 0);
+
+        for (const size_t registerIndex : readFromOtherBlocks)
+        {
+            const uint32_t local = _numbering.Find(registerIndex);
+
+            if (local != c_none)
+            {
+                SetBit(_followed.data(), local);
+            }
+        }
+
+        do
+        {
+            grew = false;
+
+            for (auto rawEdge = rawEdges.rbegin(); rawEdge != rawEdges.rend(); ++rawEdge)
+            {
+                for (const std::pair<size_t, size_t>& p : rawEdge->_renaming._renamed)
+                {
+                    const uint32_t from = _numbering.Find(p.first);
+                    const uint32_t to = _numbering.Find(p.second);
+
+                    if ((from != c_none) && (to != c_none) && TestBit(_followed.data(), to) &&
+                        !TestBit(_followed.data(), from))
+                    {
+                        SetBit(_followed.data(), from);
+
+                        grew = true;
+                    }
+                }
+            }
+        } while (grew);
 
         _regWidth.resize(numRegisters);
         _regWords.resize(numRegisters);
@@ -3527,7 +3572,7 @@ class BitConstantSolver
 
         for (const uint32_t local : _active)
         {
-            if (AnyBit(&_known[_regWordOffset[local]], _regWords[local]))
+            if (TestBit(_followed.data(), local) && AnyBit(&_known[_regWordOffset[local]], _regWords[local]))
             {
                 numFacts++;
                 numFactWords += 2 * _regWords[local];
@@ -3580,7 +3625,7 @@ class BitConstantSolver
                 const BitWord* const known = &_known[_regWordOffset[local]];
                 const BitWord* const value = &_value[_regWordOffset[local]];
 
-                if (AnyBit(known, numWords))
+                if (TestBit(_followed.data(), local) && AnyBit(known, numWords))
                 {
                     block._factRegs.push_back(local);
 
@@ -3811,8 +3856,28 @@ class BitConstantSolver
         return false;
     }
 
-    void BuildPlan(const Operation& inputOp, OpPlan& plan)
+    void BuildPlans(Block& block)
     {
+        if (!block._hasPlans)
+        {
+            block._hasPlans = true;
+
+            ForEachOperationForward(
+                *block._bb,
+                [&](Operation& op)
+                {
+                    block._plans.emplace_back();
+
+                    BuildPlan(op, block._plans.back());
+                },
+                _enumerationMode);
+        }
+    }
+
+    void BuildPlan(Operation& inputOp, OpPlan& plan)
+    {
+        plan._operation = &inputOp;
+
         // The destinations to forget
         bool hasFifoDst = false;
 
@@ -3838,8 +3903,6 @@ class BitConstantSolver
                 hasFifoDst = true;
             }
         }
-
-        plan._kind = PlanKind::Skip;
 
         // Only consider operations that act on local registers
         if (!OperationUsesOnlyLocalReg(_program, inputOp))
@@ -3876,6 +3939,17 @@ class BitConstantSolver
                 plan._numEntries = numEntries;
 
                 AppendPlanEntries(_tempOp, _planEntries);
+
+                plan._hasConstantBits =
+                    std::any_of(_planEntries.begin() + plan._firstEntry, _planEntries.end(), [](const PlanEntry& entry)
+                                { return IsConstantZero(entry) || IsConstantOne(entry); });
+
+                plan._firstSrc = _planSrcLocals.size();
+
+                std::copy_if(_srcLocal.begin(), _srcLocal.end(), std::back_inserter(_planSrcLocals),
+                             [](const uint32_t local) { return local != c_none; });
+
+                plan._numSrc = _planSrcLocals.size() - plan._firstSrc;
             }
             else
             {
@@ -3886,6 +3960,20 @@ class BitConstantSolver
         {
             plan._kind = isAdd ? PlanKind::Add : PlanKind::None;
         }
+
+        // LowerToLut has checked it
+        assert(1 == inputOp._dst.size());
+
+        plan._dstLocal = _numbering.Find(inputOp._dst[0].GetAccessedRegister()._registerIndex);
+        plan._dstWidth = inputOp._dst[0].Width(_program);
+    }
+
+    // LutEntry::IsConstantZero and LutEntry::IsConstantOne
+    static bool IsConstantZero(const PlanEntry& entry) { return entry._table == 0; }
+
+    static bool IsConstantOne(const PlanEntry& entry)
+    {
+        return ((0 == entry._numSources) && (entry._table == 1)) || ((1 == entry._numSources) && (entry._table == 3));
     }
 
     // The reference's evaluateLut, from the lut on: which destination bits are constant
@@ -3960,12 +4048,11 @@ class BitConstantSolver
             }
             else
             {
-                // LutEntry::IsConstantZero and LutEntry::IsConstantOne
-                if (entry._table == 0)
+                if (IsConstantZero(entry))
                 {
                     SetConstantBit(dstBitIndex, false);
                 }
-                else if (((0 == numSources) && (entry._table == 1)) || ((1 == numSources) && (entry._table == 3)))
+                else if (IsConstantOne(entry))
                 {
                     SetConstantBit(dstBitIndex, true);
                 }
@@ -3974,22 +4061,8 @@ class BitConstantSolver
     }
 
     // The reference's operationCb
-    void ProcessOperation(const Operation& inputOp, const bool isFinalPass, const bool allowNewLuts)
+    void ProcessOperation(const OpPlan& plan, const bool isFinalPass, const bool allowNewLuts)
     {
-        if (_planCursor == _currentPlans->size())
-        {
-            _currentPlans->emplace_back();
-        }
-
-        OpPlan& plan = (*_currentPlans)[_planCursor];
-
-        _planCursor++;
-
-        if (PlanKind::Unbuilt == plan._kind)
-        {
-            BuildPlan(inputOp, plan);
-        }
-
         // Record that nothing is known about all destination registers
         for (size_t i = 0; i < plan._numDst; i++)
         {
@@ -4005,13 +4078,28 @@ class BitConstantSolver
             return;
         }
 
+        // Most operations read nothing that is known, and then have no constant bit: there is nothing more to do,
+        // but to look at a table that may have been rewritten, or to store the result
+        if ((PlanKind::Lut == plan._kind) && !plan._hasConstantBits &&
+            !(isFinalPass && (plan._isLutOpcode || _constantBitMap)))
+        {
+            const auto firstSrc = _planSrcLocals.begin() + plan._firstSrc;
+
+            if (std::none_of(firstSrc, firstSrc + plan._numSrc,
+                             [&](const uint32_t local) { return _inActive[local] != 0; }))
+            {
+                return;
+            }
+        }
+
+        // The operation is read in the final pass, and by the kinds of plans that do not hold all of it
+        Operation& inputOp = *plan._operation;
+
         // Determine which destination bits are constant.
         // They are collected apart from the working map, because the destination can be a source.
-        // (Sized for the destination when there is exactly one, which is asserted
-        // only after the evaluation, as in the reference.)
         _optimizations.clear();
 
-        const size_t dstWidth = (1 == inputOp._dst.size()) ? inputOp._dst[0].Width(_program) : 0;
+        const size_t dstWidth = plan._dstWidth;
 
         const size_t numDstWords = (dstWidth + 63) / 64;
 
@@ -4062,11 +4150,7 @@ class BitConstantSolver
         }
 
         // Update the working map
-        assert(1 == inputOp._dst.size());
-
-        const size_t dstRegisterIndex = inputOp._dst[0].GetAccessedRegister()._registerIndex;
-
-        const uint32_t dstLocal = _numbering.Find(dstRegisterIndex);
+        const uint32_t dstLocal = plan._dstLocal;
 
         if (AnyBit(_constantKnown.data(), numDstWords))
         {
@@ -4089,7 +4173,7 @@ class BitConstantSolver
                 }
             }
 
-            SafeInsert(*_constantBitMap, dstRegisterIndex, constantBits);
+            SafeInsert(*_constantBitMap, _numbering.RegisterIndex(dstLocal), constantBits);
         }
 
         // If some sources are known to be constant
@@ -4098,16 +4182,14 @@ class BitConstantSolver
         if (isFinalPass && allowNewLuts && !_optimizations.empty())
         {
             // IR modifications only occur after data flow analysis has converged
-            Operation& nonConstInputOp = const_cast<Operation&>(inputOp);
-
             // Convert to LUT (permanently)
-            const bool lowerResult = LowerToLut(_program, nonConstInputOp, AllocateLut);
+            const bool lowerResult = LowerToLut(_program, inputOp, AllocateLut);
             assert(lowerResult);
 
             for (const Optimization& optimization : _optimizations)
             {
-                assert(optimization._dstBitIndex < nonConstInputOp._flags._lut._numDestinationBits);
-                LutEntry& le = nonConstInputOp._flags._lut._lutEntries[optimization._dstBitIndex];
+                assert(optimization._dstBitIndex < inputOp._flags._lut._numDestinationBits);
+                LutEntry& le = inputOp._flags._lut._lutEntries[optimization._dstBitIndex];
 
                 LutLiteralValueTable lutLiteralValueTable;
 
@@ -4120,7 +4202,7 @@ class BitConstantSolver
                     }
                 }
 
-                SetConstantLutSources(nonConstInputOp, le, lutLiteralValueTable);
+                SetConstantLutSources(inputOp, le, lutLiteralValueTable);
             }
 
             _didChangeIR = true;
@@ -4170,9 +4252,8 @@ class BitConstantSolver
     std::vector<uint32_t> _stamp;
     uint32_t _stampCounter;
 
-    // The plans of the block being traversed, and the next operation's place in them
-    std::vector<OpPlan>* _currentPlans;
-    size_t _planCursor;
+    // The registers whose known bits are stored for a block. For the others only the blocks that write them need them
+    std::vector<BitWord> _followed;
 
     // Kept small enough that a function of any size costs a bounded amount of memory here;
     // operations past it are lowered at each evaluation, as all were before
@@ -4180,6 +4261,7 @@ class BitConstantSolver
 
     std::vector<PlanEntry> _planEntries;
     std::vector<uint32_t> _planDstLocals;
+    std::vector<uint32_t> _planSrcLocals;
 
     // Per operation
     Operation _tempOp;
@@ -4265,7 +4347,17 @@ bool BitConstantPropagation(Program& program, ControlFlowGraph& controlFlowGraph
                     {
                         for (BasicBlock& bb : function._basicBlocks)
                         {
-                            if (dfa.GetRegisterMap(&bb) != solver.GetRegisterMap(&bb))
+                            std::map<size_t, std::map<size_t, bool>> expected = dfa.GetRegisterMap(&bb);
+
+                            for (auto& p : expected)
+                            {
+                                if (!solver.IsFollowed(p.first))
+                                {
+                                    p.second.clear();
+                                }
+                            }
+
+                            if (expected != solver.GetRegisterMap(&bb))
                             {
                                 throw std::runtime_error("KG_BACKEND_BCP=check: BitConstantPropagation's analysis "
                                                          "differs from the reference's in function " +
