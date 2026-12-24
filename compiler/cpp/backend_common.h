@@ -370,7 +370,7 @@ GetStagesInPipeline(const BasicBlock& basicBlock, const size_t atomicSequence,
                     const BasicBlockToEmptyStagesMap& allBlocksEmptyStagesMap);
 
 // Returns source locations that this pipeline stage stems from
-const std::set<FileAndLineNumber>
+const LocationSet
 GetLocationsPerPipelineStage(const BasicBlock& basicBlock, const size_t atomicSequence,
                              const BasicBlockToEmptyStagesMap& allBlocksEmptyStagesMap);
 

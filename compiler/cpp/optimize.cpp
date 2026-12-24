@@ -3864,7 +3864,7 @@ bool PredicateFalsities(Program& program, BasicBlock& basicBlock)
 {
     bool didChangeIR = false;
 
-    std::set<std::pair<size_t, std::set<FileAndLineNumber>>> registersToZero;
+    std::set<std::pair<size_t, LocationSet>> registersToZero;
 
     auto callback = [&](const Operation& op) -> bool
     {
@@ -3907,7 +3907,7 @@ bool PredicateFalsities(Program& program, BasicBlock& basicBlock)
                     if (RegisterType::Local == program._registerTable[registerIndex]._type)
                     {
                         registersToZero.insert(
-                            std::pair<size_t, std::set<FileAndLineNumber>>(registerIndex, op._locations));
+                            std::pair<size_t, LocationSet>(registerIndex, op._locations));
                     }
                 }
             }

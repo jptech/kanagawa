@@ -28,9 +28,13 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
+#include <boost/container/flat_map.hpp>
+#include <boost/container/flat_set.hpp>
 #include <boost/container/list.hpp>
+#include <boost/container/small_vector.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <boost/optional.hpp>
 #include <boost/optional/optional_io.hpp>
@@ -157,6 +161,18 @@ inline const ValueType& SafeLookup(const std::map<KeyType, ValueType>& mapIn, co
     return it->second;
 }
 
+template <typename KeyType, typename ValueType>
+inline const ValueType& SafeLookup(const boost::container::flat_map<KeyType, ValueType>& mapIn, const KeyType& key)
+{
+    const auto it = mapIn.find(key);
+    if (it == mapIn.end())
+    {
+        throw RuntimeErrorWithTrace("Failed to lookup value in a map");
+    }
+
+    return it->second;
+}
+
 // Looks for a key in a map
 // If the key is not found, returns the default value
 // Returns a copy, not a reference
@@ -190,6 +206,16 @@ inline void SafeInsert(std::map<KeyType, ValueType>& mapIn, const KeyType& key, 
         }
 
         throw RuntimeErrorWithTrace(error);
+    }
+}
+
+template <typename KeyType, typename ValueType>
+inline void SafeInsert(boost::container::flat_map<KeyType, ValueType>& mapIn, const KeyType& key,
+                       const ValueType& value)
+{
+    if (!mapIn.emplace(key, value).second)
+    {
+        throw RuntimeErrorWithTrace("Item already exists in a map");
     }
 }
 
@@ -280,6 +306,13 @@ template <typename T> void Union(std::set<T>& result, const std::set<T>& src)
     {
         result.insert(a);
     }
+}
+
+template <typename T, typename CompareT, typename SequenceT>
+void Union(boost::container::flat_set<T, CompareT, SequenceT>& result,
+           const boost::container::flat_set<T, CompareT, SequenceT>& src)
+{
+    result.insert(boost::container::ordered_unique_range, src.begin(), src.end());
 }
 
 template <typename T> bool Contains(const std::set<T>& srcSet, const T& value)

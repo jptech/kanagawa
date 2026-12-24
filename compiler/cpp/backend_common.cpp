@@ -456,7 +456,7 @@ GetStagesInPipeline(const BasicBlock& basicBlock, const size_t atomicSequence,
     return result;
 }
 
-const std::set<FileAndLineNumber>
+const LocationSet
 GetLocationsPerPipelineStage(const BasicBlock& basicBlock, const size_t atomicSequence,
                              const BasicBlockToEmptyStagesMap& allBlocksEmptyStagesMap)
 {
@@ -464,7 +464,7 @@ GetLocationsPerPipelineStage(const BasicBlock& basicBlock, const size_t atomicSe
     // or from operation metadata to Stages (optimized case). In both cases it is safe to retrieve line numbers
     // from basicBlock.stages
 
-    std::set<FileAndLineNumber> result;
+    LocationSet result;
 
     const std::vector<std::pair<const Stage*, size_t>> stages =
         GetStagesInPipeline(basicBlock, atomicSequence, allBlocksEmptyStagesMap);

@@ -13898,18 +13898,18 @@ size_t SourceOperand::Width(const Program& program) const
 {
     size_t result = 0;
 
-    switch (_type)
+    switch (Type())
     {
     case SourceOperandType::Literal:
-        result = _literal._width;
+        result = GetLiteral()._width;
         break;
 
     case SourceOperandType::Register:
-        result = program._registerTable[_reg._registerIndex]._width;
+        result = program._registerTable[GetAccessedRegister()._registerIndex]._width;
         break;
 
     case SourceOperandType::Fifo:
-        result = _fifo._width;
+        result = GetFifoSubset()._width;
         break;
 
     case SourceOperandType::StringLiteral:
@@ -14230,7 +14230,7 @@ SetOperationLocation::SetOperationLocation(OperationList& ops, const Location& l
     _locations.insert(LocationToFileAndLineNumber(location));
 }
 
-SetOperationLocation::SetOperationLocation(OperationList& ops, const std::set<FileAndLineNumber>& locations)
+SetOperationLocation::SetOperationLocation(OperationList& ops, const LocationSet& locations)
     : _context(nullptr), _startBlock(nullptr), _ops(ops), _beginSize(ops.size())
 {
     _locations = locations;
