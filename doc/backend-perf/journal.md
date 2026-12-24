@@ -1209,6 +1209,8 @@ By geometric mean 3.5x over the start, 4.1x with LTO and profile, and that 31x o
 first four, with LTO and profile and `KG_THREADS`: 3.1x with 1, 3.3x with 2, 3.7x with 4, 3.9x with
 8, 4.0x without a limit. With 1, peak memory is below the start's (`float.k` 511 against 753 MB).
 
+The backend alone is 4.0x faster, 4.8x with LTO and profile; the frontend 2.2x and 2.6x.
+
 **The pieces.** The Windows heap was a third of the time: LLVM's rpmalloc, in the DLL
 (`allocator.cpp`; it changes nothing elsewhere). The rest is in the notes: `optimizer.md`,
 `scheduler.md` §8, `branch-and-bound.md` §11, `ir-generation.md`, `output-stage.md` §8 and §9.
@@ -1224,6 +1226,7 @@ the programs timed here) give 1.2x for whole compiles. The scripts are not in th
 **The grade.** 2,837 recorded programs against the base, exit code, streams and every file, order of
 source locations aside: 0 differ with the final code in both builds, by default, with
 `KG_BACKEND_MLIR_THREADS=8` and with `KG_BACKEND_THREADS=1`; so do `hash_table.k` and `risc-v.k`.
+`KG_BACKEND_OPT_CHECK=1` finds no pass that was skipped wrongly in any of them.
 With `-O0` added to each, and an earlier tree with `--code-coverage`: 0 differ, but for the three
 programs of `output-stage.md` §9 that the base does not finish in 20 minutes; of those,
 `toeplitz.k` was compared after half an hour. 25 programs give the same Verilog as with the
