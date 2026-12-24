@@ -25,6 +25,20 @@ upstream patched to number in creation order. Summed CPU time over the 3,053 was
 1,680 s for upstream and 234 s here. The largest RISC-V programs were not in that
 run.
 
+### Measuring it
+
+[`tools/perf/backend_bench.py`](../../tools/perf/backend_bench.py) times two
+builds on programs from `test/library`, and summarises time, memory, the largest
+backend stages and whether the output is the same:
+
+    tools/perf/backend_bench.py OLD_BUILD NEW_BUILD
+
+Each is a build directory. Its times are for the whole compile, frontend
+included, so its speedups are not directly comparable with the table above.
+`--set standard` adds two larger programs, `--markdown` prints tables for a pull
+request, and `--help` has the rest. It compares output on these few programs
+only; it is not a compliance test.
+
 ## Output
 
 The aim is output identical to upstream's. Known differences:
