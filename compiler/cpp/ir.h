@@ -3352,7 +3352,7 @@ class PushPopConditionCoverageTracker
 
     // Top-level condition information saved from constructor
     bool _topLevelConditionValid;
-    const AccessedRegister* _topLevelCondition;
+    AccessedRegister _topLevelCondition; // kgrust: not a pointer, the constructor is given a temporary
     const Location* _topLevelConditionLocation;
     const ParseTreeNode* _topLevelConditionNode;
 };

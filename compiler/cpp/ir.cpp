@@ -14386,7 +14386,7 @@ PushPopConditionCoverageTracker::PushPopConditionCoverageTracker(bool valid, IRC
     {
         _valid = true;
 
-        _topLevelCondition = &topLevelCondition;
+        _topLevelCondition = topLevelCondition;
         _topLevelConditionLocation = &topLevelConditionLocation;
         _topLevelConditionNode = topLevelConditionNode;
 
@@ -14417,7 +14417,7 @@ PushPopConditionCoverageTracker::~PushPopConditionCoverageTracker()
         // Assign saved top-level condition to tracker
         if (_topLevelConditionValid)
         {
-            tracker._topLevelCondition = *_topLevelCondition;
+            tracker._topLevelCondition = _topLevelCondition;
             tracker._topLevelConditionLocation = *_topLevelConditionLocation;
             if (_topLevelConditionNode)
             {
