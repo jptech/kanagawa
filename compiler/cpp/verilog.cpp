@@ -596,13 +596,11 @@ class VerilogCompiler
     };
 
     // Adds information about constant bits to RTL map
-    // and adds assertions to generated RTL to ensure these bits are constant
     class ConstantSignalHelper
     {
     public:
-        ConstantSignalHelper(VerilogCompiler &compiler, JsonValue &jsonArray, const std::string &resetName,
-                             const bool popSection)
-            : _compiler(compiler), _resetName(resetName), _jsonArray(jsonArray), _popSection(popSection)
+        ConstantSignalHelper(VerilogCompiler &compiler, JsonValue &jsonArray, const bool popSection)
+            : _compiler(compiler), _jsonArray(jsonArray), _popSection(popSection)
         {
         }
 
@@ -639,24 +637,6 @@ class VerilogCompiler
 
                 _jsonArray.PushBack(std::move(constantBit));
             }
-
-            {
-                const std::string combinedName = container.empty() ? field : container + "." + field;
-
-                const std::string bitName = combinedName + "[" + std::to_string(offset) + "]";
-
-                const std::string expected = "1'b" + std::to_string(valueInt);
-
-                // RTL simulators output 'x from an addition if any input bits
-                // are unknown, even if one can logically deduce that some output bits are known
-                std::ostringstream str;
-
-                str << "assert property (@(posedge clk) (!" << _resetName << " |-> ((" << bitName << " === 1'bx) || ("
-                    << bitName << " == " << expected << ")))) else $error (\"%m " << bitName
-                    << " was not constant as expected\");";
-
-                _assertions.push_back(str.str());
-            }
         }
 
         // Called when the net is not a member of a struct
@@ -687,21 +667,17 @@ class VerilogCompiler
     private:
         VerilogCompiler &_compiler;
 
-        std::string _resetName;
-
         JsonValue &_jsonArray;
 
         bool _popSection;
-
-        std::vector<std::string> _assertions;
     };
 
-    // Emit json and assertions for constant bits in global fifo structs
+    // Emit json for constant bits in global fifo structs
     void EmitFifoTopLevelConstants(const size_t registerIndex, const std::string &container, const std::string &field)
     {
         const FifoCode &fifoCode = _program._registerTable[registerIndex].Fifo()._code;
 
-        ConstantSignalHelper helper(*this, _jsonConstantSignals, "rst", false);
+        ConstantSignalHelper helper(*this, _jsonConstantSignals, false);
 
         helper.AddFifoCodeLiterals(container, field, fifoCode);
     }
@@ -724,6 +700,17 @@ public:
 
     ~VerilogCompiler()
     {
+        if (!_rtlMapComplete)
+        {
+            CompleteRtlMap();
+        }
+    }
+
+    // Adds what the output stage has collected
+    void CompleteRtlMap()
+    {
+        _rtlMapComplete = true;
+
         _rtlMap.AddMember("debug_signals", std::move(_jsonDebugSignals));
         _rtlMap.AddMember("constant_signals", std::move(_jsonConstantSignals));
         _rtlMap.AddMember("global_variables", std::move(_jsonGlobalVariables));
@@ -1009,7 +996,7 @@ public:
                             const mlir::Value pathToInstance =
                                 GetPathToGlobalContainer(mod, ObjectPath(), registerIndex, globalsRequiringNext);
 
-                            const GlobalRegKey key = GetGlobalRegKey(registerIndex, globalsRequiringNext);
+                            const GlobalRegKey &key = GetGlobalRegKey(registerIndex, globalsRequiringNext);
 
                             hasRaceOccured = ReadContainerPort(opb, GetUnknownLocation(), pathToInstance,
                                                                key.GetFieldSymbol("has_race_occured_out").getSymName(),
@@ -1346,7 +1333,7 @@ public:
                 const mlir::Value pathToInstance =
                     GetPathToGlobalContainer(mod, ObjectPath(), codeCoverageReg, globalsRequiringNext);
 
-                const GlobalRegKey key = GetGlobalRegKey(codeCoverageReg, globalsRequiringNext);
+                const GlobalRegKey &key = GetGlobalRegKey(codeCoverageReg, globalsRequiringNext);
 
                 const mlir::Value value =
                     ReadContainerPort(opb, GetUnknownLocation(), pathToInstance,
@@ -1393,33 +1380,36 @@ public:
         std::map<size_t, Literal> _literalValues;
         std::optional<Literal> _initialValue;
 
-        std::string Name() const
-        {
-            std::ostringstream str;
+        // What Name returns, once GetGlobalRegKey has set it
+        std::string _name;
 
-            str << "reg_" << _width << "_w" << _writeCount;
+        const std::string &Name() const { return _name; }
+
+        std::string ComputeName() const
+        {
+            std::string str = "reg_" + std::to_string(_width) + "_w" + std::to_string(_writeCount);
 
             for (const auto &p : _literalValues)
             {
-                str << "_v_" << p.first << "_" << p.second._width << "_" << p.second._value;
+                str += "_v_" + std::to_string(p.first) + "_" + std::to_string(p.second._width) + "_" + p.second._value.str();
             }
 
             if (_initialValue)
             {
-                str << "_i_" << _initialValue->_width << "_" << _initialValue->_value;
+                str += "_i_" + std::to_string(_initialValue->_width) + "_" + _initialValue->_value.str();
             }
 
             if (_hasNextLogic)
             {
-                str << "_n";
+                str += "_n";
             }
 
             if (_tracksRaces)
             {
-                str << "_r";
+                str += "_r";
             }
 
-            return str.str();
+            return str;
         }
 
         // Combines the key with a field name to generate
@@ -1435,21 +1425,31 @@ public:
         }
     };
 
-    GlobalRegKey GetGlobalRegKey(const size_t registerIndex, const std::set<size_t> &globalsRequiringNext)
+    // Each key is made once: the program does not change, and Compile has a single globalsRequiringNext
+    const GlobalRegKey &GetGlobalRegKey(const size_t registerIndex, const std::set<size_t> &globalsRequiringNext)
     {
+        const auto it = _globalRegKeys.find(registerIndex);
+
+        if (it != _globalRegKeys.end())
+        {
+            return it->second;
+        }
+
         const RegisterDescription &regDesc = _program._registerTable[registerIndex];
 
         const RegisterDescription::GlobalDesc &globalDesc = regDesc.Global();
 
-        const GlobalRegKey key = {regDesc._width,
-                                  globalDesc._writeCount,
-                                  Contains(globalsRequiringNext, registerIndex),
-                                  RegisterTracksRaces(regDesc) && GetCodeGenConfig()._detectRaces,
-                                  globalDesc._literalValues,
-                                  GlobalHasResetPort(regDesc) ? std::optional<Literal>(regDesc.GetInitialValueLiteral())
-                                                              : std::optional<Literal>()};
+        GlobalRegKey key = {regDesc._width,
+                            globalDesc._writeCount,
+                            Contains(globalsRequiringNext, registerIndex),
+                            RegisterTracksRaces(regDesc) && GetCodeGenConfig()._detectRaces,
+                            globalDesc._literalValues,
+                            GlobalHasResetPort(regDesc) ? std::optional<Literal>(regDesc.GetInitialValueLiteral())
+                                                        : std::optional<Literal>()};
 
-        return key;
+        key._name = key.ComputeName();
+
+        return _globalRegKeys.emplace(registerIndex, std::move(key)).first->second;
     }
 
     void DeclareAndInstantiateGlobalVariablesCIRCT(const std::set<size_t> &globalsRequiringNext)
@@ -1499,7 +1499,7 @@ public:
 
                 const RegisterDescription::GlobalDesc &globalDesc = regDesc.Global();
 
-                const GlobalRegKey key = GetGlobalRegKey(i, globalsRequiringNext);
+                const GlobalRegKey &key = GetGlobalRegKey(i, globalsRequiringNext);
 
                 // Generate the name of the container
                 // Based on the register properties
@@ -5539,11 +5539,8 @@ public:
         assert(RegisterType::Global == regDesc._type);
         assert(writeIndex < regDesc.Global()._writeCount);
 
-        std::ostringstream str;
-
-        str << "global_out_" << regDesc._name << "_" << registerIndex << "_" << writeIndex;
-
-        return g_compiler->ClampStringLength(str.str());
+        return g_compiler->ClampStringLength("global_out_" + regDesc._name + "_" + std::to_string(registerIndex) + "_" +
+                                             std::to_string(writeIndex));
     }
 
     std::string GetGlobalValidOutName(const size_t registerIndex, const size_t writeIndex) const
@@ -5561,11 +5558,7 @@ public:
 
         assert(RegisterType::Global == regDesc._type);
 
-        std::ostringstream str;
-
-        str << "global_in_" << regDesc._name << "_" << registerIndex;
-
-        return g_compiler->ClampStringLength(str.str());
+        return g_compiler->ClampStringLength("global_in_" + regDesc._name + "_" + std::to_string(registerIndex));
     }
 
     std::string GetGlobalInNextName(const size_t registerIndex) const
@@ -5574,11 +5567,7 @@ public:
 
         assert(RegisterType::Global == regDesc._type);
 
-        std::ostringstream str;
-
-        str << "global_in_" << regDesc._name << "_" << registerIndex << "_next";
-
-        return g_compiler->ClampStringLength(str.str());
+        return g_compiler->ClampStringLength("global_in_" + regDesc._name + "_" + std::to_string(registerIndex) + "_next");
     }
 
     // Returns the name of the variable that holds a global view value
@@ -5676,7 +5665,7 @@ public:
 
                             const mlir::Location location = RegDescToLocation(regDesc);
 
-                            const GlobalRegKey key = GetGlobalRegKey(i, globalsRequiringNext);
+                            const GlobalRegKey &key = GetGlobalRegKey(i, globalsRequiringNext);
 
                             // When reading from a global, the typical case is to read .value
                             instance.AddPort(
@@ -5701,7 +5690,7 @@ public:
 
                             const mlir::Location location = RegDescToLocation(regDesc);
 
-                            const GlobalRegKey key = GetGlobalRegKey(i, globalsRequiringNext);
+                            const GlobalRegKey &key = GetGlobalRegKey(i, globalsRequiringNext);
 
                             const mlir::Value pathToInstance =
                                 GetPathToGlobalContainer(*_coreModule, ObjectPath(), i, globalsRequiringNext);
@@ -5724,7 +5713,7 @@ public:
 
                             const RegisterDescription::GlobalDesc &globalDesc = regDesc.Global();
 
-                            const GlobalRegKey key = GetGlobalRegKey(regIndex, globalsRequiringNext);
+                            const GlobalRegKey &key = GetGlobalRegKey(regIndex, globalsRequiringNext);
 
                             const mlir::Value pathToInstance =
                                 GetPathToGlobalContainer(*_coreModule, ObjectPath(), regIndex, globalsRequiringNext);
@@ -7511,6 +7500,9 @@ public:
 
             pipelineSrcsTimer.Stop();
 
+            CompleteRtlMap();
+            _rtlMap.StartSerializing();
+
             // Write out the CIRCT IR.
             // When --skip-circt-lowering is requested the CIRCT MLIR file is always emitted,
             // since it is the primary output in that mode (other artifacts such as RtlMap.json
@@ -7544,11 +7536,14 @@ public:
                 // (Str() first: it writes the line break before the generated text even when Generate throws)
                 std::ostream &svStream = _writer.Str();
 
-                const std::string generated = mlirModule->Generate();
+                const std::vector<std::string> generated = mlirModule->Generate();
 
                 OutputStageTimer svWriteTimer("Output: write SV");
 
-                svStream << generated;
+                for (const std::string &text : generated)
+                {
+                    svStream << text;
+                }
             }
         }
 
@@ -7832,7 +7827,7 @@ private:
         }
 
         std::unique_ptr<ConstantSignalHelper> portConstantBitsHelper =
-            std::make_unique<ConstantSignalHelper>(*this, *_compileContext._basicBlockConstantSignals, "rst", false);
+            std::make_unique<ConstantSignalHelper>(*this, *_compileContext._basicBlockConstantSignals, false);
 
         {
             AutoIndent autoIndent(_writer);
@@ -12031,6 +12026,9 @@ private:
     CompileContext _compileContext;
 
     JsonWriter _rtlMap;
+    bool _rtlMapComplete = false;
+
+    std::unordered_map<size_t, GlobalRegKey> _globalRegKeys;
 
     JsonValue _jsonDebugSignals;
     JsonValue _jsonConstantSignals;

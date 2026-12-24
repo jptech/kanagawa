@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "text_file_stream.h"
+
 typedef std::map<size_t, std::map<std::string, uint32_t>> BasicBlockToLocalsMap;
 
 typedef std::map<size_t, std::vector<bool>> BasicBlockToEmptyStagesMap;
@@ -233,21 +235,21 @@ class FileSourceWriter : public RedirectableSourceWriter
 
     void Open(const char* const fileName)
     {
-        if (_str.is_open())
+        if (_file.IsOpen())
         {
-            _str.close();
+            _file.Close();
         }
 
-        OpenOutputFileStream(_str, fileName);
+        _file.Open(fileName);
 
         Reset();
     }
 
   protected:
-    std::ostream& GetStreamImpl() override { return _str; }
+    std::ostream& GetStreamImpl() override { return _file.Str(); }
 
   private:
-    std::ofstream _str;
+    TextFileStream _file;
 };
 
 // Writes source to a string

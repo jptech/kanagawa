@@ -31,6 +31,18 @@ class JsonValue
     JsonValue(const JsonObject& value) : _value(value) {}
     JsonValue(const JsonArray& value) : _value(value) {}
 
+    JsonValue(const JsonValue&) = default;
+    JsonValue& operator=(const JsonValue&) = default;
+
+    // kgrust: noexcept, which MSVC's std::map and so the variant's own are not: a growing array copied all its elements
+    JsonValue(JsonValue&& other) noexcept : _value(std::move(other._value)) {}
+
+    JsonValue& operator=(JsonValue&& other) noexcept
+    {
+        _value = std::move(other._value);
+        return *this;
+    }
+
     // Factory methods
     static JsonValue CreateObject() { return JsonValue(JsonObject{}); }
     static JsonValue CreateArray() { return JsonValue(JsonArray{}); }

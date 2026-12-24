@@ -14,7 +14,7 @@ ObjectPath AppendToPath(const ObjectPath& path, const std::string& suffix)
 
 std::string SerializePath(const ObjectPath& path, const char delimeter)
 {
-    std::ostringstream str;
+    std::string result;
 
     bool isFirst = true;
 
@@ -22,15 +22,15 @@ std::string SerializePath(const ObjectPath& path, const char delimeter)
     {
         if (!isFirst)
         {
-            str << delimeter;
+            result += delimeter;
         }
 
-        str << s;
+        result += s;
 
         isFirst = false;
     }
 
-    return str.str();
+    return result;
 }
 
 ObjectPath SubPath(const ObjectPath& src, const size_t offset, const size_t len)

@@ -18,11 +18,13 @@ set(CPP_SOURCES
     device_config_visitor.cpp
     dgml.cpp
     enumerate_function_instances.cpp
+    export_modules.cpp
     internal_tests.cpp
     ir.cpp
     kanagawa.cpp
     local_data_propagation.cpp
     lower.cpp
+    mlir_thread_pool.cpp
     object_path.cpp
     optimize.cpp
     optimize_lut.cpp
@@ -100,6 +102,18 @@ target_include_directories(kanagawa_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_precompile_headers(kanagawa_lib PRIVATE [["pch.h"]])
 set_source_files_properties(platform.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(stack_trace.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(export_modules.cpp mlir_thread_pool.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+if(NOT MSVC)
+    set_source_files_properties(export_modules.cpp mlir_thread_pool.cpp PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+endif()
+
+# export_modules.cpp includes the exporter's own header. Found from LLVM's sources if those are given elsewhere
+if(KANAGAWA_LLVM_SUPPORT_DIR)
+    set(_circt_lib "${KANAGAWA_LLVM_SUPPORT_DIR}/../../../../lib")
+else()
+    set(_circt_lib "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/circt/lib")
+endif()
+set_source_files_properties(export_modules.cpp PROPERTIES INCLUDE_DIRECTORIES "${_circt_lib}")
 
 # Adds Boost to the include path
 target_link_libraries(kanagawa_lib PRIVATE Boost::headers)

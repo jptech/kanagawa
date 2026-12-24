@@ -3,4 +3,17 @@
 
 #pragma once
 
-void WritePathLengthReport(const std::string& fileName, const Program& program);
+#include <future>
+
+// Put together in another thread from construction on, during which the program must not change
+class PathLengthReport
+{
+  public:
+    explicit PathLengthReport(const Program& program);
+
+    void Write(const std::string& fileName);
+
+  private:
+    const Program& _program;
+    std::future<std::string> _text;
+};
