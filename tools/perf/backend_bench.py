@@ -23,7 +23,7 @@ Program sets (default quick):
   heavy      risc-v alone: minutes per run and several GB with upstream's backend
 
 Use a quiet machine: other work moves every number here. Exits 1 if a compile
-fails or the outputs differ. Needs only Python 3.8 on macOS or Linux.
+fails or the outputs differ. Needs only Python 3.8 on macOS, Linux or Windows.
 """
 import argparse
 import hashlib
@@ -50,6 +50,8 @@ SETS = {
 }
 # As test/library/CMakeLists.txt defines its one-hart test.
 PROGRAM_OPTIONS = {"processor/risc-v.k": ["--define=mask#0x1FFF"]}
+EXE = "kanagawa.exe" if os.name == "nt" else "kanagawa"
+LIBRARY = "kanagawa-backend.dll" if os.name == "nt" else "libkanagawa-backend.*"
 TIMING_ROW = re.compile(r"^([^,]+),([0-9.eE+-]+)$")
 # A list of source locations. Its order varies between runs of one build.
 LOCATIONS = re.compile(rb"//\s*\{.*$", re.M)
@@ -63,13 +65,13 @@ class Build:
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("KG_BACKEND_DIR", "KG_BACKEND_CACHE", "KG_BACKEND_CACHE_FILES")}
         if compiler:
-            lib = next((d for d in dirs if any(d.glob("libkanagawa-backend.*"))), None)
+            lib = next((d for d in dirs if any(d.glob(LIBRARY))), None)
             if not lib:
-                sys.exit(f"backend_bench: no libkanagawa-backend in {path}")
+                sys.exit(f"backend_bench: no {LIBRARY} in {path}")
             self.exe, self.path = Path(compiler).expanduser().resolve(), lib
             self.env["KG_BACKEND_DIR"] = str(lib)
         else:
-            exe = next((d / "kanagawa" for d in dirs if (d / "kanagawa").is_file()), None)
+            exe = next((d / EXE for d in dirs if (d / EXE).is_file()), None)
             if not exe:
                 sys.exit(f"backend_bench: no kanagawa executable in {path} (a library alone needs --compiler)")
             self.exe, self.path = exe, exe.parent
@@ -103,6 +105,65 @@ def outputs_of(directory):
     return found
 
 
+def measure(argv, **popen):
+    """Run a command: its exit code, and the CPU seconds and peak memory in MB of it and its children."""
+    if os.name == "nt":
+        return measure_windows(argv, **popen)
+    process = subprocess.Popen(argv, **popen)
+    try:
+        _, status, usage = os.wait4(process.pid, 0)
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    process.returncode = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+    return process.returncode, usage.ru_utime + usage.ru_stime, usage.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+
+
+def measure_windows(argv, **popen):
+    """As `wait4` counts it, through a job object: a process's own counters leave out its children, and kgrust's
+    `kanagawa` runs the backend in one. The memory is the largest process's peak commit, not its resident set."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Accounting(ctypes.Structure):  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        _fields_ = [(n, ctypes.c_int64) for n in ("user", "kernel", "period_user", "period_kernel")] + [
+            (n, wintypes.DWORD) for n in ("faults", "processes", "active", "terminated")]
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
+                    ("min_working_set", ctypes.c_size_t), ("max_working_set", ctypes.c_size_t), ("active", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD),
+                    ("io", ctypes.c_uint64 * 6), ("process_limit", ctypes.c_size_t), ("job_limit", ctypes.c_size_t),
+                    ("peak_process", ctypes.c_size_t), ("peak_job", ctypes.c_size_t)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+
+    def check(ok):
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return ok
+
+    job = wintypes.HANDLE(check(kernel32.CreateJobObjectW(None, None)))
+    try:
+        process = subprocess.Popen(argv, **popen)
+        try:
+            # Children started from here on belong to the job too: well before the frontend is done.
+            check(kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(process._handle))))
+            process.wait()
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        used, limits = Accounting(), Limits()
+        check(kernel32.QueryInformationJobObject(job, 1, ctypes.byref(used), ctypes.sizeof(used), None))
+        check(kernel32.QueryInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits), None))
+        return process.returncode, (used.user + used.kernel) * 1e-7, limits.peak_process / (1 << 20)
+    finally:
+        kernel32.CloseHandle(job)
+
+
 def compile_once(build, source, options, want_outputs):
     work = Path(tempfile.mkdtemp(prefix="backend-bench-"))
     try:
@@ -113,26 +174,18 @@ def compile_once(build, source, options, want_outputs):
                 "-o", "test", *options, str(source)]
         with open(work / "log", "w+b") as log:
             start = time.perf_counter()
-            process = subprocess.Popen(argv, cwd=out, env=build.env, stdin=subprocess.DEVNULL,
-                                       stdout=log, stderr=subprocess.STDOUT)
-            try:
-                _, status, usage = os.wait4(process.pid, 0)
-            except BaseException:
-                process.kill()
-                process.wait()
-                raise
+            code, cpu, mb = measure(argv, cwd=out, env=build.env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             wall = time.perf_counter() - start
-            process.returncode = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
             log.seek(0)
             text = log.read().decode(errors="replace")
-        if process.returncode:
+        if code:
             tail = "\n".join(text.splitlines()[-15:])
-            sys.exit(f"backend_bench: {build.label} failed on {source} (exit {process.returncode})\n"
+            sys.exit(f"backend_bench: {build.label} failed on {source} (exit {code})\n"
                      f"  {shlex.join(argv)}\n{tail}")
         return {
             "wall": wall,
-            "cpu": usage.ru_utime + usage.ru_stime,
-            "mb": usage.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10),
+            "cpu": cpu,
+            "mb": mb,
             "stages": stages_of(text),
             "outputs": outputs_of(out) if want_outputs else None,
         }
