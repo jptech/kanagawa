@@ -599,9 +599,8 @@ class VerilogCompiler
     class ConstantSignalHelper
     {
     public:
-        ConstantSignalHelper(VerilogCompiler &compiler, JsonValue &jsonArray, const std::string &resetName,
-                             const bool popSection)
-            : _compiler(compiler), _resetName(resetName), _jsonArray(jsonArray), _popSection(popSection)
+        ConstantSignalHelper(VerilogCompiler &compiler, JsonValue &jsonArray, const bool popSection)
+            : _compiler(compiler), _jsonArray(jsonArray), _popSection(popSection)
         {
         }
 
@@ -668,19 +667,17 @@ class VerilogCompiler
     private:
         VerilogCompiler &_compiler;
 
-        std::string _resetName;
-
         JsonValue &_jsonArray;
 
         bool _popSection;
     };
 
-    // Emit json and assertions for constant bits in global fifo structs
+    // Emit json for constant bits in global fifo structs
     void EmitFifoTopLevelConstants(const size_t registerIndex, const std::string &container, const std::string &field)
     {
         const FifoCode &fifoCode = _program._registerTable[registerIndex].Fifo()._code;
 
-        ConstantSignalHelper helper(*this, _jsonConstantSignals, "rst", false);
+        ConstantSignalHelper helper(*this, _jsonConstantSignals, false);
 
         helper.AddFifoCodeLiterals(container, field, fifoCode);
     }
@@ -1448,7 +1445,7 @@ public:
                             RegisterTracksRaces(regDesc) && GetCodeGenConfig()._detectRaces,
                             globalDesc._literalValues,
                             GlobalHasResetPort(regDesc) ? std::optional<Literal>(regDesc.GetInitialValueLiteral())
-                                                              : std::optional<Literal>()};
+                                                        : std::optional<Literal>()};
 
         key._name = key.ComputeName();
 
@@ -7830,7 +7827,7 @@ private:
         }
 
         std::unique_ptr<ConstantSignalHelper> portConstantBitsHelper =
-            std::make_unique<ConstantSignalHelper>(*this, *_compileContext._basicBlockConstantSignals, "rst", false);
+            std::make_unique<ConstantSignalHelper>(*this, *_compileContext._basicBlockConstantSignals, false);
 
         {
             AutoIndent autoIndent(_writer);
