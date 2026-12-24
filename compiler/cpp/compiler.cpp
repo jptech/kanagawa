@@ -1961,10 +1961,8 @@ std::string Compiler::ClampStringLength(const std::string& stringIn)
 
         // Return the first portion of the input string + the hash code
         // The hash code ensures the string is unique
-        std::ostringstream str;
-        str << stringIn.substr(0, limit) << "_" << hash;
-
-        result = str.str();
+        result.resize(limit);
+        result += "_" + std::to_string(hash);
     }
 
     return result;

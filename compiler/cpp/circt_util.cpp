@@ -2831,21 +2831,16 @@ void DumpMlirOperation(mlir::Operation *const op)
 
 // Sets the sv.namehint attribute on the operation which defines a given value
 // to match the name of a register
-void AttachNameHintToValue(const mlir::Value value, const AccessedRegister accessedRegister, const Program &program)
+static void AttachNameHintToValue(const mlir::Value value, const mlir::StringAttr attributeName,
+                                  const mlir::StringAttr name)
 {
     // Only proceed if the defining operation can be located
     // and it does not already have a name hint
     mlir::Operation *const definingOp = value.getDefiningOp();
 
-    const std::string attributeName("sv.namehint");
-
     if (definingOp && !definingOp->hasAttr(attributeName))
     {
-        const RegisterDescription &regDesc = program._registerTable[accessedRegister._registerIndex];
-
-        assert(!regDesc._name.empty());
-
-        definingOp->setAttr(attributeName, StringToStringAttr(regDesc._name));
+        definingOp->setAttr(attributeName, name);
 
         // Recursively apply the name to all unnamed sources
         // This is useful for cases where 1 input IR operation maps to multiple
@@ -2854,7 +2849,24 @@ void AttachNameHintToValue(const mlir::Value value, const AccessedRegister acces
         // then registers/wires in the generated RTL will have integer suffixes
         for (unsigned i = 0; i < definingOp->getNumOperands(); i++)
         {
-            AttachNameHintToValue(definingOp->getOperand(i), accessedRegister, program);
+            AttachNameHintToValue(definingOp->getOperand(i), attributeName, name);
+        }
+    }
+}
+
+void AttachNameHintToValue(const mlir::Value value, const AccessedRegister accessedRegister, const Program &program)
+{
+    if (value.getDefiningOp())
+    {
+        const mlir::StringAttr attributeName = StringToStringAttr("sv.namehint");
+
+        if (!value.getDefiningOp()->hasAttr(attributeName))
+        {
+            const RegisterDescription &regDesc = program._registerTable[accessedRegister._registerIndex];
+
+            assert(!regDesc._name.empty());
+
+            AttachNameHintToValue(value, attributeName, StringToStringAttr(regDesc._name));
         }
     }
 }
