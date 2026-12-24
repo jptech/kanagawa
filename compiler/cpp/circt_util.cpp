@@ -3219,6 +3219,83 @@ class ModuleShards
     std::vector<Module> _modules;
 };
 
+// True if mlir::verify accepts the design. It emits no diagnostics: they come from mlir::verify if this is false.
+//
+// mlir::verify checks the operations of a design in parallel, but the symbols that they refer to afterwards in one
+// thread, which took longer. This makes the same checks, both for each operation of the design in one go.
+bool IsValid(mlir::ModuleOp design)
+{
+    mlir::MLIRContext *const context = design.getContext();
+
+    mlir::ScopedDiagnosticHandler discard(context, [](mlir::Diagnostic &) { return mlir::success(); });
+
+    if (!context->isMultithreadingEnabled())
+    {
+        return mlir::succeeded(mlir::verify(design, true));
+    }
+
+    // The design itself, without its operations
+    mlir::OwningOpRef<mlir::ModuleOp> empty(mlir::ModuleOp::create(design.getLoc()));
+    (*empty)->setAttrs(design->getAttrDictionary());
+
+    if (mlir::failed(mlir::verify(*empty, true)))
+    {
+        return false;
+    }
+
+    std::vector<mlir::Operation *> operations;
+    llvm::DenseSet<mlir::StringAttr> names;
+
+    for (mlir::Operation &op : *design.getBody())
+    {
+        operations.push_back(&op);
+
+        const auto name = op.getAttrOfType<mlir::StringAttr>(mlir::SymbolTable::getSymbolAttrName());
+
+        if (name && !names.insert(name).second)
+        {
+            return false;
+        }
+    }
+
+    mlir::SymbolTableCollection symbolTables;
+    mlir::LockedSymbolTableCollection lockedSymbolTables(symbolTables);
+
+    // As in mlir::detail::verifySymbolTable
+    const auto verifySymbolUses = [&](mlir::Operation *const op)
+    {
+        if (auto user = mlir::dyn_cast<mlir::SymbolUserOpInterface>(op))
+        {
+            if (mlir::failed(user.verifySymbolUses(lockedSymbolTables)))
+            {
+                return mlir::WalkResult::interrupt();
+            }
+        }
+
+        for (const mlir::NamedAttribute &attribute : op->getDiscardableAttrDictionary().getValue())
+        {
+            if (auto user = mlir::dyn_cast<mlir::SymbolUserAttrInterface>(attribute.getValue()))
+            {
+                if (mlir::failed(user.verifySymbolUses(op, lockedSymbolTables)))
+                {
+                    return mlir::WalkResult::interrupt();
+                }
+            }
+        }
+
+        // The operations in a symbol table are checked when it is verified itself
+        return op->hasTrait<mlir::OpTrait::SymbolTable>() ? mlir::WalkResult::skip() : mlir::WalkResult::advance();
+    };
+
+    return mlir::succeeded(mlir::failableParallelForEach(
+        context, operations,
+        [&](mlir::Operation *const op)
+        {
+            return mlir::success(mlir::succeeded(mlir::verify(op, true)) &&
+                                 !op->walk<mlir::WalkOrder::PreOrder>(verifySymbolUses).wasInterrupted());
+        }));
+}
+
 // What circt::kanagawa::PathOp::canonicalize does, for all paths of a design at once: a path of one step down is replaced
 // by the instance it leads to. The canonicalizer looks for the instance among all operations of the container, for
 // every path again, which made it most of the time that cache.k spent there.
@@ -3314,8 +3391,10 @@ std::string MlirModule::Generate()
 
     OutputStageTimer verifyTimer("Output: verify (before lowering)");
 
-    if (mlir::failed(mlir::verify(_mlirModule, true)))
+    if (!IsValid(_mlirModule))
     {
+        // Once more, with the diagnostics
+        (void)mlir::verify(_mlirModule, true);
         DumpMlirOperation(_mlirModule);
         throw std::runtime_error("CIRCT verification failed");
     }
@@ -3437,7 +3516,7 @@ std::string MlirModule::Generate()
         {
             OutputStageTimer timer("Output: verify (after lowering)");
 
-            check(mlir::verify(_mlirModule, true));
+            check(IsValid(_mlirModule) ? mlir::success() : mlir::verify(_mlirModule, true));
         }
     };
 
