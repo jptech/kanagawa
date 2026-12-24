@@ -8087,6 +8087,69 @@ void DetermineUnusedBits(Program& program)
     }
 }
 
+// The set of used (affecting function output) bits in a register
+class UsedBitSet
+{
+  public:
+    void Insert(const size_t bit)
+    {
+        if (bit < 64)
+        {
+            _low |= (1ull << bit);
+        }
+        else
+        {
+            const size_t index = (bit / 64) - 1;
+
+            if (index >= _high.size())
+            {
+                _high.resize(index + 1, 0);
+            }
+
+            _high[index] |= (1ull << (bit % 64));
+        }
+    }
+
+    bool Contains(const size_t bit) const
+    {
+        if (bit < 64)
+        {
+            return 0 != (_low & (1ull << bit));
+        }
+
+        const size_t index = (bit / 64) - 1;
+
+        return (index < _high.size()) && (0 != (_high[index] & (1ull << (bit % 64))));
+    }
+
+    void Union(const UsedBitSet& rhs)
+    {
+        _low |= rhs._low;
+
+        if (rhs._high.size() > _high.size())
+        {
+            _high.resize(rhs._high.size(), 0);
+        }
+
+        for (size_t i = 0; i < rhs._high.size(); i++)
+        {
+            _high[i] |= rhs._high[i];
+        }
+    }
+
+    // Bits are never removed, so the last element of _high is never 0 and equal sets have equal members
+    bool operator==(const UsedBitSet& rhs) const { return (_low == rhs._low) && (_high == rhs._high); }
+
+    bool operator!=(const UsedBitSet& rhs) const { return !(*this == rhs); }
+
+  private:
+    // Bits 0-63
+    uint64_t _low = 0;
+
+    // Bits 64 and up
+    std::vector<uint64_t> _high;
+};
+
 // Locates bits in wires/pipeline registers
 // which do not have effect on the output of a function
 void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, const Function& function,
@@ -8098,23 +8161,20 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
     // But CFG and DFA require non-const functions
     Function& nonConstFunction = const_cast<Function&>(function);
 
-    // The set of used (affecting function output) bits in a register
-    using used_bit_set_t = std::set<size_t>;
+    using dfa_t = DataFlowAnalysis<UsedBitSet>;
 
-    using dfa_t = DataFlowAnalysis<std::set<size_t>>;
-
-    const auto joinCb = [](const used_bit_set_t& a, const used_bit_set_t& b)
+    const auto joinCb = [](const UsedBitSet& a, const UsedBitSet& b)
     {
-        used_bit_set_t result = a;
+        UsedBitSet result = a;
 
         // If either successor marked a bit as used
         // then consider it to be used
-        Union(result, b);
+        result.Union(b);
 
         return result;
     };
 
-    const auto translateCb = [](const used_bit_set_t& inputBits, ControlFlowGraph& cfg,
+    const auto translateCb = [](const UsedBitSet& inputBits, ControlFlowGraph& cfg,
                                 const dfa_t::Direction direction, BasicBlock* const from, BasicBlock* const to)
     {
         // BitToValue does not contain register indices, so no translation is necessary
@@ -8122,6 +8182,10 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
     };
 
     LutArenaAllocator lutAllocator;
+
+    const AllocateLutFn allocateLut = lutAllocator.LutFn();
+
+    Operation lutOp = {};
 
     const auto operationCb = [&](const Operation& inputOp, dfa_t::RegToT& regToUsedBits)
     {
@@ -8144,9 +8208,21 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
 
         if (!forceLive)
         {
-            Operation lutOp = inputOp;
+            bool isLut = false;
 
-            if (CanOpcodeBeLoweredToLut(inputOp._opcode) && LowerToLut(program, lutOp, lutAllocator.LutFn()))
+            if (CanOpcodeBeLoweredToLut(inputOp._opcode))
+            {
+                // Copy what LowerToLut and the code below read
+                lutOp._opcode = inputOp._opcode;
+                lutOp._flags = inputOp._flags;
+                lutOp._signExtendSourceMask = inputOp._signExtendSourceMask;
+                lutOp._src = inputOp._src;
+                lutOp._dst = inputOp._dst;
+
+                isLut = LowerToLut(program, lutOp, allocateLut);
+            }
+
+            if (isLut)
             {
                 assert(1 == lutOp._dst.size());
 
@@ -8156,13 +8232,13 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
 
                 if (it != regToUsedBits.end())
                 {
-                    const used_bit_set_t& dstUsedBits = it->second;
+                    const UsedBitSet& dstUsedBits = it->second;
 
                     // For each destination bit
                     for (size_t dstBit = 0; dstBit < lutOp._flags._lut._numDestinationBits; dstBit++)
                     {
                         // Check to see if this destination bit affects the output
-                        if (dstUsedBits.end() != dstUsedBits.find(dstBit))
+                        if (dstUsedBits.Contains(dstBit))
                         {
                             // Propagate to sources
                             const LutEntry& lutEntry = lutOp._flags._lut._lutEntries[dstBit];
@@ -8181,7 +8257,7 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
 
                                     if (IsLocalRegisterType(program._registerTable[srcRegisterIndex]._type))
                                     {
-                                        regToUsedBits[srcRegisterIndex].insert(srcBit);
+                                        regToUsedBits[srcRegisterIndex].Insert(srcBit);
                                     }
                                 }
                             }
@@ -8215,11 +8291,11 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
 
                     if (IsLocalRegisterType(rd._type))
                     {
-                        used_bit_set_t& usedBits = regToUsedBits[registerIndex];
+                        UsedBitSet& usedBits = regToUsedBits[registerIndex];
 
                         for (size_t i = 0; i < rd._width; i++)
                         {
-                            usedBits.insert(i);
+                            usedBits.Insert(i);
                         }
                     }
                 }
@@ -8232,7 +8308,7 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
     // Store final results
     for (BasicBlock& bb : nonConstFunction._basicBlocks)
     {
-        const dfa_t::RegToT regToUsedBits = dfa.GetRegisterMap(&bb);
+        const dfa_t::RegToT& regToUsedBits = dfa.GetRegisterMap(&bb);
 
         ForEachOperationForward(
             bb,
@@ -8253,16 +8329,16 @@ void DetermineUnusedBitsForFunction(Program& program, ControlFlowGraph& cfg, con
                         {
                             assert(IsLocalRegisterType(rd._type));
 
-                            const used_bit_set_t& usedBits = it->second;
+                            const UsedBitSet& usedBits = it->second;
 
                             // Convert from used to unused
                             std::set<size_t> unusedBits;
 
                             for (size_t i = 0; i < rd._width; i++)
                             {
-                                if (usedBits.end() == usedBits.find(i))
+                                if (!usedBits.Contains(i))
                                 {
-                                    unusedBits.insert(i);
+                                    unusedBits.insert(unusedBits.end(), i);
                                 }
                             }
 
