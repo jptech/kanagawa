@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringMap.h>
 #include <mlir/IR/Builders.h>
 
 #include <algorithm>

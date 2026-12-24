@@ -425,14 +425,16 @@ class ScopedIdentifierNode;
 class ClassType;
 class FunctionType;
 
-typedef std::list<std::string> Scope;
+typedef std::vector<std::string> Scope;
 
 inline Scope ToScope(ParseNamespaceScopePtr scope)
 {
     Scope _scope;
 
     for (; scope && *scope; ++scope)
-        _scope.push_front(*scope);
+        _scope.push_back(*scope);
+
+    std::reverse(_scope.begin(), _scope.end());
 
     return _scope;
 }
@@ -1139,13 +1141,13 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
     // that have hideWhenRequested = true, will not be returned by calls to Lookup* or Contains*
     void PushScope(const std::string* const namespaceName, const bool hideAbove = false)
     {
-        TableType newTable = {};
+        std::shared_ptr<TableType> newTable = std::make_shared<TableType>();
 
-        newTable._isNamespaceScope = namespaceName != nullptr;
-        newTable._namespaceName = namespaceName ? *namespaceName : std::string("");
-        newTable._hideAbove = hideAbove;
+        newTable->_isNamespaceScope = namespaceName != nullptr;
+        newTable->_namespaceName = namespaceName ? *namespaceName : std::string("");
+        newTable->_hideAbove = hideAbove;
 
-        _scopes.push_back(newTable);
+        _scopes.push_back(std::move(newTable));
 
         if (namespaceName)
         {
@@ -1157,7 +1159,7 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
     {
         assert(!_scopes.empty());
 
-        TableType& scopeToPop = _scopes.back();
+        const TableType& scopeToPop = *_scopes.back();
 
         if (scopeToPop._isNamespaceScope)
         {
@@ -1172,18 +1174,24 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
         _scopes.pop_back();
     }
 
-    PerTypeType LookupSymbol(const Scope& namespaceScopeIn, const std::string& name, const Location& location) const
+    // The result is valid until this context is next modified
+    const PerTypeType& LookupSymbol(const Scope& namespaceScopeIn, const std::string& name,
+                                    const Location& location) const
     {
-        const EntryType* const entry = LookupInternal(namespaceScopeIn, name, location);
+        return LookupInternal(namespaceScopeIn, name, location).second->second._data;
+    }
 
-        return entry->_data;
+    // Returns nullptr if there is no such symbol. The result is valid until this context is next modified
+    const PerTypeType* TryLookupSymbol(const Scope& namespaceScopeIn, const std::string& name) const
+    {
+        const MapEntry* const entry = LookupNoException(namespaceScopeIn, name).second;
+
+        return entry ? &entry->second._data : nullptr;
     }
 
     bool ContainsSymbol(const Scope& namespaceScopeIn, const std::string& name, const Location& location) const
     {
-        const EntryType* const entry = LookupNoException(namespaceScopeIn, name, location);
-
-        return entry != nullptr;
+        return TryLookupSymbol(namespaceScopeIn, name) != nullptr;
     }
 
     // Namespace name is not specified, it is implied by contents of _namespaceScope
@@ -1195,33 +1203,30 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
         // If the inner most scope is a namespace
         // then store the namespace with the entry so that lookups
         // outside the namespace can reference objects inside the namespace
-        const Scope symbolScope = InnerMostScopeIsNamespace() ? _namespaceScope : Scope();
+        const std::string combinedName =
+            InnerMostScopeIsNamespace() ? FlattenScopeAndAppendName(_namespaceScope, name) : name;
 
-        const std::string combinedName = FlattenScopeAndAppendName(symbolScope, name);
+        const auto insertResult = table._map.try_emplace(combinedName, EntryType{value, hideWhenRequested});
 
-        // Lookup all symbols in table that match the specified name
-        if (behavior != AddSymbolBehavior::AllowDuplicates)
+        if (!insertResult.second)
         {
-            const auto it = table._map.find(combinedName);
-
-            if (it != table._map.end())
+            if (behavior != AddSymbolBehavior::AllowDuplicates)
             {
                 GetCompilerErrorStream(location, CompileError::DuplicateIdentifier)
                     << "Duplicate symbol in the same scope: " << combinedName;
             }
+
+            insertResult.first->second = EntryType{value, hideWhenRequested};
         }
-
-        const EntryType newEntry = {value, symbolScope, hideWhenRequested};
-
-        table._map[combinedName] = newEntry;
     }
 
     void UpdateSymbol(const Scope& namespaceScopeIn, const std::string& name, const PerTypeType& newValue,
                       const Location& location)
     {
-        EntryType* const entry = LookupInternal(namespaceScopeIn, name, location);
+        const std::pair<size_t, const MapEntry*> found = LookupInternal(namespaceScopeIn, name, location);
 
-        entry->_data = newValue;
+        // If the table is copied, the contexts that share it keep the entry's key alive
+        MutableTable(found.first)._map.find(found.second->getKey())->second._data = newValue;
     }
 
     class PushPopScope
@@ -1242,26 +1247,13 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
         TypeContext& _context;
     };
 
-    Scope GetNamespaceScope() const { return _namespaceScope; }
-
-    void Enumerate(const std::function<void(const std::string&, const PerTypeType&)>& callback) const
-    {
-        for (auto it = _scopes.rbegin(); it != _scopes.rend(); ++it)
-        {
-            const TableType& table = *it;
-
-            for (const auto& p : table._map)
-            {
-                callback(p.first, p.second._data);
-            }
-        }
-    }
+    const Scope& GetNamespaceScope() const { return _namespaceScope; }
 
     // Registers a function to be called when the current scope is popped
     void OnLeaveCurrentScope(const LeaveScopeCallback& cb)
     {
         assert(!_scopes.empty());
-        _scopes.back()._leaveScopeCallbacks.push_back(cb);
+        MutableTable(_scopes.size() - 1)._leaveScopeCallbacks.push_back(cb);
     }
 
     GlobalType _global;
@@ -1270,12 +1262,12 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
     struct EntryType
     {
         PerTypeType _data;
-        Scope _namespaceScope;
         bool _hideWhenRequested;
     };
 
-    // A single name may map to multiple entries (each with different scopes)
-    typedef std::unordered_map<std::string, EntryType> MapType;
+    // The key is the name with its namespaces: A::B::name
+    typedef llvm::StringMap<EntryType> MapType;
+    typedef typename MapType::value_type MapEntry;
 
     struct TableType
     {
@@ -1288,16 +1280,27 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
         std::list<LeaveScopeCallback> _leaveScopeCallbacks;
     };
 
+    // Copies of a TypeContext share their tables. A table is copied when it is about to be changed and is shared
+    TableType& MutableTable(const size_t index)
+    {
+        std::shared_ptr<TableType>& table = _scopes[index];
+
+        if (table.use_count() != 1)
+        {
+            table = std::make_shared<TableType>(*table);
+        }
+
+        return *table;
+    }
+
     // Iterates through scope list (back to front), looking for the first non-namespace one
     TableType& FindNonNamespaceScope()
     {
-        for (auto it = _scopes.rbegin(); it != _scopes.rend(); ++it)
+        for (size_t i = _scopes.size(); i-- > 0;)
         {
-            TableType& table = *it;
-
-            if (!table._isNamespaceScope)
+            if (!_scopes[i]->_isNamespaceScope)
             {
-                return table;
+                return MutableTable(i);
             }
         }
 
@@ -1307,45 +1310,68 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
     bool InnerMostScopeIsNamespace() const
     {
         assert(!_scopes.empty());
-        return _scopes.back()._isNamespaceScope;
+        return _scopes.back()->_isNamespaceScope;
     }
 
-    EntryType* LookupNoException(const Scope& explicitScope, const std::string& name, const Location& location) const
+    // Returns the entry and the index of the scope that holds it. The entry is null if there is none
+    std::pair<size_t, const MapEntry*> LookupNoException(const Scope& explicitScope, const std::string& name) const
     {
-        Scope currImplicitScope;
+        // An explicit scope says which namespace to search. Without one, the namespaces that enclose the scopes
+        // searched so far apply, as in GetScopeSearchList. This is the innermost first
+        llvm::SmallVector<llvm::StringRef, 4> implicitNamespaces;
+
+        const std::string explicitName = explicitScope.empty() ? "" : FlattenScopeAndAppendName(explicitScope, name);
+        const llvm::StringRef baseName = explicitScope.empty() ? name : explicitName;
+        const uint32_t baseNameHash = MapType::hash(baseName);
 
         bool shouldHideVariables = false;
 
-        for (auto it = _scopes.rbegin(); it != _scopes.rend(); ++it)
+        for (size_t i = _scopes.size(); i-- > 0;)
         {
-            const TableType& table = *it;
+            const TableType& table = *_scopes[i];
 
-            // Get the list of all possible scopes for this variable
-            const std::list<Scope> scopeSearchList = GetScopeSearchList(currImplicitScope, explicitScope);
-
-            for (const Scope& scope : scopeSearchList)
+            if (!table._map.empty())
             {
-                const std::string combinedName = FlattenScopeAndAppendName(scope, name);
-
-                const auto tableIt = table._map.find(combinedName);
-
-                if (tableIt != table._map.end())
+                const auto find = [&](const llvm::StringRef key, const uint32_t hash) -> const MapEntry*
                 {
-                    const EntryType& entry = tableIt->second;
+                    const auto it = table._map.find(key, hash);
 
-                    if (!shouldHideVariables || !entry._hideWhenRequested)
+                    return ((it != table._map.end()) && (!shouldHideVariables || !it->second._hideWhenRequested))
+                               ? &*it
+                               : nullptr;
+                };
+
+                // Search the innermost namespace first: A::B::name, A::name, name
+                for (size_t depth = implicitNamespaces.size(); depth > 0; depth--)
+                {
+                    llvm::SmallString<128> combinedName;
+
+                    for (size_t j = 0; j < depth; j++)
                     {
-                        return const_cast<EntryType*>(&entry);
+                        combinedName += implicitNamespaces[implicitNamespaces.size() - 1 - j];
+                        combinedName += "::";
                     }
+
+                    combinedName += name;
+
+                    if (const MapEntry* const entry = find(combinedName, MapType::hash(combinedName)))
+                    {
+                        return {i, entry};
+                    }
+                }
+
+                if (const MapEntry* const entry = find(baseName, baseNameHash))
+                {
+                    return {i, entry};
                 }
             }
 
             // When traversing out of a namespace
-            // append the namespace name to currImplicitScope
+            // remember its name
             // so that objects in the namespace can be referenced without explictly naming the namespace
-            if (table._isNamespaceScope)
+            if (table._isNamespaceScope && explicitScope.empty())
             {
-                currImplicitScope.push_front(table._namespaceName);
+                implicitNamespaces.push_back(table._namespaceName);
             }
 
             // For inline calls, when traversing out of the inline call
@@ -1356,14 +1382,15 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
             }
         }
 
-        return nullptr;
+        return {0, nullptr};
     }
 
-    EntryType* LookupInternal(const Scope& explicitScope, const std::string& name, const Location& location) const
+    std::pair<size_t, const MapEntry*> LookupInternal(const Scope& explicitScope, const std::string& name,
+                                                      const Location& location) const
     {
-        EntryType* const result = LookupNoException(explicitScope, name, location);
+        const std::pair<size_t, const MapEntry*> result = LookupNoException(explicitScope, name);
 
-        if (result)
+        if (result.second)
         {
             return result;
         }
@@ -1375,7 +1402,7 @@ template <typename GlobalType, typename PerTypeType> class TypeContext
         }
     }
 
-    std::list<TableType> _scopes;
+    std::vector<std::shared_ptr<TableType>> _scopes;
 
     Scope _namespaceScope;
 };
@@ -1923,7 +1950,7 @@ class ScopedIdentifierNode : public ParseTreeNode
 
     // Returns just the identifier
     // a::b::c -> c
-    std::string GetName() const;
+    const std::string& GetName() const;
 
     // Return the namespaces
     // a::b::c -> a::b

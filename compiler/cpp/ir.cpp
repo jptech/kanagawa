@@ -2129,7 +2129,7 @@ void IRContext::PredicatedIgnore(const AccessedRegister reg, const Location& loc
 
 KnownValue IRContext::LookupKnownValueForSymbol(const Scope& scope, const std::string& name, const Location& location)
 {
-    const GenerateIRVariableData variableData = _typeContext.LookupSymbol(scope, name, location);
+    const GenerateIRVariableData& variableData = _typeContext.LookupSymbol(scope, name, location);
 
     return variableData._value;
 }
@@ -4930,7 +4930,7 @@ std::string LValNode::GetObjectName(KnownValueContext& context, const std::strin
 
 void VariableAccessNode::CheckGlobalRestrictions(IRContext& context) const
 {
-    const GenerateIRVariableData variableData = context._typeContext.LookupSymbol(
+    const GenerateIRVariableData& variableData = context._typeContext.LookupSymbol(
         _scopedIdentifierNode->GetScope(), _scopedIdentifierNode->GetName(), _location);
 
     if (!variableData._isConst && (variableData._declarationScope == DeclareNode::DeclarationScope::Global) &&
@@ -4947,7 +4947,7 @@ const AllocatedRegister* VariableAccessNode::Load(IRContext& context) const
 {
     CheckGlobalRestrictions(context);
 
-    const GenerateIRVariableData variableData = context._typeContext.LookupSymbol(
+    const GenerateIRVariableData& variableData = context._typeContext.LookupSymbol(
         _scopedIdentifierNode->GetScope(), _scopedIdentifierNode->GetName(), _location);
 
     if (variableData._constantInitialValueNode)
@@ -4964,7 +4964,7 @@ void VariableAccessNode::Store(IRContext& context, const StoreCallback& storeCal
 {
     CheckGlobalRestrictions(context);
 
-    const GenerateIRVariableData variableData = context._typeContext.LookupSymbol(
+    const GenerateIRVariableData& variableData = context._typeContext.LookupSymbol(
         _scopedIdentifierNode->GetScope(), _scopedIdentifierNode->GetName(), _location);
 
     if (!_isKnownConstInitialSet)
@@ -5002,7 +5002,7 @@ void VariableAccessNode::Store(IRContext& context, const StoreCallback& storeCal
 
 void VariableAccessNode::Initialize(IRContext& context, const ParseTreeNode* const rhs) const
 {
-    const GenerateIRVariableData variableData = context._typeContext.LookupSymbol(
+    const GenerateIRVariableData& variableData = context._typeContext.LookupSymbol(
         _scopedIdentifierNode->GetScope(), _scopedIdentifierNode->GetName(), _location);
 
     variableData._allocatedRegisters->Initialize(context, rhs);

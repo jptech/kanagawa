@@ -98,11 +98,11 @@ Scope ScopeFromNodeList(const ParseTreeNode* const scopeNode)
 
     const std::vector<const ParseTreeNode*>& nodes = nodeList->Children();
 
-    for (const ParseTreeNode* node : nodes)
-    {
-        const std::string& scopeName = dynamic_cast<const IdentifierNode*>(node)->GetValue();
+    result.reserve(nodes.size());
 
-        result.push_front(scopeName);
+    for (auto it = nodes.rbegin(); it != nodes.rend(); ++it)
+    {
+        result.push_back(dynamic_cast<const IdentifierNode*>(*it)->GetValue());
     }
 
     return result;
@@ -5960,13 +5960,15 @@ ParseTreeNodePtr ParseQualifiedName(ParseQualifiedNamePtr nameArray)
 
     for (size_t i = 0; nameArray[i] != nullptr; i++)
     {
-        qualifier.push_front(nameArray[i]);
+        qualifier.push_back(nameArray[i]);
     }
 
     assert(!qualifier.empty());
 
+    std::reverse(qualifier.begin(), qualifier.end());
+
     name = qualifier.front();
-    qualifier.pop_front();
+    qualifier.erase(qualifier.begin());
 
     return g_compiler->Create<QualifiedNameNode>(qualifier, name);
 }
@@ -5993,7 +5995,7 @@ ParseTreeNodePtr ParseNamedType(ParseTreeNodePtr nameNode, ParseNamespaceScopePt
     auto name = scope.front();
 
     // remove name to leave just scope
-    scope.pop_front();
+    scope.erase(scope.begin());
 
     // The name will be resolved to a specific type during type checking. This
     // deferred resolution is necessary to support template instantiation where
@@ -6702,19 +6704,12 @@ VisitCheckKnownValueContext::VisitCheckKnownValueContext(VisitContext& context) 
 KnownValue VisitCheckKnownValueContext::LookupKnownValueForSymbol(const Scope& scope, const std::string& name,
                                                                   const Location& location)
 {
-    KnownValue result = {};
-
     // Some tree traversals do not visit all nodes
     // If a declare node was not visited, then there will be no entry in the symbol table
     // In which case, this returns KnownValueType::None
-    if (_context.ContainsSymbol(scope, name, location))
-    {
-        const VisitContextPerVariableData& symbolTableEntry = _context.LookupSymbol(scope, name, location);
+    const VisitContextPerVariableData* const symbolTableEntry = _context.TryLookupSymbol(scope, name);
 
-        result = symbolTableEntry._knownValue;
-    }
-
-    return result;
+    return symbolTableEntry ? symbolTableEntry->_knownValue : KnownValue();
 }
 
 void VisitCheckKnownValueContext::SetSymbolKnownValue(const Scope& scope, const std::string& name,
@@ -7363,13 +7358,24 @@ void ScopedIdentifierNode::Visit(const VisitFunction& visitFunction, VisitContex
     visitFunction(this, callback);
 }
 
-std::string ScopedIdentifierNode::GetName() const { return ScopeFromNodeList(_identifierNode).front(); }
+// The same as ScopeFromNodeList(_identifierNode).front()
+const std::string& ScopedIdentifierNode::GetName() const
+{
+    return dynamic_cast<const IdentifierNode*>(dynamic_cast<const NodeList*>(_identifierNode)->Children().back())
+        ->GetValue();
+}
 
 Scope ScopedIdentifierNode::GetScope() const
 {
-    auto s = ScopeFromNodeList(_identifierNode);
+    // Most names have no scope
+    if (dynamic_cast<const NodeList*>(_identifierNode)->Children().size() == 1)
+    {
+        return Scope();
+    }
+
+    Scope s = ScopeFromNodeList(_identifierNode);
     // remove name to leave just scope
-    s.pop_front();
+    s.erase(s.begin());
     return s;
 }
 
@@ -7773,9 +7779,8 @@ std::string FlattenScopeAndAppendFunctionName(const ClassType* const classType, 
 Scope CombineScopes(const Scope& lhsIn, const Scope& rhsIn)
 {
     Scope lhs = lhsIn;
-    Scope rhs = rhsIn;
 
-    lhs.splice(lhs.end(), rhs);
+    lhs.insert(lhs.end(), rhsIn.begin(), rhsIn.end());
 
     return lhs;
 }
